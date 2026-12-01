@@ -481,6 +481,15 @@
       var status = document.getElementById('status');
       var reconnectDelay = 1000;
       var maxDelay = 10000;
+      var reconnectTimer = null;
+      var hasConnected = false;
+      // After a drop, the server's greeting covers only the start page
+      var catchingUp = false;
+      var hiddenAt = 0;
+      // Every reconnect resends the page, and re-rendering an unchanged one can move the reader
+      var shownContent = null;
+      // A toggle may never reach the server, so the next copy of the page must not be skipped
+      mdBody.addEventListener('change', function() { shownContent = null; });
 
       function showStatus(msg) {
         status.textContent = msg;
@@ -498,6 +507,8 @@
 
         ws.onopen = function() {
           reconnectDelay = 1000;
+          catchingUp = hasConnected;
+          hasConnected = true;
           hideStatus();
           // Sync client variant preference to server (OS/session may differ from server default)
           if (activeVariant !== '{{ACTIVE_VARIANT}}') {
@@ -514,7 +525,15 @@
 
           switch (msg.type) {
             case 'content':
-              if (msg.path && CURRENT_PATH && msg.path !== CURRENT_PATH) break;
+              if (msg.path && CURRENT_PATH && msg.path !== CURRENT_PATH) {
+                if (catchingUp) refreshCurrentPage();
+                catchingUp = false;
+                break;
+              }
+              catchingUp = false;
+              var content = msg.html + '\u0000' + (msg.source || '');
+              if (content === shownContent) break;
+              shownContent = content;
               mdBody.innerHTML = msg.html;
               if (msg.source) sourceView.innerHTML = msg.source;
               if (msg.file_stats) {
@@ -527,6 +546,7 @@
               break;
 
             case 'theme_update':
+              shownContent = null;
               // Update CSS variables
               themeVarsEl.textContent = msg.css_vars;
               // Update theme attribute
@@ -544,24 +564,8 @@
               updateThemeSelect(msg.theme_name);
               // Re-render content with new syntax theme
               if (CURRENT_PATH && msg.path !== CURRENT_PATH) {
-                // Viewing a different file — fetch fresh render for both views
-                fetch('/render/' + CURRENT_PATH).then(function(r) {
-                  if (!r.ok) return;
-                  return r.text();
-                }).then(function(freshHtml) {
-                  if (!freshHtml) return;
-                  mdBody.innerHTML = freshHtml;
-                  renderMath();
-                  mermaidReady = false;
-                  renderMermaid();
-                  enableCheckboxes();
-                });
-                fetch('/render/' + CURRENT_PATH + '?mode=source').then(function(r) {
-                  if (!r.ok) return;
-                  return r.text();
-                }).then(function(freshSource) {
-                  if (freshSource) sourceView.innerHTML = freshSource;
-                });
+                mermaidReady = false;
+                refreshCurrentPage();
               } else {
                 mdBody.innerHTML = msg.html;
                 if (msg.source) sourceView.innerHTML = msg.source;
@@ -579,14 +583,62 @@
         };
 
         ws.onclose = function() {
+          if (currentWs !== ws) return;
           currentWs = null;
           showStatus('Disconnected \u2014 reconnecting\u2026');
-          setTimeout(function() {
-            reconnectDelay = Math.min(reconnectDelay * 2, maxDelay);
-            connect();
-          }, reconnectDelay);
+          scheduleReconnect();
         };
       }
+
+      function scheduleReconnect() {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(function() {
+          reconnectTimer = null;
+          reconnectDelay = Math.min(reconnectDelay * 2, maxDelay);
+          connect();
+        }, reconnectDelay);
+      }
+
+      function reconnectNow() {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+        reconnectDelay = 1000;
+        var stale = currentWs;
+        currentWs = null;
+        if (stale) stale.close();
+        connect();
+      }
+
+      function refreshCurrentPage() {
+        var url = '/render/' + CURRENT_PATH.split('/').map(encodeURIComponent).join('/');
+        var text = function(r) { return r.ok ? r.text() : null; };
+        Promise.all([
+          fetch(url).then(text),
+          fetch(url + '?mode=source').then(text)
+        ]).then(function(parts) {
+          var freshHtml = parts[0], freshSource = parts[1];
+          if (!freshHtml) return;
+          var content = freshHtml + '\u0000' + (freshSource || '');
+          if (content === shownContent) return;
+          shownContent = content;
+          mdBody.innerHTML = freshHtml;
+          if (freshSource) sourceView.innerHTML = freshSource;
+          renderMath();
+          renderMermaid();
+          enableCheckboxes();
+        }).catch(function() {});
+      }
+
+      // A sleeping phone freezes timers and can leave a socket that looks open but is dead
+      document.addEventListener('visibilitychange', function() {
+        if (document.hidden) {
+          hiddenAt = Date.now();
+          return;
+        }
+        var away = hiddenAt ? Date.now() - hiddenAt : 0;
+        if (!currentWs || currentWs.readyState !== WebSocket.OPEN || away > 5000) reconnectNow();
+      });
+      window.addEventListener('online', reconnectNow);
 
       connect();
     })();
