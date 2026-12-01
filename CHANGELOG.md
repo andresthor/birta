@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/hugvit/birta/compare/v0.12.0...v0.13.0) - 2026-12-01
+
+### Added
+
+- add --keep-alive to serve until Ctrl-C or SIGTERM
+
+### Fixed
+
+- keep live updates flowing through noise, lag and reconnects
+- stop the watcher from re-broadcasting a file on its own reads
+
 ## [0.12.0](https://github.com/hugvit/birta/compare/v0.11.0...v0.12.0) - 2026-12-01
 
 ### Added
