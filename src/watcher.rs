@@ -1,8 +1,8 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use notify::event::{AccessKind, AccessMode};
 use notify::{EventKind, RecommendedWatcher, Watcher};
@@ -20,7 +20,7 @@ pub(crate) fn watch_dir(
     let canonical_base = base_dir.canonicalize()?;
     let rt = tokio::runtime::Handle::current();
 
-    let mut watcher = watch_changes(move |paths: HashSet<PathBuf>| {
+    let mut watcher = watch_changes(is_markdown, move |paths: HashSet<PathBuf>| {
         // Collect unique .md files that changed
         let mut changed: HashSet<PathBuf> = HashSet::new();
         for path in &paths {
@@ -105,7 +105,13 @@ pub(crate) fn watch_diff(
         .collect();
     let rt = tokio::runtime::Handle::current();
 
-    let mut watcher = watch_changes(move |paths: HashSet<PathBuf>| {
+    let names: HashSet<std::ffi::OsString> = files
+        .iter()
+        .filter_map(|f| f.file_name().map(Into::into))
+        .collect();
+    let relevant = move |path: &Path| path.file_name().is_some_and(|n| names.contains(n));
+
+    let mut watcher = watch_changes(relevant, move |paths: HashSet<PathBuf>| {
         let touched = paths
             .iter()
             .any(|path| path.canonicalize().is_ok_and(|path| files.contains(&path)));
@@ -145,11 +151,14 @@ pub(crate) fn watch_diff(
 }
 
 const DEBOUNCE: Duration = Duration::from_millis(200);
+/// Longest a change waits while edits keep landing, so a busy file still shows up.
+const MAX_WAIT: Duration = Duration::from_secs(1);
 
-/// Call `on_change` with the paths that changed, once events have been quiet for
-/// [`DEBOUNCE`]. Reads are ignored: inotify reports opens, so birta reading a
-/// changed file would otherwise count as another change, forever.
+/// Call `on_change` with the relevant paths that changed, once they have been quiet
+/// for [`DEBOUNCE`] or waited [`MAX_WAIT`]. Reads are ignored: inotify reports opens,
+/// so birta reading a changed file would otherwise count as another change, forever.
 fn watch_changes(
+    relevant: impl Fn(&Path) -> bool + Send + 'static,
     mut on_change: impl FnMut(HashSet<PathBuf>) + Send + 'static,
 ) -> notify::Result<RecommendedWatcher> {
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
@@ -158,23 +167,40 @@ fn watch_changes(
     // Ends when the watcher is dropped, which closes the channel
     std::thread::spawn(move || {
         let mut pending: HashSet<PathBuf> = HashSet::new();
+        let mut first_at = Instant::now();
         loop {
             let next = if pending.is_empty() {
                 rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
             } else {
-                rx.recv_timeout(DEBOUNCE)
+                let left = MAX_WAIT.saturating_sub(first_at.elapsed());
+                rx.recv_timeout(DEBOUNCE.min(left))
             };
             match next {
-                Ok(Ok(event)) if is_write(&event.kind) => pending.extend(event.paths),
+                Ok(Ok(event)) if is_write(&event.kind) => {
+                    if pending.is_empty() {
+                        first_at = Instant::now();
+                    }
+                    pending.extend(event.paths.into_iter().filter(|p| relevant(p)));
+                }
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => eprintln!("birta: watcher error: {e}"),
                 Err(RecvTimeoutError::Timeout) => on_change(std::mem::take(&mut pending)),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+            if !pending.is_empty() && first_at.elapsed() >= MAX_WAIT {
+                on_change(std::mem::take(&mut pending));
+            }
         }
     });
 
     Ok(watcher)
+}
+
+fn is_markdown(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("md" | "markdown")
+    )
 }
 
 fn is_write(kind: &EventKind) -> bool {

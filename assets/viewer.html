@@ -486,8 +486,9 @@
       // After a drop, the server's greeting covers only the start page
       var catchingUp = false;
       var hiddenAt = 0;
-      // Every reconnect resends the page, and re-rendering an unchanged one can move the reader
-      var shownContent = null;
+      // Every reconnect resends the page, and re-rendering an unchanged one can move the reader.
+      // One record for both draw paths, so neither can mistake the other's content for its own
+      var drawn = null;
 
       function showStatus(msg) {
         status.textContent = msg;
@@ -529,9 +530,9 @@
                 break;
               }
               catchingUp = false;
-              var content = msg.html + '\u0000' + (msg.source || '');
-              if (content === shownContent) break;
-              shownContent = content;
+              var content = 'ws\u0000' + msg.html + '\u0000' + (msg.source || '');
+              if (content === drawn) break;
+              drawn = content;
               mdBody.innerHTML = msg.html;
               if (msg.source) sourceView.innerHTML = msg.source;
               if (msg.file_stats) {
@@ -544,8 +545,7 @@
               break;
 
             case 'theme_update':
-              shownContent = null;
-              refreshedHtml = null;
+              drawn = null;
               // Update CSS variables
               themeVarsEl.textContent = msg.css_vars;
               // Update theme attribute
@@ -624,20 +624,20 @@
         connect();
       }
 
-      var refreshedHtml = null;
       function refreshCurrentPage() {
-        fetch('/render/' + CURRENT_PATH).then(function(r) {
+        var url = '/render/' + CURRENT_PATH.split('/').map(encodeURIComponent).join('/');
+        fetch(url).then(function(r) {
           if (!r.ok) return;
           return r.text();
         }).then(function(freshHtml) {
-          if (!freshHtml || freshHtml === refreshedHtml) return;
-          refreshedHtml = freshHtml;
+          if (!freshHtml || 'render\u0000' + freshHtml === drawn) return;
+          drawn = 'render\u0000' + freshHtml;
           mdBody.innerHTML = freshHtml;
           renderMath();
           renderMermaid();
           enableCheckboxes();
         });
-        fetch('/render/' + CURRENT_PATH + '?mode=source').then(function(r) {
+        fetch(url + '?mode=source').then(function(r) {
           if (!r.ok) return;
           return r.text();
         }).then(function(freshSource) {

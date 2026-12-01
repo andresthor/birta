@@ -374,11 +374,20 @@ pub async fn start(
     let state_for_task = Arc::clone(&state);
     let mut rx = tx.subscribe();
     tokio::spawn(async move {
-        while let Ok(update) = rx.recv().await {
-            if state_for_task.initial_relpath.as_deref() == Some(&update.relpath) {
-                *state_for_task.current_html.write().await = update.rendered_html;
-                *state_for_task.current_source_html.write().await = update.source_html;
-                *state_for_task.current_file_stats.write().await = update.file_stats;
+        loop {
+            match rx.recv().await {
+                Ok(update) => {
+                    if state_for_task.initial_relpath.as_deref() == Some(&update.relpath) {
+                        store_start_page(&state_for_task, update).await;
+                    }
+                }
+                // The missed updates may include the start page, so read it afresh
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(update) = reload_start_page(&state_for_task).await {
+                        store_start_page(&state_for_task, update).await;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -392,6 +401,36 @@ pub async fn start(
         .await?;
 
     Ok(())
+}
+
+async fn store_start_page(state: &AppState, update: ContentUpdate) {
+    *state.current_html.write().await = update.rendered_html;
+    *state.current_source_html.write().await = update.source_html;
+    *state.current_file_stats.write().await = update.file_stats;
+}
+
+async fn reload_start_page(state: &AppState) -> Option<ContentUpdate> {
+    let file = state.source_file.as_ref()?;
+    let relpath = state.initial_relpath.clone()?;
+    let markdown = tokio::fs::read_to_string(file).await.ok()?;
+    let syntax = state
+        .registry
+        .read()
+        .await
+        .active()
+        .active_data()
+        .syntax
+        .clone();
+    Some(ContentUpdate {
+        rendered_html: render::render_dir(
+            &markdown,
+            Style::new(syntax.as_ref(), state.features),
+            StdPath::new(&relpath),
+        ),
+        source_html: render::render_source(&markdown, syntax.as_ref()),
+        file_stats: render::format_file_stats(&markdown),
+        relpath,
+    })
 }
 
 /// Serve a live diff of two files or revisions.
