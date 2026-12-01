@@ -12,7 +12,7 @@ let dir: string;
 
 test.beforeAll(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "birta-reconnect-"));
-  fs.writeFileSync(path.join(dir, "start.md"), "# Start\n\n[Other](other.md)\n");
+  fs.writeFileSync(path.join(dir, "start.md"), "# Start\n\n[Other](other.md)\n\n- [ ] Task\n");
   fs.writeFileSync(path.join(dir, "other.md"), "# Other\n\nbefore\n");
 
   const cwd = path.resolve(__dirname, "..");
@@ -104,4 +104,30 @@ test("returning to the tab reconnects at once", async ({ page }) => {
 
   await expect.poll(() => connections).toBe(2);
   await expect(page.locator("#status")).not.toHaveClass(/visible/);
+});
+
+test("a toggle lost on a dead socket is undone by the reconnect", async ({ page }) => {
+  const drops: (() => Promise<void>)[] = [];
+  await page.routeWebSocket(/\/ws$/, (ws) => {
+    const server = ws.connectToServer();
+    if (drops.length === 0) {
+      // Looks open, but nothing the page sends arrives
+      ws.onMessage(() => {});
+    }
+    drops.push(async () => {
+      await server.close();
+      await ws.close();
+    });
+  });
+
+  await page.goto(BASE);
+  const box = page.locator('.markdown-body input[type="checkbox"]');
+  await expect(box).toBeEnabled();
+  await expect.poll(() => drops.length).toBe(1);
+
+  await box.check();
+  await drops[0]();
+
+  await expect.poll(() => drops.length, { timeout: 15_000 }).toBe(2);
+  await expect(box).not.toBeChecked();
 });

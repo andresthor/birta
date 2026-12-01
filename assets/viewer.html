@@ -488,6 +488,8 @@
       var hiddenAt = 0;
       // Every reconnect resends the page, and re-rendering an unchanged one can move the reader
       var shownContent = null;
+      // A toggle may never reach the server, so the next copy of the page must not be skipped
+      mdBody.addEventListener('change', function() { shownContent = null; });
 
       function showStatus(msg) {
         status.textContent = msg;
