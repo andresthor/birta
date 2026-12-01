@@ -118,3 +118,61 @@ async fn ws_sends_update_on_file_change() {
         panic!("expected text message, got {msg:?}");
     }
 }
+
+/// Counts `content` messages until `quiet` passes.
+async fn count_content(
+    ws: &mut (impl StreamExt<Item = Result<Message, impl std::fmt::Debug>> + Unpin),
+    quiet: Duration,
+) -> usize {
+    let deadline = tokio::time::Instant::now() + quiet;
+    let mut count = 0;
+    while let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout_at(deadline, ws.next()).await
+    {
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        if parsed["type"] == "content" {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// A file last written before the server started, as in normal use.
+///
+/// Its own directory keeps other tests' writes out of the watch.
+fn settled_file(content: &str) -> (tempfile::TempDir, NamedTempFile) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tmpfile = TempBuilder::new().suffix(".md").tempfile_in(&dir).unwrap();
+    write!(tmpfile, "{content}").unwrap();
+    tmpfile.flush().unwrap();
+    let past = std::time::SystemTime::now() - Duration::from_secs(60);
+    tmpfile.as_file().set_modified(past).unwrap();
+    (dir, tmpfile)
+}
+
+#[tokio::test]
+async fn one_write_sends_a_few_updates_then_stops() {
+    let (_dir, tmpfile) = settled_file("# Before");
+    let port = start_server(&tmpfile).await;
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let (mut ws, _) = connect_async(&url).await.expect("failed to connect");
+    let _ = timeout(Duration::from_secs(5), ws.next()).await.unwrap();
+
+    std::fs::write(tmpfile.path(), "# After").unwrap();
+
+    let count = count_content(&mut ws, Duration::from_secs(3)).await;
+    assert!((1..=2).contains(&count), "{count} updates for one write");
+}
+
+#[tokio::test]
+async fn reading_the_file_sends_no_update() {
+    let (_dir, tmpfile) = settled_file("# Untouched");
+    let port = start_server(&tmpfile).await;
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let (mut ws, _) = connect_async(&url).await.expect("failed to connect");
+    let _ = timeout(Duration::from_secs(5), ws.next()).await.unwrap();
+
+    std::fs::read_to_string(tmpfile.path()).unwrap();
+
+    let count = count_content(&mut ws, Duration::from_secs(3)).await;
+    assert_eq!(count, 0, "a read sent {count} updates");
+}

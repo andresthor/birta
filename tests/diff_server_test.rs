@@ -263,3 +263,27 @@ async fn diff_mode_serves_no_files() {
         );
     }
 }
+
+#[tokio::test]
+async fn one_save_sends_a_few_diffs_then_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = write_pair(dir.path(), "# Title\n", "# Title\n\nfirst\n");
+    let port = start_diff_server(&old, &new).await;
+
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let (mut ws, _) = connect_async(&url).await.expect("failed to connect");
+    let _ = timeout(Duration::from_secs(5), ws.next()).await.unwrap();
+
+    std::fs::read_to_string(&new).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let read_only = tokio::time::timeout_at(deadline, ws.next()).await;
+    assert!(read_only.is_err(), "a read sent an update");
+
+    std::fs::write(&new, "# Title\n\nsecond\n").unwrap();
+    let mut count = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while let Ok(Some(Ok(_))) = tokio::time::timeout_at(deadline, ws.next()).await {
+        count += 1;
+    }
+    assert!((1..=2).contains(&count), "{count} updates for one save");
+}

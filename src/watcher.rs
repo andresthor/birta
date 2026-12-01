@@ -1,12 +1,24 @@
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
 use tokio::sync::broadcast;
 
 use crate::render;
 use crate::server::{AppState, ContentUpdate};
+
+/// A file's modification time and length.
+///
+/// notify reports birta's own reads as changes, so the watcher compares
+/// stamps instead of contents: `stat` raises no event, a read does.
+type Stamp = (SystemTime, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
 
 /// Watch a directory recursively and broadcast rendered HTML for changed `.md` files.
 pub(crate) fn watch_dir(
@@ -16,9 +28,12 @@ pub(crate) fn watch_dir(
 ) -> anyhow::Result<notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>> {
     let canonical_base = base_dir.canonicalize()?;
     let rt = tokio::runtime::Handle::current();
+    // File times come from a coarse clock, so err toward one extra render over a missed one
+    let started = SystemTime::now() - Duration::from_secs(1);
+    let mut seen: HashMap<PathBuf, Stamp> = HashMap::new();
 
     let mut debouncer = new_debouncer(
-        std::time::Duration::from_millis(200),
+        Duration::from_millis(200),
         move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
             let events = match events {
                 Ok(events) => events,
@@ -40,11 +55,22 @@ pub(crate) fn watch_dir(
                 if !path.starts_with(&canonical_base) {
                     continue;
                 }
-                match path.extension().and_then(|e| e.to_str()) {
-                    Some("md" | "markdown") => {
+                if !matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("md" | "markdown")
+                ) {
+                    continue;
+                }
+                let Some(now) = stamp(&path) else {
+                    continue;
+                };
+                match seen.insert(path.clone(), now) {
+                    Some(prev) if prev == now => {}
+                    // Unseen and unmodified since the watch began, so the page already shows it
+                    None if now.0 <= started => {}
+                    _ => {
                         changed.insert(path);
                     }
-                    _ => continue,
                 }
             }
 
@@ -113,6 +139,8 @@ pub(crate) fn watch_diff(
         .as_ref()
         .map(|diff| diff.files().into_iter().collect())
         .unwrap_or_default();
+    let stamps = |files: &HashSet<PathBuf>| files.iter().map(|f| stamp(f)).collect::<Vec<_>>();
+    let mut last = stamps(&files);
     let dirs: HashSet<PathBuf> = files
         .iter()
         .filter_map(|f| f.parent().map(PathBuf::from))
@@ -120,7 +148,7 @@ pub(crate) fn watch_diff(
     let rt = tokio::runtime::Handle::current();
 
     let mut debouncer = new_debouncer(
-        std::time::Duration::from_millis(200),
+        Duration::from_millis(200),
         move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
             let events = match events {
                 Ok(events) => events,
@@ -136,7 +164,15 @@ pub(crate) fn watch_diff(
                         .canonicalize()
                         .is_ok_and(|path| files.contains(&path))
             });
-            let Some(diff) = state.diff.as_ref().filter(|_| touched) else {
+            if !touched {
+                return;
+            }
+            let now = stamps(&files);
+            if now == last {
+                return;
+            }
+            last = now;
+            let Some(diff) = state.diff.as_ref() else {
                 return;
             };
 
