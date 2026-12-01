@@ -49,6 +49,8 @@ pub struct ServerOptions {
     pub keybindings_json: String,
     /// Variant was explicitly chosen via `--light`/`--dark` or config.
     pub variant_explicit: bool,
+    /// Keep serving after the last tab closes, until a signal stops the process.
+    pub keep_alive: bool,
 }
 
 /// One side of a diff. Pipes and devices (`<(git show ...)`, `/dev/null`) are
@@ -200,6 +202,7 @@ pub(crate) struct AppState {
     pub(crate) variant_explicit: bool,
     /// Epoch seconds of the last HTTP request (prevents premature auto-shutdown).
     pub(crate) last_request: AtomicU64,
+    pub(crate) keep_alive: bool,
 }
 
 pub async fn run(file: PathBuf, opts: ServerOptions) -> anyhow::Result<()> {
@@ -278,6 +281,7 @@ pub async fn run_stdin(markdown: &str, opts: ServerOptions) -> anyhow::Result<()
         features: opts.features,
         variant_explicit: opts.variant_explicit,
         keybindings_json: opts.keybindings_json,
+        keep_alive: opts.keep_alive,
         last_request: AtomicU64::new(now_secs()),
     });
 
@@ -363,23 +367,33 @@ pub async fn start(
         features: opts.features,
         variant_explicit: opts.variant_explicit,
         keybindings_json: opts.keybindings_json,
+        keep_alive: opts.keep_alive,
         last_request: AtomicU64::new(now_secs),
     });
 
     let state_for_task = Arc::clone(&state);
     let mut rx = tx.subscribe();
     tokio::spawn(async move {
-        while let Ok(update) = rx.recv().await {
-            if state_for_task.initial_relpath.as_deref() == Some(&update.relpath) {
-                *state_for_task.current_html.write().await = update.rendered_html;
-                *state_for_task.current_source_html.write().await = update.source_html;
-                *state_for_task.current_file_stats.write().await = update.file_stats;
+        loop {
+            match rx.recv().await {
+                Ok(update) => {
+                    if state_for_task.initial_relpath.as_deref() == Some(&update.relpath) {
+                        store_start_page(&state_for_task, update).await;
+                    }
+                }
+                // The missed updates may include the start page, so read it afresh
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(update) = reload_start_page(&state_for_task).await {
+                        store_start_page(&state_for_task, update).await;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
 
     let state_for_watcher = Arc::clone(&state);
-    let _debouncer = watcher::watch_dir(state.base_dir.clone(), tx, state_for_watcher)?;
+    let _watcher = watcher::watch_dir(state.base_dir.clone(), tx, state_for_watcher)?;
 
     let app = router(state.clone());
     axum::serve(listener, app)
@@ -387,6 +401,36 @@ pub async fn start(
         .await?;
 
     Ok(())
+}
+
+async fn store_start_page(state: &AppState, update: ContentUpdate) {
+    *state.current_html.write().await = update.rendered_html;
+    *state.current_source_html.write().await = update.source_html;
+    *state.current_file_stats.write().await = update.file_stats;
+}
+
+async fn reload_start_page(state: &AppState) -> Option<ContentUpdate> {
+    let file = state.source_file.as_ref()?;
+    let relpath = state.initial_relpath.clone()?;
+    let markdown = tokio::fs::read_to_string(file).await.ok()?;
+    let syntax = state
+        .registry
+        .read()
+        .await
+        .active()
+        .active_data()
+        .syntax
+        .clone();
+    Some(ContentUpdate {
+        rendered_html: render::render_dir(
+            &markdown,
+            Style::new(syntax.as_ref(), state.features),
+            StdPath::new(&relpath),
+        ),
+        source_html: render::render_source(&markdown, syntax.as_ref()),
+        file_stats: render::format_file_stats(&markdown),
+        relpath,
+    })
 }
 
 /// Serve a live diff of two files or revisions.
@@ -466,10 +510,11 @@ async fn serve_diff(
         features: opts.features,
         variant_explicit: opts.variant_explicit,
         keybindings_json: opts.keybindings_json,
+        keep_alive: opts.keep_alive,
         last_request: AtomicU64::new(now_secs()),
     });
 
-    let _debouncer = watcher::watch_diff(tx, Arc::clone(&state))?;
+    let _watcher = watcher::watch_diff(tx, Arc::clone(&state))?;
 
     let app = router(state.clone());
     axum::serve(listener, app)
@@ -480,37 +525,40 @@ async fn serve_diff(
 }
 
 async fn shutdown_signal(state: Arc<AppState>) {
+    let auto_shutdown = async {
+        if state.keep_alive {
+            std::future::pending::<()>().await;
+        }
+        auto_shutdown_loop(state).await;
+    };
+
+    tokio::select! {
+        () = stop_requested() => eprintln!("\nbirta: shutting down..."),
+        () = auto_shutdown => {},
+    }
+}
+
+/// Ctrl-C, or SIGTERM from a supervisor or wrapper script.
+async fn stop_requested() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
             .expect("failed to listen for ctrl-c");
-        eprintln!("\nbirta: shutting down...");
     };
 
-    let auto_shutdown = async {
-        loop {
-            state.all_disconnected.notified().await;
-
-            if state.connections.load(Ordering::Relaxed) == 0 {
-                break;
-            }
-        }
-
-        tokio::time::sleep(SHUTDOWN_GRACE_PERIOD).await;
-
-        if state.connections.load(Ordering::Relaxed) == 0
-            && now_secs().saturating_sub(state.last_request.load(Ordering::Relaxed))
-                >= SHUTDOWN_GRACE_PERIOD.as_secs()
-        {
-            eprintln!("birta: all tabs closed, shutting down...");
-        } else {
-            Box::pin(auto_shutdown_loop(state)).await;
-        }
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to listen for SIGTERM")
+            .recv()
+            .await;
     };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
 
     tokio::select! {
         () = ctrl_c => {},
-        () = auto_shutdown => {},
+        () = terminate => {},
     }
 }
 
@@ -1069,6 +1117,7 @@ mod tests {
             variant_explicit: false,
             keybindings_json: "{}".to_string(),
             last_request: AtomicU64::new(0),
+            keep_alive: false,
         })
     }
 
@@ -1153,6 +1202,7 @@ mod tests {
             variant_explicit: false,
             keybindings_json: "{}".to_string(),
             last_request: AtomicU64::new(0),
+            keep_alive: false,
         });
         router(state)
     }
@@ -1315,6 +1365,7 @@ mod tests {
             variant_explicit: false,
             keybindings_json: "{}".to_string(),
             last_request: AtomicU64::new(0),
+            keep_alive: false,
         });
         let app = router(state);
 
