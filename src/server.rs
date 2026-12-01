@@ -384,7 +384,7 @@ pub async fn start(
     });
 
     let state_for_watcher = Arc::clone(&state);
-    let _debouncer = watcher::watch_dir(state.base_dir.clone(), tx, state_for_watcher)?;
+    let _watcher = watcher::watch_dir(state.base_dir.clone(), tx, state_for_watcher)?;
 
     let app = router(state.clone());
     axum::serve(listener, app)
@@ -475,7 +475,7 @@ async fn serve_diff(
         last_request: AtomicU64::new(now_secs()),
     });
 
-    let _debouncer = watcher::watch_diff(tx, Arc::clone(&state))?;
+    let _watcher = watcher::watch_diff(tx, Arc::clone(&state))?;
 
     let app = router(state.clone());
     axum::serve(listener, app)
