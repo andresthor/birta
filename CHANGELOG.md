@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/hugvit/birta/compare/v0.12.0...v0.12.1) - 2026-12-01
+
+### Added
+
+- add --keep-alive to serve until Ctrl-C or SIGTERM
+
+### Fixed
+
+- *(viewer)* re-render after a local checkbox toggle
+- *(viewer)* share one content cache between live and catch-up updates
+- *(watcher)* catch replacements that carry an old mtime
+- *(watcher)* stop re-rendering when a watched file hasn't changed
+
+### Other
+
+- *(e2e)* wait for the greeting before toggling the lost checkbox
+
 ## [0.12.0](https://github.com/hugvit/birta/compare/v0.11.0...v0.12.0) - 2026-12-01
 
 ### Added
