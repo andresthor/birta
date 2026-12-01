@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/hugvit/birta/compare/v0.11.0...v0.12.0) - 2026-12-01
+
+### Added
+
+- birta --diff reads files at git revisions (`birta --diff HEAD~1:notes.md notes.md`), and `birta --diff FILE` compares a file with HEAD
+
 ## [0.11.0](https://github.com/hugvit/birta/compare/v0.10.6...v0.11.0) - 2026-11-27
 
 ### Added
