@@ -134,11 +134,14 @@ fn git_repo() -> tempfile::TempDir {
 }
 
 /// Run `birta --no-open --diff ARGS` in `dir`, stopping it once it serves.
+/// HOME points at `dir` so a developer's own config can't change the port.
 fn diff_in(dir: &std::path::Path, args: &[&str]) -> assert_cmd::assert::Assert {
     Command::cargo_bin("birta")
         .unwrap()
         .current_dir(dir)
-        .args(["--no-open", "--diff"])
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["--no-open", "--port", "0", "--diff"])
         .args(args)
         .timeout(std::time::Duration::from_secs(5))
         .assert()
@@ -197,7 +200,11 @@ fn diff_reports_git_errors() {
     let repo = git_repo();
     let docs = repo.path().join("docs");
     let cases: &[(&[&str], &str)] = &[
-        (&["HEAD~9:notes.md", "notes.md"], "unknown revision HEAD~9"),
+        (
+            &["HEAD~9:notes.md", "notes.md"],
+            "HEAD~9 is not a known revision",
+        ),
+        (&["HEAD:../../x.md", "notes.md"], "outside the repository"),
         (
             &["HEAD:missing.md", "notes.md"],
             "missing.md does not exist in HEAD",
@@ -225,4 +232,42 @@ fn diff_outside_a_repo_says_so() {
     diff_in(dir.path(), &["HEAD:notes.md", "notes.md"])
         .failure()
         .stderr(predicate::str::contains("not in a git repository"));
+}
+
+#[test]
+fn diff_with_one_absolute_file_uses_that_files_repository() {
+    let repo = git_repo();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let file = repo.path().join("docs/notes.md");
+    diff_in(elsewhere.path(), &[file.to_str().unwrap()])
+        .stderr(predicate::str::contains("matches HEAD"))
+        .stderr(predicate::str::contains("birta --diff HEAD~1:/"));
+}
+
+#[test]
+fn diff_in_a_one_commit_repo_suggests_nothing_it_cannot_run() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.md"), "# One\n").unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    diff_in(dir.path(), &["notes.md"])
+        .stderr(predicate::str::contains("the repository's only commit"))
+        .stderr(predicate::str::contains("HEAD~1").not());
 }
