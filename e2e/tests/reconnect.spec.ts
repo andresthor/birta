@@ -108,11 +108,16 @@ test("returning to the tab reconnects at once", async ({ page }) => {
 
 test("a toggle lost on a dead socket is undone by the reconnect", async ({ page }) => {
   const drops: (() => Promise<void>)[] = [];
+  let greeted = false;
   await page.routeWebSocket(/\/ws$/, (ws) => {
     const server = ws.connectToServer();
     if (drops.length === 0) {
       // Looks open, but nothing the page sends arrives
       ws.onMessage(() => {});
+      server.onMessage((message) => {
+        greeted = true;
+        ws.send(message);
+      });
     }
     drops.push(async () => {
       await server.close();
@@ -123,7 +128,8 @@ test("a toggle lost on a dead socket is undone by the reconnect", async ({ page 
   await page.goto(BASE);
   const box = page.locator('.markdown-body input[type="checkbox"]');
   await expect(box).toBeEnabled();
-  await expect.poll(() => drops.length).toBe(1);
+  // The greeting re-renders the page, so toggling before it lands proves nothing
+  await expect.poll(() => greeted).toBe(true);
 
   await box.check();
   await drops[0]();
