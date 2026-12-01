@@ -16,6 +16,7 @@ use tokio::sync::{Notify, RwLock, broadcast};
 use birta_core::diff::{DiffOptions, Layout};
 use birta_core::theme::SyntaxTheme;
 
+use crate::diff_input::{DiffInput, DiffSpec};
 use crate::render::{Features, Style};
 use crate::theme::{ResolvedTheme, ThemeRegistry, Variant};
 use crate::{render, template, watcher};
@@ -51,15 +52,19 @@ pub struct ServerOptions {
 }
 
 /// One side of a diff. Pipes and devices (`<(git show ...)`, `/dev/null`) are
-/// read once, since reading them again yields nothing.
+/// read once, since reading them again yields nothing; revisions never change.
 enum DiffSide {
     File(PathBuf),
     Fixed(String),
 }
 
 impl DiffSide {
-    fn open(path: &StdPath) -> anyhow::Result<Self> {
-        let text = read_side(path)?;
+    fn open(input: DiffInput) -> anyhow::Result<Self> {
+        let path = match input {
+            DiffInput::Path(path) => path,
+            DiffInput::Revision { text, .. } => return Ok(DiffSide::Fixed(text)),
+        };
+        let text = read_side(&path)?;
         if path.metadata().is_ok_and(|m| m.is_file()) {
             Ok(DiffSide::File(path.canonicalize()?))
         } else {
@@ -87,12 +92,22 @@ pub(crate) struct DiffSource {
     labels: [String; 2],
     title: String,
     layout: Layout,
+    identical_note: Option<String>,
 }
 
 impl DiffSource {
     /// Read both sides once, so an unreadable side fails before serving.
-    pub(crate) fn open(old: &StdPath, new: &StdPath, layout: Layout) -> anyhow::Result<Self> {
-        let (old_name, new_name) = (side_name(old), side_name(new));
+    pub(crate) fn open(spec: DiffSpec, layout: Layout) -> anyhow::Result<Self> {
+        // Beside a revision label, a bare file name would hide which file it is
+        let with_revision = [&spec.old, &spec.new]
+            .iter()
+            .any(|input| matches!(input, DiffInput::Revision { .. }));
+        let label = |input: &DiffInput| match input {
+            DiffInput::Revision { label, .. } => label.clone(),
+            DiffInput::Path(path) if with_revision => path.display().to_string(),
+            DiffInput::Path(path) => side_name(path),
+        };
+        let (old_name, new_name) = (label(&spec.old), label(&spec.new));
         let (labels, title) = if old_name == new_name {
             // As with `git difftool`, whose OLD is a temp copy of the same file
             let labels = [format!("{old_name} (old)"), format!("{new_name} (new)")];
@@ -102,11 +117,12 @@ impl DiffSource {
             ([old_name, new_name], title)
         };
         Ok(DiffSource {
-            old: DiffSide::open(old)?,
-            new: DiffSide::open(new)?,
+            old: DiffSide::open(spec.old)?,
+            new: DiffSide::open(spec.new)?,
             labels,
             title,
             layout,
+            identical_note: spec.identical_note,
         })
     }
 
@@ -123,15 +139,22 @@ impl DiffSource {
 
     /// Re-read both sides and diff them.
     pub(crate) fn render(&self, syntax: Option<&SyntaxTheme>) -> anyhow::Result<String> {
+        Ok(self.diff(syntax)?.html)
+    }
+
+    fn diff(&self, syntax: Option<&SyntaxTheme>) -> anyhow::Result<birta_core::diff::Diff> {
         let (old, new) = (self.old.text()?, self.new.text()?);
-        let opts = DiffOptions {
+        let mut opts = DiffOptions {
             syntax_theme: syntax,
             context: Some(3),
             layout: self.layout,
             labels: Some([&self.labels[0], &self.labels[1]]),
             ..Default::default()
         };
-        Ok(birta_core::diff::diff(&old, &new, &opts).html)
+        if let Some(note) = &self.identical_note {
+            opts.strings.identical = note;
+        }
+        Ok(birta_core::diff::diff(&old, &new, &opts))
     }
 }
 
@@ -366,14 +389,9 @@ pub async fn start(
     Ok(())
 }
 
-/// Serve a live diff of two files.
-pub async fn run_diff(
-    old: PathBuf,
-    new: PathBuf,
-    layout: Layout,
-    opts: ServerOptions,
-) -> anyhow::Result<()> {
-    let source = DiffSource::open(&old, &new, layout)?;
+/// Serve a live diff of two files or revisions.
+pub async fn run_diff(spec: DiffSpec, layout: Layout, opts: ServerOptions) -> anyhow::Result<()> {
+    let source = DiffSource::open(spec, layout)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], opts.port));
     let listener = TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
@@ -390,15 +408,14 @@ pub async fn run_diff(
     serve_diff(source, listener, opts).await
 }
 
-/// Start serving a diff of `old` against `new` on the given listener.
+/// Start serving a diff on the given listener.
 pub async fn start_diff(
-    old: PathBuf,
-    new: PathBuf,
+    spec: DiffSpec,
     layout: Layout,
     listener: TcpListener,
     opts: ServerOptions,
 ) -> anyhow::Result<()> {
-    serve_diff(DiffSource::open(&old, &new, layout)?, listener, opts).await
+    serve_diff(DiffSource::open(spec, layout)?, listener, opts).await
 }
 
 async fn serve_diff(
@@ -406,7 +423,13 @@ async fn serve_diff(
     listener: TcpListener,
     opts: ServerOptions,
 ) -> anyhow::Result<()> {
-    let content_html = source.render(opts.theme.active_data().syntax.as_ref())?;
+    let diff = source.diff(opts.theme.active_data().syntax.as_ref())?;
+    if diff.identical
+        && let Some(note) = &source.identical_note
+    {
+        eprintln!("birta: {note}");
+    }
+    let content_html = diff.html;
     // Diff mode serves no files besides the page, so this is never read
     let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -1317,12 +1340,17 @@ mod tests {
         let (old, new) = (blob.join("notes.md"), dir.path().join("notes.md"));
         std::fs::write(&old, "a\n").unwrap();
         std::fs::write(&new, "b\n").unwrap();
-        let source = DiffSource::open(&old, &new, Layout::Auto).unwrap();
+        let spec = |old: &StdPath, new: &StdPath| DiffSpec {
+            old: DiffInput::Path(old.to_path_buf()),
+            new: DiffInput::Path(new.to_path_buf()),
+            identical_note: None,
+        };
+        let source = DiffSource::open(spec(&old, &new), Layout::Auto).unwrap();
         assert_eq!(source.labels, ["notes.md (old)", "notes.md (new)"]);
         assert_eq!(source.title, "notes.md");
 
         let null = StdPath::new("/dev/null");
-        let source = DiffSource::open(null, &new, Layout::Auto).unwrap();
+        let source = DiffSource::open(spec(null, &new), Layout::Auto).unwrap();
         assert_eq!(source.labels, ["/dev/null", "notes.md"]);
         assert_eq!(source.title, "/dev/null \u{2194} notes.md");
         assert_eq!(source.files(), [new.canonicalize().unwrap()]);
