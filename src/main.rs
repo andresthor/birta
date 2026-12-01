@@ -54,6 +54,10 @@ struct Cli {
     #[arg(long, help_heading = "Server")]
     no_open: bool,
 
+    /// Keep serving after the last tab closes, until Ctrl-C or SIGTERM
+    #[arg(long, conflicts_with = "static_mode", help_heading = "Server")]
+    keep_alive: bool,
+
     /// Render a self-contained HTML bundle (crawls linked files), open it, and exit
     #[arg(long = "static", help_heading = "Server")]
     static_mode: bool,
@@ -265,6 +269,7 @@ async fn main() -> anyhow::Result<()> {
             features: merged.features,
             keybindings_json,
             variant_explicit,
+            keep_alive: cli.keep_alive,
         };
         let Some(spec) = diff_spec else {
             anyhow::bail!("missing required argument: FILE");
@@ -290,6 +295,7 @@ async fn main() -> anyhow::Result<()> {
             features: merged.features,
             keybindings_json,
             variant_explicit,
+            keep_alive: cli.keep_alive,
         };
         return birta::server::run_stdin(&markdown, opts).await;
     }
@@ -341,6 +347,7 @@ async fn main() -> anyhow::Result<()> {
         features: merged.features,
         keybindings_json,
         variant_explicit,
+        keep_alive: cli.keep_alive,
     };
     birta::server::run(file, opts).await
 }

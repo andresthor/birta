@@ -42,6 +42,7 @@ async fn start_server(tmpfile: &NamedTempFile) -> u16 {
             features: birta::render::Features::CLI,
             keybindings_json: "{}".to_string(),
             variant_explicit: false,
+            keep_alive: false,
         };
         birta::server::start(path, listener, opts).await.unwrap();
     });
