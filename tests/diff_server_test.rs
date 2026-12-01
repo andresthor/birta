@@ -43,15 +43,14 @@ async fn start_diff_server(old: &Path, new: &Path) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        birta::server::start_diff(
-            old,
-            new,
-            birta_core::diff::Layout::Auto,
-            listener,
-            options(),
-        )
-        .await
-        .unwrap();
+        let spec = birta::diff_input::DiffSpec {
+            old: old.into(),
+            new: new.into(),
+            identical_note: None,
+        };
+        birta::server::start_diff(spec, birta_core::diff::Layout::Auto, listener, options())
+            .await
+            .unwrap();
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     port
@@ -137,6 +136,43 @@ async fn editing_a_side_pushes_a_fresh_diff() {
 
     // A reload gets the new diff too, not the one from startup
     assert!(get(port, "/").await.contains("second"));
+}
+
+#[tokio::test]
+async fn a_revision_side_stays_fixed_while_the_file_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = dir.path().join("notes.md");
+    std::fs::write(&new, "# Title\n\nfirst\n").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let spec = birta::diff_input::DiffSpec {
+        old: birta::diff_input::DiffInput::Revision {
+            label: "HEAD~1:notes.md".to_string(),
+            text: "# Title\n\ncommitted\n".to_string(),
+        },
+        new: new.clone().into(),
+        identical_note: None,
+    };
+    tokio::spawn(async move {
+        birta::server::start_diff(spec, birta_core::diff::Layout::Auto, listener, options())
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let page = get(port, "/").await;
+    assert!(page.contains("HEAD~1:notes.md") && page.contains("committed"));
+
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let (mut ws, _) = connect_async(&url).await.expect("failed to connect");
+    let _ = timeout(Duration::from_secs(5), ws.next()).await.unwrap();
+
+    std::fs::write(&new, "# Title\n\nsecond\n").unwrap();
+    let html = next_content(&mut ws).await;
+    assert!(
+        html.contains("committed") && html.contains("second"),
+        "{html}"
+    );
 }
 
 #[tokio::test]

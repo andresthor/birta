@@ -14,6 +14,8 @@ use clap::Parser;
   birta --light --no-header README.md    Light mode, no chrome
   birta --reading-mode README.md         Distraction-free reading
   birta --diff old.md new.md             Live diff of two files
+  birta --diff notes.md                  Uncommitted changes, against HEAD
+  birta --diff HEAD~1:notes.md notes.md  What the last commit changed
   birta --list-themes                    Show available themes
   cat notes.md | birta -                 Preview from stdin
 
@@ -26,10 +28,12 @@ struct Cli {
     file: Option<PathBuf>,
 
     // -- Diff -----------------------------------------------------------------
-    /// Show a live diff of OLD against NEW instead of a preview
+    /// Show a live diff of OLD against NEW instead of a preview. Either side may be
+    /// REV:PATH, a file at a git revision (HEAD~1:notes.md). With one FILE,
+    /// compares HEAD:FILE with FILE
     #[arg(
         long,
-        num_args = 2,
+        num_args = 1..=2,
         action = clap::ArgAction::Set,
         value_names = ["OLD", "NEW"],
         conflicts_with_all = ["file", "static_mode"],
@@ -175,18 +179,12 @@ async fn main() -> anyhow::Result<()> {
     if cli.diff_layout.is_some() && cli.diff.is_none() {
         anyhow::bail!("--diff-layout needs --diff <OLD> <NEW>");
     }
-    let diff_files = match cli.diff {
-        Some(paths) => {
-            for path in &paths {
-                if !path.exists() {
-                    anyhow::bail!("file not found: {}", path.display());
-                }
-            }
-            Some(paths)
-        }
-        None => None,
-    };
-    let file = match (&diff_files, cli.file) {
+    let diff_spec = cli
+        .diff
+        .as_deref()
+        .map(birta::diff_input::DiffSpec::from_args)
+        .transpose()?;
+    let file = match (&diff_spec, cli.file) {
         (Some(_), _) => None,
         (None, Some(file)) => Some(file),
         (None, None) => anyhow::bail!("missing required argument: FILE"),
@@ -268,11 +266,10 @@ async fn main() -> anyhow::Result<()> {
             keybindings_json,
             variant_explicit,
         };
-        let Some([old, new]) = diff_files.and_then(|paths| <[PathBuf; 2]>::try_from(paths).ok())
-        else {
-            anyhow::bail!("--diff takes exactly two files");
+        let Some(spec) = diff_spec else {
+            anyhow::bail!("missing required argument: FILE");
         };
-        return birta::server::run_diff(old, new, cli.diff_layout.unwrap_or_default().into(), opts)
+        return birta::server::run_diff(spec, cli.diff_layout.unwrap_or_default().into(), opts)
             .await;
     };
 

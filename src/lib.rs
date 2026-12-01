@@ -1,4 +1,5 @@
 pub mod config;
+pub mod diff_input;
 pub mod options;
 pub mod render;
 pub mod server;

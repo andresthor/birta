@@ -45,7 +45,7 @@
 - **GitHub-style rendering** — full GFM compliance via comrak, including tables, task lists, footnotes, alerts, and math
 - **Live reload** — file changes push to the browser instantly over WebSocket
 - **Raw mode** — toggle between rendered preview and syntax-highlighted source with line numbers
-- **Live diff** — `birta --diff old.md new.md` shows a highlighted source diff, side by side or unified, and updates as either file changes
+- **Live diff** — `birta --diff old.md new.md` shows a highlighted source diff, side by side or unified, and updates as either file changes; either side can be a git revision (`HEAD~1:notes.md`)
 - **11 bundled themes** — github, catppuccin, dracula, gruvbox, nord, rose-pine, tokyo-night, and more, with runtime hot-swap
 - **Syntax highlighting** — server-side via syntect, with per-theme tmTheme support
 - **Reading mode** — distraction-free viewing with scroll progress indicator
@@ -150,7 +150,22 @@ birta --diff old.md new.md
 birta --diff-layout unified --diff old.md new.md   # auto (default), unified or split
 ```
 
-`auto` shows the diff side by side when the window is wide enough and unified when it's narrow. Put other flags before `--diff`, since it takes the next two arguments as its files.
+`auto` shows the diff side by side when the window is wide enough and unified when it's narrow. Put other flags before `--diff`, since it takes the next one or two arguments as its files.
+
+Either side can be a file at a git revision, written `REV:PATH` with the path relative to the current directory. A file that exists on disk wins, so names with a colon still work. Only working files reload live; a revision side is fixed.
+
+```bash
+birta --diff notes.md                         # uncommitted changes: HEAD:notes.md against notes.md
+birta --diff HEAD~1:notes.md notes.md         # what the last commit changed, plus any uncommitted edits
+birta --diff HEAD~1:notes.md HEAD:notes.md    # exactly what the last commit changed
+birta --diff main:docs/guide.md docs/guide.md # against another branch
+```
+
+For an agent showing someone what it just committed, the `HEAD~1` form is the one to use: once the file is committed, `birta --diff notes.md` finds nothing to show and says so. It also stays live, so further edits show up as they land:
+
+```bash
+git commit -am "Rewrite the setup section" && birta --diff HEAD~1:README.md README.md
+```
 
 Use birta as a `git difftool` for markdown:
 
