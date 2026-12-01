@@ -49,6 +49,8 @@ pub struct ServerOptions {
     pub keybindings_json: String,
     /// Variant was explicitly chosen via `--light`/`--dark` or config.
     pub variant_explicit: bool,
+    /// Keep serving after the last tab closes, until a signal stops the process.
+    pub keep_alive: bool,
 }
 
 /// One side of a diff. Pipes and devices (`<(git show ...)`, `/dev/null`) are
@@ -200,6 +202,7 @@ pub(crate) struct AppState {
     pub(crate) variant_explicit: bool,
     /// Epoch seconds of the last HTTP request (prevents premature auto-shutdown).
     pub(crate) last_request: AtomicU64,
+    pub(crate) keep_alive: bool,
 }
 
 pub async fn run(file: PathBuf, opts: ServerOptions) -> anyhow::Result<()> {
@@ -278,6 +281,7 @@ pub async fn run_stdin(markdown: &str, opts: ServerOptions) -> anyhow::Result<()
         features: opts.features,
         variant_explicit: opts.variant_explicit,
         keybindings_json: opts.keybindings_json,
+        keep_alive: opts.keep_alive,
         last_request: AtomicU64::new(now_secs()),
     });
 
@@ -363,6 +367,7 @@ pub async fn start(
         features: opts.features,
         variant_explicit: opts.variant_explicit,
         keybindings_json: opts.keybindings_json,
+        keep_alive: opts.keep_alive,
         last_request: AtomicU64::new(now_secs),
     });
 
@@ -466,6 +471,7 @@ async fn serve_diff(
         features: opts.features,
         variant_explicit: opts.variant_explicit,
         keybindings_json: opts.keybindings_json,
+        keep_alive: opts.keep_alive,
         last_request: AtomicU64::new(now_secs()),
     });
 
@@ -480,37 +486,40 @@ async fn serve_diff(
 }
 
 async fn shutdown_signal(state: Arc<AppState>) {
+    let auto_shutdown = async {
+        if state.keep_alive {
+            std::future::pending::<()>().await;
+        }
+        auto_shutdown_loop(state).await;
+    };
+
+    tokio::select! {
+        () = stop_requested() => eprintln!("\nbirta: shutting down..."),
+        () = auto_shutdown => {},
+    }
+}
+
+/// Ctrl-C, or SIGTERM from a supervisor or wrapper script.
+async fn stop_requested() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
             .expect("failed to listen for ctrl-c");
-        eprintln!("\nbirta: shutting down...");
     };
 
-    let auto_shutdown = async {
-        loop {
-            state.all_disconnected.notified().await;
-
-            if state.connections.load(Ordering::Relaxed) == 0 {
-                break;
-            }
-        }
-
-        tokio::time::sleep(SHUTDOWN_GRACE_PERIOD).await;
-
-        if state.connections.load(Ordering::Relaxed) == 0
-            && now_secs().saturating_sub(state.last_request.load(Ordering::Relaxed))
-                >= SHUTDOWN_GRACE_PERIOD.as_secs()
-        {
-            eprintln!("birta: all tabs closed, shutting down...");
-        } else {
-            Box::pin(auto_shutdown_loop(state)).await;
-        }
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to listen for SIGTERM")
+            .recv()
+            .await;
     };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
 
     tokio::select! {
         () = ctrl_c => {},
-        () = auto_shutdown => {},
+        () = terminate => {},
     }
 }
 
@@ -1069,6 +1078,7 @@ mod tests {
             variant_explicit: false,
             keybindings_json: "{}".to_string(),
             last_request: AtomicU64::new(0),
+            keep_alive: false,
         })
     }
 
@@ -1153,6 +1163,7 @@ mod tests {
             variant_explicit: false,
             keybindings_json: "{}".to_string(),
             last_request: AtomicU64::new(0),
+            keep_alive: false,
         });
         router(state)
     }
@@ -1315,6 +1326,7 @@ mod tests {
             variant_explicit: false,
             keybindings_json: "{}".to_string(),
             last_request: AtomicU64::new(0),
+            keep_alive: false,
         });
         let app = router(state);
 
