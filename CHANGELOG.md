@@ -11,11 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- birta --diff reads files at git revisions
-
-### Fixed
-
-- read revisions as a checkout would, from the file's own repo
+- birta --diff reads files at git revisions (`birta --diff HEAD~1:notes.md notes.md`), and `birta --diff FILE` compares a file with HEAD
 
 ## [0.11.0](https://github.com/hugvit/birta/compare/v0.10.6...v0.11.0) - 2026-11-27
 
