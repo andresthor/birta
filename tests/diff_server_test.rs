@@ -265,7 +265,7 @@ async fn diff_mode_serves_no_files() {
 }
 
 #[tokio::test]
-async fn one_save_sends_a_few_diffs_then_stops() {
+async fn one_save_sends_one_diff() {
     let dir = tempfile::tempdir().unwrap();
     let (old, new) = write_pair(dir.path(), "# Title\n", "# Title\n\nfirst\n");
     let port = start_diff_server(&old, &new).await;
@@ -285,5 +285,5 @@ async fn one_save_sends_a_few_diffs_then_stops() {
     while let Ok(Some(Ok(_))) = tokio::time::timeout_at(deadline, ws.next()).await {
         count += 1;
     }
-    assert!((1..=2).contains(&count), "{count} updates for one save");
+    assert_eq!(count, 1, "{count} updates for one save");
 }

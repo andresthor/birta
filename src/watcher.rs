@@ -9,7 +9,7 @@ use tokio::sync::broadcast;
 use crate::render;
 use crate::server::{AppState, ContentUpdate};
 
-/// A file's modification time and length.
+/// When a file last changed, and its length.
 ///
 /// notify reports birta's own reads as changes, so the watcher compares
 /// stamps instead of contents: `stat` raises no event, a read does.
@@ -17,7 +17,21 @@ type Stamp = (SystemTime, u64);
 
 fn stamp(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+    Some((changed_at(&meta)?, meta.len()))
+}
+
+/// The later of mtime and ctime: `mv`, `cp -p` and `rsync -t` can set mtime back, but not ctime.
+#[cfg(unix)]
+fn changed_at(meta: &std::fs::Metadata) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let ctime = SystemTime::UNIX_EPOCH
+        + Duration::new(u64::try_from(meta.ctime()).ok()?, meta.ctime_nsec() as u32);
+    Some(meta.modified().ok()?.max(ctime))
+}
+
+#[cfg(not(unix))]
+fn changed_at(meta: &std::fs::Metadata) -> Option<SystemTime> {
+    meta.modified().ok()
 }
 
 /// Watch a directory recursively and broadcast rendered HTML for changed `.md` files.
@@ -61,13 +75,13 @@ pub(crate) fn watch_dir(
                 ) {
                     continue;
                 }
-                let Some(now) = stamp(&path) else {
+                let Some(current) = stamp(&path) else {
                     continue;
                 };
-                match seen.insert(path.clone(), now) {
-                    Some(prev) if prev == now => {}
+                match seen.insert(path.clone(), current) {
+                    Some(prev) if prev == current => {}
                     // Unseen and unmodified since the watch began, so the page already shows it
-                    None if now.0 <= started => {}
+                    None if current.0 <= started => {}
                     _ => {
                         changed.insert(path);
                     }
@@ -167,11 +181,11 @@ pub(crate) fn watch_diff(
             if !touched {
                 return;
             }
-            let now = stamps(&files);
-            if now == last {
+            let current = stamps(&files);
+            if current == last {
                 return;
             }
-            last = now;
+            last = current;
             let Some(diff) = state.diff.as_ref() else {
                 return;
             };

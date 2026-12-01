@@ -136,22 +136,22 @@ async fn count_content(
     count
 }
 
-/// A file last written before the server started, as in normal use.
+/// A file last changed before the server started, as in normal use.
 ///
-/// Its own directory keeps other tests' writes out of the watch.
-fn settled_file(content: &str) -> (tempfile::TempDir, NamedTempFile) {
+/// Its own directory keeps other tests' writes out of the watch. The pause
+/// clears the watcher's one-second slack, since ctime can't be set back.
+async fn settled_file(content: &str) -> (tempfile::TempDir, NamedTempFile) {
     let dir = tempfile::tempdir().unwrap();
     let mut tmpfile = TempBuilder::new().suffix(".md").tempfile_in(&dir).unwrap();
     write!(tmpfile, "{content}").unwrap();
     tmpfile.flush().unwrap();
-    let past = std::time::SystemTime::now() - Duration::from_secs(60);
-    tmpfile.as_file().set_modified(past).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     (dir, tmpfile)
 }
 
 #[tokio::test]
-async fn one_write_sends_a_few_updates_then_stops() {
-    let (_dir, tmpfile) = settled_file("# Before");
+async fn one_write_sends_one_update() {
+    let (_dir, tmpfile) = settled_file("# Before").await;
     let port = start_server(&tmpfile).await;
     let url = format!("ws://127.0.0.1:{port}/ws");
     let (mut ws, _) = connect_async(&url).await.expect("failed to connect");
@@ -160,12 +160,12 @@ async fn one_write_sends_a_few_updates_then_stops() {
     std::fs::write(tmpfile.path(), "# After").unwrap();
 
     let count = count_content(&mut ws, Duration::from_secs(3)).await;
-    assert!((1..=2).contains(&count), "{count} updates for one write");
+    assert_eq!(count, 1, "{count} updates for one write");
 }
 
 #[tokio::test]
 async fn reading_the_file_sends_no_update() {
-    let (_dir, tmpfile) = settled_file("# Untouched");
+    let (_dir, tmpfile) = settled_file("# Untouched").await;
     let port = start_server(&tmpfile).await;
     let url = format!("ws://127.0.0.1:{port}/ws");
     let (mut ws, _) = connect_async(&url).await.expect("failed to connect");
@@ -175,4 +175,28 @@ async fn reading_the_file_sends_no_update() {
 
     let count = count_content(&mut ws, Duration::from_secs(3)).await;
     assert_eq!(count, 0, "a read sent {count} updates");
+}
+
+#[tokio::test]
+async fn replacing_with_an_older_file_sends_an_update() {
+    let (dir, tmpfile) = settled_file("# Current").await;
+    let port = start_server(&tmpfile).await;
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let (mut ws, _) = connect_async(&url).await.expect("failed to connect");
+    let _ = timeout(Duration::from_secs(5), ws.next()).await.unwrap();
+
+    // `mv` keeps the draft's old mtime
+    let draft = dir.path().join("draft.txt");
+    std::fs::write(&draft, "# Draft").unwrap();
+    let past = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&draft)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    std::fs::rename(&draft, tmpfile.path()).unwrap();
+
+    let count = count_content(&mut ws, Duration::from_secs(3)).await;
+    assert_eq!(count, 1, "{count} updates for one replace");
 }
