@@ -497,10 +497,13 @@ async fn serve_diff(
     Ok(())
 }
 
-type Watcher = notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>;
-
 /// The state for serving `source`, with its render worker and file watcher running.
-fn diff_state(source: DiffSource, opts: ServerOptions) -> anyhow::Result<(Arc<AppState>, Watcher)> {
+///
+/// The watcher runs until the returned box is dropped.
+fn diff_state(
+    source: DiffSource,
+    opts: ServerOptions,
+) -> anyhow::Result<(Arc<AppState>, Box<dyn Send>)> {
     let syntax = opts.theme.active_data().syntax.clone();
     let syntax_id = SyntaxId::of(&opts.theme);
     let content_html = source.initial_html(syntax.as_ref())?;
@@ -544,18 +547,18 @@ fn diff_state(source: DiffSource, opts: ServerOptions) -> anyhow::Result<(Arc<Ap
         last_request: AtomicU64::new(now_secs()),
     });
 
-    let debouncer = match &state.diff {
+    let watcher: Box<dyn Send> = match &state.diff {
         Some(DiffSource::Folders(folder)) => {
             folder.start(syntax, syntax_id, publish_to(&state))?;
-            let debouncer = watcher::watch_folder_diff(Arc::clone(&state))?;
+            let watcher = watcher::watch_folder_diff(Arc::clone(&state))?;
             // Edits made between the first scan and the watch would otherwise wait for the next one
             folder.request(Job::Rescan);
-            debouncer
+            Box::new(watcher)
         }
-        _ => watcher::watch_diff(tx, Arc::clone(&state))?,
+        _ => Box::new(watcher::watch_diff(tx, Arc::clone(&state))?),
     };
 
-    Ok((state, debouncer))
+    Ok((state, watcher))
 }
 
 /// Publishes a folder diff's pages to every client. It runs on the render
@@ -1587,27 +1590,36 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn reading_a_folder_diff_walks_and_diffs_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
-        nested_tree(&old, "old");
-        nested_tree(&new, "new");
-        let spec = DiffSpec::from_args(&[old.clone(), new.clone()]).unwrap();
+    /// Serves a folder diff of `old` and `new`, with its watcher running, once every card has
+    /// rendered and the wakes from that work have run their jobs.
+    async fn settled_folder_diff(
+        old: &std::path::Path,
+        new: &std::path::Path,
+    ) -> (Arc<AppState>, Box<dyn Send>, (usize, usize, usize)) {
+        let spec = DiffSpec::from_args(&[old.to_path_buf(), new.to_path_buf()]).unwrap();
         let source = DiffSource::open(spec, Layout::Auto).unwrap();
-        let (state, _watcher) = diff_state(source, server_options()).unwrap();
+        let (state, watcher) = diff_state(source, server_options()).unwrap();
+        let counts = settle(&state).await;
+        (state, watcher, counts)
+    }
+
+    fn folder(state: &AppState) -> &crate::diff_tree::FolderDiff {
         let Some(DiffSource::Folders(folder)) = &state.diff else {
             panic!("not a folder diff");
         };
+        folder
+    }
 
-        // Settled: every card rendered, and the wakes from those reads have run their jobs
+    /// Waits until walks, diffs and jobs stop moving, and returns them.
+    async fn settle(state: &AppState) -> (usize, usize, usize) {
+        let folder = folder(state);
         let until = std::time::Instant::now() + Duration::from_secs(30);
         let mut last = folder.counts();
         loop {
             tokio::time::sleep(Duration::from_millis(1000)).await;
             let now = folder.counts();
             if now == last && !folder.page().contains("data-pending") {
-                break;
+                return last;
             }
             assert!(
                 std::time::Instant::now() < until,
@@ -1615,6 +1627,15 @@ mod tests {
             );
             last = now;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reading_a_folder_diff_walks_and_diffs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        nested_tree(&old, "old");
+        nested_tree(&new, "new");
+        let (state, _watcher, last) = settled_folder_diff(&old, &new).await;
         assert_eq!(last.1, 50, "one diff per file");
 
         let mut updates = state.tx.subscribe();
@@ -1622,11 +1643,54 @@ mod tests {
         read_everything(&new);
         tokio::time::sleep(Duration::from_secs(3)).await;
 
-        let (scans, diffs, jobs) = folder.counts();
+        let (scans, diffs, _jobs) = folder(&state).counts();
         // inotify reports reads and listings, so the reads above did wake the worker
-        assert!(jobs > last.2, "the reads woke nothing");
+        #[cfg(target_os = "linux")]
+        assert!(_jobs > last.2, "the reads woke nothing");
         assert!(scans - last.0 <= 2, "{} walks", scans - last.0);
         assert_eq!(diffs, last.1, "a read re-rendered a card");
         assert!(updates.try_recv().is_err(), "a read sent an update");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_changed_just_before_the_walk_is_walked_again_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        nested_tree(&old, "old");
+        nested_tree(&new, "new");
+        // Every folder's stamp is too new to trust, so each side gets one more walk once it settles
+        std::fs::write(new.join("level0/late.md"), "# Late\n").unwrap();
+        let (state, _watcher, (scans, _, _)) = settled_folder_diff(&old, &new).await;
+        // Two at open, two for the first job, and at most two once the stamps settle
+        assert!(scans <= 6, "{scans} walks");
+        assert!(folder(&state).page().contains("level0/late.md"));
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(folder(&state).counts().0, scans, "walks went on while idle");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_folder_inside_a_root_is_not_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new, big) = (
+            dir.path().join("old"),
+            dir.path().join("new"),
+            dir.path().join("big"),
+        );
+        nested_tree(&old, "old");
+        nested_tree(&new, "new");
+        nested_tree(&big, "big");
+        std::os::unix::fs::symlink(&big, new.join("linked")).unwrap();
+        let (state, _watcher, last) = settled_folder_diff(&old, &new).await;
+        assert!(!folder(&state).page().contains("linked/"));
+
+        std::fs::write(big.join("level0/note0.md"), "# Edited behind the link\n").unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            folder(&state).counts().2,
+            last.2,
+            "an edit behind the link woke the worker"
+        );
     }
 }

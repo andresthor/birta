@@ -195,7 +195,7 @@ birta --diff /dev/null docs/   # an empty side: every file shows as added
 - A file that is hidden or ignored on one side only is still compared, so it does not show as added or removed.
 - Renames are not detected: a moved file shows as removed and added.
 - Both sides must be folders, or both files.
-- The page reloads live: a file added, removed or edited on either side updates its card, and the rest stay as they are. Edits behind `git difftool -d`'s symlinks count too. If a folder is deleted, the page keeps the last comparison and says so.
+- The page reloads live: a file added, removed or edited on either side updates its card, and the rest stay as they are. Edits behind `git difftool -d`'s symlinks count too. If a folder is deleted, the page keeps the last comparison and says so, and goes live again once the folder is back.
 
 | Limit | Value | Over the limit |
 |---|---|---|

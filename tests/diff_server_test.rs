@@ -521,51 +521,6 @@ fn status_of(page: &str, path: &str) -> Option<String> {
     cards(page).remove(path).map(|(status, _)| status)
 }
 
-/// Fifty markdown files in five nested folders, each one different on the two sides.
-fn nested_pair() -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
-    for (root, version) in [(&old, "old"), (&new, "new")] {
-        let mut sub = PathBuf::new();
-        for depth in 0..5 {
-            sub.push(format!("level{depth}"));
-            for i in 0..10 {
-                let path = sub.join(format!("note{i}.md"));
-                let text = format!("# Note {depth}.{i}\n\n{version} text\n");
-                tree(root, &[(path.to_str().unwrap(), &text)]);
-            }
-        }
-    }
-    (dir, old, new)
-}
-
-fn read_everything(dir: &Path) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            read_everything(&path);
-        } else {
-            std::fs::read(&path).unwrap();
-        }
-    }
-}
-
-#[tokio::test]
-async fn reading_every_file_of_a_folder_diff_sends_nothing() {
-    let (_dir, old, new) = nested_pair();
-    let port = start_folder_diff_server(&old, &new).await;
-    let (mut ws, greeting) = folder_ws(port).await;
-    assert_eq!(
-        greeting.matches("<details class=\"birta-file\"").count(),
-        50
-    );
-
-    read_everything(&old);
-    read_everything(&new);
-    let pages = contents_within(&mut ws, Duration::from_secs(3)).await;
-    assert!(pages.is_empty(), "reads sent {} updates", pages.len());
-}
-
 #[tokio::test]
 async fn one_write_in_a_folder_sends_one_update_for_its_card() {
     let (_dir, old, new) = folder_pair();
@@ -799,4 +754,54 @@ async fn un_ignoring_a_folder_shows_its_files() {
             && !page.contains("data-pending")
     })
     .await;
+}
+
+/// Longer than a folder diff waits before it trusts a fresh folder stamp.
+const SETTLED: Duration = Duration::from_millis(1500);
+
+#[tokio::test]
+async fn a_root_deleted_and_recreated_is_watched_again() {
+    let (_dir, old, new) = folder_pair();
+    let port = start_folder_diff_server(&old, &new).await;
+    let (mut ws, _) = folder_ws(port).await;
+
+    std::fs::remove_dir_all(&old).unwrap();
+    content_until(&mut ws, |page| page.contains("birta-files-banner")).await;
+
+    tree(&old, &[("README.md", "# Readme\n\nback again\n")]);
+    let page = content_until(&mut ws, |page| {
+        !page.contains("birta-files-banner") && !page.contains("data-pending")
+    })
+    .await;
+    assert!(page.contains("back again"), "{page}");
+
+    // Past the recheck of the new folder's fresh stamps, only a watch on it sees this edit
+    tokio::time::sleep(SETTLED).await;
+    std::fs::write(
+        old.join("README.md"),
+        "# Readme\n\nedited after its return\n",
+    )
+    .unwrap();
+    content_until(&mut ws, |page| page.contains("edited after its return")).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_added_later_to_a_file_outside_is_watched() {
+    let (dir, old, new) = folder_pair();
+    let outside = dir.path().join("elsewhere");
+    tree(&outside, &[("late.md", "# Late\n\nfirst\n")]);
+    let port = start_folder_diff_server(&old, &new).await;
+    let (mut ws, _) = folder_ws(port).await;
+
+    std::os::unix::fs::symlink(outside.join("late.md"), new.join("late.md")).unwrap();
+    content_until(&mut ws, |page| {
+        status_of(page, "late.md").as_deref() == Some("added") && !page.contains("data-pending")
+    })
+    .await;
+
+    // Past the recheck of the folder's fresh stamp, only a watch on the target's folder sees this
+    tokio::time::sleep(SETTLED).await;
+    std::fs::write(outside.join("late.md"), "# Late\n\nedited at its target\n").unwrap();
+    content_until(&mut ws, |page| page.contains("edited at its target")).await;
 }
