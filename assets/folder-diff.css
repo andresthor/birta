@@ -116,10 +116,6 @@
   line-height: 24px;
 }
 
-.birta-files .birta-files-list li + li {
-  margin-top: 0;
-}
-
 .birta-files .birta-files-list a {
   min-width: 0;
   overflow: hidden;
@@ -201,7 +197,7 @@
 .birta-files .birta-file-body {
   display: block;
   content-visibility: auto;
-  contain-intrinsic-size: auto 400px;
+  contain-intrinsic-block-size: auto 400px;
 }
 
 .birta-files .birta-file-note {

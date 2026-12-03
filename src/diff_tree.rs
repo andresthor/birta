@@ -2,10 +2,11 @@
 //! rendering one page of per-file diff cards in a background worker.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
 use std::fmt::Write as _;
@@ -383,6 +384,7 @@ const NOTE_NOT_UTF8: &str = "Not shown: not valid UTF-8.";
 const NOTE_TOO_LARGE: &str = "Diff not shown: larger than 256 KiB.";
 const NOTE_MAX_FILES: &str = "Diff not rendered: the page shows at most 200 changed files. \
                               Compare a subfolder to see it.";
+const NOTE_FAILED: &str = "Not shown: the diff failed.";
 const NOTE_MAX_BYTES: &str = "Diff not rendered: the page shows at most 24 MiB of diffs. \
                               Compare a subfolder to see it.";
 
@@ -401,7 +403,6 @@ pub(crate) enum SyntaxId {
 
 impl SyntaxId {
     /// The identity of `theme`'s active syntax colours.
-    #[allow(dead_code)]
     pub(crate) fn of(theme: &ResolvedTheme) -> Self {
         match &theme.active_data().syntax {
             None => SyntaxId::Classes,
@@ -421,7 +422,6 @@ pub(crate) enum Job {
     /// Walk both folders again and render what changed.
     Rescan,
     /// Render with these syntax colours; a no-op when the id is unchanged.
-    #[allow(dead_code)]
     Theme(Option<SyntaxTheme>, SyntaxId),
 }
 
@@ -570,7 +570,6 @@ pub(crate) struct FolderDiff {
 
 impl FolderDiff {
     /// Scans both folders and builds a page of placeholders; nothing renders until [`start`](Self::start).
-    #[allow(dead_code)]
     pub(crate) fn open(spec: DiffSpec, layout: Layout) -> anyhow::Result<Self> {
         let (old_name, new_name) = (folder_label(&spec.old)?, folder_label(&spec.new)?);
         let (labels, title) = if old_name == new_name {
@@ -633,7 +632,6 @@ impl FolderDiff {
     }
 
     /// Spawns the render worker, which calls `publish` with each new page; later calls do nothing.
-    #[allow(dead_code)]
     pub(crate) fn start(
         &self,
         syntax: Option<SyntaxTheme>,
@@ -656,19 +654,16 @@ impl FolderDiff {
     }
 
     /// Queues a job for the worker; it never blocks on rendering.
-    #[allow(dead_code)]
     pub(crate) fn request(&self, job: Job) {
         let _ = self.jobs.send(job);
     }
 
     /// The page title: both folder names, or one when they match.
-    #[allow(dead_code)]
     pub(crate) fn title(&self) -> &str {
         &self.title
     }
 
     /// The newest page: placeholders until the worker publishes, then the last published page.
-    #[allow(dead_code)]
     pub(crate) fn page(&self) -> String {
         self.shared.lock().page.clone()
     }
@@ -786,17 +781,11 @@ impl Shared {
         syntax: (Option<&SyntaxTheme>, &SyntaxId),
         publish: &dyn Fn(String),
     ) {
-        let vanished = [(&self.old, &self.labels[0]), (&self.new, &self.labels[1])]
-            .into_iter()
-            .find(|(side, _)| side.vanished());
-        if let Some((_, label)) = vanished {
-            // A temp dir removed under --keep-alive would otherwise read as every file deleted
-            self.lock().frozen = Some(format!(
-                "{label} no longer exists; showing the last comparison."
-            ));
-            self.publish_if_changed(publish);
+        if self.freeze_if_vanished(publish) {
             return;
         }
+        // A frozen page is out of date whatever the job, and only a scan can tell
+        let rescan = rescan || self.lock().frozen.is_some();
         if rescan {
             match self.scan_sides() {
                 Ok((old, new)) => {
@@ -810,12 +799,55 @@ impl Shared {
                 }
             }
         }
-        let work = self.stale_cards(syntax.1);
-        if !work.is_empty() {
-            self.render_all(&work, syntax.0, publish);
+        // Skipped files found by one pass free cap slots, so the next pass renders more
+        let mut tried = HashSet::new();
+        let mut replaced = Vec::new();
+        loop {
+            let work: Vec<Work> = self
+                .stale_cards(syntax.1)
+                .into_iter()
+                .filter(|item| tried.insert((item.rel.clone(), item.capped)))
+                .collect();
+            if work.is_empty() {
+                break;
+            }
+            replaced.extend(self.render_all(&work, syntax.0, publish));
+        }
+        if self.vanished().is_some() {
+            // Files read while the root went away are not deletions; put the old cards back
+            let mut state = self.lock();
+            for (rel, card) in replaced.into_iter().rev() {
+                if let Some(entry) = state.entries.get_mut(&rel) {
+                    entry.card = card;
+                }
+            }
+            drop(state);
+            self.freeze_if_vanished(publish);
+            return;
         }
         self.publish_if_changed(publish);
         self.report_once();
+    }
+
+    /// The label of a disk root that no longer exists.
+    fn vanished(&self) -> Option<&str> {
+        [(&self.old, &self.labels[0]), (&self.new, &self.labels[1])]
+            .into_iter()
+            .find(|(side, _)| side.vanished())
+            .map(|(_, label)| label.as_str())
+    }
+
+    /// Freezes the page on its last comparison when a root is gone.
+    fn freeze_if_vanished(&self, publish: &dyn Fn(String)) -> bool {
+        let Some(label) = self.vanished() else {
+            return false;
+        };
+        // A temp dir removed under --keep-alive would otherwise read as every file deleted
+        self.lock().frozen = Some(format!(
+            "{label} no longer exists; showing the last comparison."
+        ));
+        self.publish_if_changed(publish);
+        true
     }
 
     /// The cards to render, in path order.
@@ -826,13 +858,18 @@ impl Shared {
             .iter()
             .filter(|(_, e)| e.status != Status::Unchanged);
         let mut work = Vec::new();
-        for (i, (rel, entry)) in changed.enumerate() {
-            let capped = i >= MAX_RENDERED;
+        let mut slots = 0;
+        for (rel, entry) in changed {
+            // Whether a file is skipped depends only on its bytes, so on its stamps
+            let known_skip = entry.card.as_ref().is_some_and(|card| {
+                card.skip.is_some() && (card.key.0, card.key.1) == (entry.old, entry.new)
+            });
+            let capped = !known_skip && slots >= MAX_RENDERED;
+            slots += usize::from(!known_skip);
             let key = (entry.old, entry.new, syntax_id.clone(), self.layout);
-            let fresh = entry
-                .card
-                .as_ref()
-                .is_some_and(|card| card.key == key && card.capped == capped);
+            let fresh = entry.card.as_ref().is_some_and(|card| {
+                card.key == key && (card.skip.is_some() || card.capped == capped)
+            });
             if !fresh {
                 work.push(Work {
                     rel: rel.clone(),
@@ -846,7 +883,14 @@ impl Shared {
     }
 
     /// Renders `work` on up to [`MAX_THREADS`] threads, publishing at most once per [`PUBLISH_EVERY`].
-    fn render_all(&self, work: &[Work], syntax: Option<&SyntaxTheme>, publish: &dyn Fn(String)) {
+    ///
+    /// Returns the cards it replaced, in order, so a job can undo them.
+    fn render_all(
+        &self,
+        work: &[Work],
+        syntax: Option<&SyntaxTheme>,
+        publish: &dyn Fn(String),
+    ) -> Vec<(RelPath, Option<Card>)> {
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .min(MAX_THREADS)
@@ -859,39 +903,71 @@ impl Shared {
                 let next = &next;
                 scope.spawn(move || {
                     while let Some(item) = work.get(next.fetch_add(1, AtomicOrdering::Relaxed)) {
-                        if done.send((item, self.render_card(item, syntax))).is_err() {
+                        let card = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            self.render_card(item, syntax)
+                        }))
+                        .unwrap_or_else(|_| Some(self.failed_card(item)));
+                        if done.send((item, card)).is_err() {
                             break;
                         }
                     }
                 });
             }
             drop(done);
+            let mut replaced = Vec::new();
             let mut last = Instant::now();
             loop {
                 match finished.recv_timeout(PUBLISH_EVERY.saturating_sub(last.elapsed())) {
-                    Ok((item, card)) => {
+                    // No card: a side vanished after the scan, so the entry stays stale
+                    Ok((_, None)) => {}
+                    Ok((item, Some(card))) => {
                         if let Some(entry) = self.lock().entries.get_mut(&item.rel) {
-                            entry.card = Some(card);
+                            let old = entry.card.replace(card);
+                            replaced.push((item.rel.clone(), old));
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
-                if last.elapsed() >= PUBLISH_EVERY {
+                if last.elapsed() >= PUBLISH_EVERY && self.vanished().is_none() {
                     self.publish_if_changed(publish);
                     last = Instant::now();
                 }
             }
-        });
+            replaced
+        })
     }
 
-    fn render_card(&self, item: &Work, syntax: Option<&SyntaxTheme>) -> Card {
+    fn failed_card(&self, item: &Work) -> Card {
+        let html = note_html(NOTE_FAILED);
+        Card {
+            key: item.key.clone(),
+            rev: fnv1a(html.as_bytes()),
+            html,
+            added: 0,
+            removed: 0,
+            skip: Some(NOTE_FAILED.to_string()),
+            capped: item.capped,
+        }
+    }
+
+    /// `None` when a side the scan saw is gone, which is not the same as an empty file.
+    fn render_card(&self, item: &Work, syntax: Option<&SyntaxTheme>) -> Option<Card> {
+        #[cfg(test)]
+        if item.rel.display() == PANIC_FILE {
+            panic!("diff failed");
+        }
         let read = |side: &FolderSide, present: bool| match side.path(&item.rel) {
             Some(path) if present => read_side(&path),
             _ => Side::Missing,
         };
-        let old = read(&self.old, item.status != Status::Added);
-        let new = read(&self.new, item.status != Status::Removed);
+        let (old_present, new_present) =
+            (item.status != Status::Added, item.status != Status::Removed);
+        let old = read(&self.old, old_present);
+        let new = read(&self.new, new_present);
+        if (old_present && old == Side::Missing) || (new_present && new == Side::Missing) {
+            return None;
+        }
         let skip = [&old, &new].into_iter().find_map(|side| match side {
             Side::Binary => Some(NOTE_BINARY.to_string()),
             Side::NotUtf8 => Some(NOTE_NOT_UTF8.to_string()),
@@ -939,7 +1015,7 @@ impl Shared {
             };
         }
         card.rev = fnv1a(card.html.as_bytes());
-        card
+        Some(card)
     }
 
     fn publish_if_changed(&self, publish: &dyn Fn(String)) {
@@ -1077,7 +1153,7 @@ impl Shared {
             let id = anchor(rel);
             let path = escape(&rel.display());
             let over_budget;
-            let (body, rev) = match &entry.card {
+            let (body, body_rev) = match &entry.card {
                 None => {
                     let body =
                         format!("<div class=\"birta-file-note\" data-pending>{NOTE_PENDING}</div>");
@@ -1102,6 +1178,11 @@ impl Shared {
                 .card
                 .as_ref()
                 .is_none_or(|card| card.added + card.removed <= COLLAPSE_LINES);
+            let stat = card_stat(entry.card.as_ref());
+            // The client keeps a card whose rev is unchanged, head included
+            let status = entry.status.as_str();
+            let head = format!("{status}\0{stat}\0{open}\0{body_rev:016x}");
+            let rev = fnv1a(head.as_bytes());
             let _ = writeln!(
                 out,
                 "<details class=\"birta-file\" id=\"diff-{id}\" data-file-id=\"{id}\" \
@@ -1109,15 +1190,19 @@ impl Shared {
                  <summary class=\"birta-file-head\">{CHEVRON}\
                  <span class=\"birta-file-path\" title=\"{path}\">{path}</span>{}</summary>\
                  <div class=\"birta-file-body\">{body}</div></details>",
-                entry.status.as_str(),
+                status,
                 if open { " open" } else { "" },
-                card_stat(entry.card.as_ref()),
+                stat,
             );
         }
         out.push_str("</div>");
         out
     }
 }
+
+/// A file name that makes `render_card` panic, to test that a panic stays in its card.
+#[cfg(test)]
+const PANIC_FILE: &str = "birta-test-panic.md";
 
 /// Files whose diff is not shown because a side is binary, too large and so on.
 fn skipped(state: &FolderState) -> usize {
@@ -1826,17 +1911,27 @@ mod tests {
         diff.request(Job::Theme(None, SyntaxId::Classes));
         jobs_done(&diff, 2);
         assert_eq!(diffs(&diff), rendered);
-        assert!(pages.try_recv().is_err());
-        assert_eq!(diff.page(), page);
 
+        // Jobs run in order, so once this one has rendered, the two above rendered nothing
         let other = SyntaxId::Theme {
             theme: "dracula".into(),
             variant: Variant::Dark,
             syntax: "Dracula".into(),
         };
         diff.request(Job::Theme(None, other));
+        let until = Instant::now() + Duration::from_secs(30);
+        while diffs(&diff) < rendered * 2 {
+            assert!(
+                Instant::now() < until,
+                "the new syntax id did not re-render"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         jobs_done(&diff, 3);
         assert_eq!(diffs(&diff), rendered * 2);
+        // Class-mode cards render the same bytes under either id
+        assert!(pages.try_recv().is_err());
+        assert_eq!(diff.page(), page);
     }
 
     #[test]
@@ -2085,5 +2180,132 @@ mod tests {
 
     fn rel(path: &str) -> RelPath {
         RelPath::new(Path::new(path))
+    }
+
+    /// The `data-rev` and the rest of the card for `path` on `page`.
+    fn card<'a>(page: &'a str, path: &str) -> (&'a str, &'a str) {
+        let start = page
+            .find(&format!("id=\"diff-{}\"", anchor(&rel(path))))
+            .unwrap();
+        let card = &page[start..];
+        let card = &card[..card.find("</details>").unwrap()];
+        let rev = card.split("data-rev=\"").nth(1).unwrap();
+        (&rev[..16], card)
+    }
+
+    #[test]
+    fn a_capped_card_changes_rev_when_its_head_does() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        for i in 0..=MAX_RENDERED + 1 {
+            let name = format!("f{i:03}.md");
+            fs::write(old.path().join(&name), format!("old {i}\n")).unwrap();
+            fs::write(new.path().join(&name), format!("new {i}\n")).unwrap();
+        }
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let pages = start(&diff);
+        let page = settled(&pages);
+        let (before, head) = card(&page, "f201.md");
+        assert!(head.contains(NOTE_MAX_FILES));
+        assert!(head.contains("+1</span>"));
+        let before = before.to_string();
+
+        fs::write(new.path().join("f201.md"), "a\nb\nc\nd\n").unwrap();
+        diff.request(Job::Rescan);
+        let page = settled(&pages);
+        let (after, head) = card(&page, "f201.md");
+        assert!(head.contains("+4</span>"));
+        assert_ne!(after, before);
+    }
+
+    #[test]
+    fn a_side_gone_after_the_scan_is_not_a_deletion() {
+        let (old, new) = sample();
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let pages = start(&diff);
+        let page = settled(&pages);
+        jobs_done(&diff, 1);
+        let (_, before) = card(&page, "docs/b.md");
+        assert!(before.contains("+2</span> <span class=\"birta-del\">-1</span>"));
+
+        // A new syntax id re-renders every card without a scan to notice the removal
+        fs::remove_file(old.path().join("docs/b.md")).unwrap();
+        let other = SyntaxId::Theme {
+            theme: "dracula".into(),
+            variant: Variant::Dark,
+            syntax: "Dracula".into(),
+        };
+        diff.request(Job::Theme(None, other.clone()));
+        jobs_done(&diff, 2);
+        let page = diff.page();
+        let (_, after) = card(&page, "docs/b.md");
+        assert!(after.contains("data-status=\"changed\""));
+        assert!(after.contains("+2</span> <span class=\"birta-del\">-1</span>"));
+
+        let item = Work {
+            rel: rel("docs/b.md"),
+            key: (None, None, other, Layout::Auto),
+            status: Status::Changed,
+            capped: false,
+        };
+        assert!(diff.shared.render_card(&item, None).is_none());
+    }
+
+    #[test]
+    fn a_panicking_diff_becomes_a_note() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        tree(new.path(), &[(PANIC_FILE, b"x\n"), ("fine.md", b"y\n")]);
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let page = settled(&start(&diff));
+        assert!(card(&page, PANIC_FILE).1.contains(&note_html(NOTE_FAILED)));
+        assert!(card(&page, "fine.md").1.contains("class=\"birta-diff\""));
+    }
+
+    #[test]
+    fn a_theme_job_after_the_root_returns_clears_the_banner() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new, away) = (
+            dir.path().join("old"),
+            dir.path().join("new"),
+            dir.path().join("away"),
+        );
+        tree(&old, &[("a.md", b"one\n")]);
+        tree(&new, &[("a.md", b"two\n")]);
+        let diff = FolderDiff::open(folders(&old, &new), Layout::Auto).unwrap();
+        let pages = start(&diff);
+        settled(&pages);
+
+        fs::rename(&old, &away).unwrap();
+        diff.request(Job::Rescan);
+        let page = pages.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(page.contains("birta-files-banner"));
+
+        fs::rename(&away, &old).unwrap();
+        diff.request(Job::Theme(None, SyntaxId::Classes));
+        let page = pages.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(!page.contains("birta-files-banner"));
+        assert!(page.contains("data-files=\"1\""));
+    }
+
+    #[test]
+    fn skipped_files_leave_cap_slots_to_rendered_ones() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        for i in 0..3 {
+            let name = format!("a{i}.md");
+            fs::write(old.path().join(&name), b"a\0").unwrap();
+            fs::write(new.path().join(&name), b"b\0").unwrap();
+        }
+        for i in 0..MAX_RENDERED {
+            let name = format!("f{i:03}.md");
+            fs::write(old.path().join(&name), format!("old {i}\n")).unwrap();
+            fs::write(new.path().join(&name), format!("new {i}\n")).unwrap();
+        }
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let page = settled(&start(&diff));
+        assert_eq!(page.matches(&note_html(NOTE_BINARY)).count(), 3);
+        assert!(!page.contains(NOTE_MAX_FILES));
+        assert_eq!(page.matches("class=\"birta-diff\"").count(), MAX_RENDERED);
     }
 }

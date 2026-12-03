@@ -110,6 +110,7 @@
     var CURRENT_PATH = '{{CURRENT_PATH}}';
     var INITIAL_VIEW = '{{INITIAL_VIEW}}';
     var DIFF_MODE = {{DIFF_MODE}};
+    var FOLDER_DIFF = {{FOLDER_DIFF}};
 
     var html = document.documentElement;
     var mdBody = document.getElementById('content');
@@ -476,6 +477,149 @@
       });
     }
 
+    // --- Folder diff: keyed patches and collapse state ---
+    function storedCollapsed() {
+      try { return JSON.parse(sessionStorage.getItem('birta-collapsed')) || []; } catch(e) { return []; }
+    }
+
+    function storeCollapsed(ids) {
+      try { sessionStorage.setItem('birta-collapsed', JSON.stringify(ids)); } catch(e) {}
+    }
+
+    function folderCards(root) {
+      return Array.prototype.filter.call(root.children, function(el) {
+        return el.classList.contains('birta-file');
+      });
+    }
+
+    function applyCollapsed() {
+      storedCollapsed().forEach(function(id) {
+        var card = document.getElementById('diff-' + id);
+        if (card && card.classList.contains('birta-file')) card.open = false;
+      });
+    }
+
+    function openFolds(card) {
+      return Array.prototype.map.call(card.querySelectorAll('details.diff-fold[open]'), function(fold) {
+        return fold.getAttribute('data-old') + ':' + fold.getAttribute('data-new');
+      });
+    }
+
+    function reopenFolds(card, keys) {
+      card.querySelectorAll('details.diff-fold').forEach(function(fold) {
+        if (keys.indexOf(fold.getAttribute('data-old') + ':' + fold.getAttribute('data-new')) !== -1) {
+          fold.open = true;
+        }
+      });
+    }
+
+    function scrollAnchor() {
+      // At the top the reader sees the summary, which may grow, so hold nothing
+      if (window.scrollY <= 0) return null;
+      var cards = mdBody.querySelectorAll('.birta-file');
+      for (var i = 0; i < cards.length; i++) {
+        var rect = cards[i].getBoundingClientRect();
+        if (rect.bottom > 0) return { id: cards[i].id, top: rect.top };
+      }
+      return null;
+    }
+
+    function updateCard(card, fresh) {
+      var folds = openFolds(card);
+      card.querySelector('.birta-file-body').replaceWith(fresh.querySelector('.birta-file-body'));
+      var head = card.querySelector('.birta-file-head');
+      var stat = head.querySelector('.birta-files-stat');
+      var freshStat = fresh.querySelector('.birta-file-head .birta-files-stat');
+      if (stat) stat.remove();
+      if (freshStat) head.appendChild(freshStat);
+      // The open state belongs to the reader, not the server
+      Array.prototype.forEach.call(fresh.attributes, function(attr) {
+        if (attr.name !== 'open') card.setAttribute(attr.name, attr.value);
+      });
+      reopenFolds(card, folds);
+    }
+
+    // Patches a folder diff in place, so collapsed cards, open folds and scroll survive updates
+    function applyDiffHtml(html) {
+      var tpl = document.createElement('template');
+      tpl.innerHTML = html;
+      var fresh = tpl.content.querySelector('.birta-files');
+      var root = mdBody.querySelector('.birta-files');
+      if (!fresh || !root || root.parentNode !== mdBody) {
+        mdBody.innerHTML = html;
+        applyCollapsed();
+        return;
+      }
+      var anchor = scrollAnchor();
+      root.setAttribute('data-files', fresh.getAttribute('data-files'));
+
+      // The bar, list, note and banners hold no state, so they are replaced wholesale
+      Array.prototype.forEach.call(root.querySelectorAll(':scope > :not(.birta-file)'), function(el) {
+        el.remove();
+      });
+      var firstCard = folderCards(root)[0] || null;
+      var chrome = Array.prototype.filter.call(fresh.children, function(el) {
+        return !el.classList.contains('birta-file');
+      });
+      chrome.forEach(function(el) { root.insertBefore(el, firstCard); });
+
+      var existing = {};
+      folderCards(root).forEach(function(card) {
+        existing[card.getAttribute('data-file-id')] = card;
+      });
+      var prev = chrome.length ? chrome[chrome.length - 1] : null;
+      folderCards(fresh).forEach(function(card) {
+        var id = card.getAttribute('data-file-id');
+        var el = existing[id];
+        if (el) {
+          delete existing[id];
+          if (el.getAttribute('data-rev') !== card.getAttribute('data-rev')) updateCard(el, card);
+        } else {
+          el = card;
+        }
+        var next = prev ? prev.nextElementSibling : root.firstElementChild;
+        if (next !== el) root.insertBefore(el, next);
+        prev = el;
+      });
+      Object.keys(existing).forEach(function(id) { existing[id].remove(); });
+      applyCollapsed();
+
+      if (anchor) {
+        var card = document.getElementById(anchor.id);
+        if (card) {
+          var moved = card.getBoundingClientRect().top - anchor.top;
+          if (moved) window.scrollBy(0, moved);
+        }
+      }
+    }
+
+    if (FOLDER_DIFF) {
+      // toggle does not bubble, so listen in the capture phase
+      mdBody.addEventListener('toggle', function(e) {
+        var card = e.target;
+        if (!card.classList || !card.classList.contains('birta-file')) return;
+        var id = card.getAttribute('data-file-id');
+        var ids = storedCollapsed().filter(function(other) { return other !== id; });
+        if (!card.open) ids.push(id);
+        storeCollapsed(ids);
+      }, true);
+
+      mdBody.addEventListener('click', function(e) {
+        var button = e.target.closest('[data-action]');
+        if (!button) return;
+        var open = button.getAttribute('data-action') === 'expand-all';
+        if (!open && button.getAttribute('data-action') !== 'collapse-all') return;
+        var ids = [];
+        mdBody.querySelectorAll('.birta-file').forEach(function(card) {
+          card.open = open;
+          if (!open) ids.push(card.getAttribute('data-file-id'));
+        });
+        storeCollapsed(ids);
+      });
+
+      applyCollapsed();
+    }
+
     // --- WebSocket ---
     if (!STATIC_MODE) (function() {
       var status = document.getElementById('status');
@@ -534,7 +678,8 @@
               var content = msg.html + '\u0000' + (msg.source || '');
               if (content === shownContent) break;
               shownContent = content;
-              mdBody.innerHTML = msg.html;
+              if (FOLDER_DIFF) applyDiffHtml(msg.html);
+              else mdBody.innerHTML = msg.html;
               if (msg.source) sourceView.innerHTML = msg.source;
               if (msg.file_stats) {
                 var statsEl = document.getElementById('file-stats');
@@ -567,7 +712,8 @@
                 mermaidReady = false;
                 refreshCurrentPage();
               } else {
-                mdBody.innerHTML = msg.html;
+                if (FOLDER_DIFF) applyDiffHtml(msg.html);
+                else mdBody.innerHTML = msg.html;
                 if (msg.source) sourceView.innerHTML = msg.source;
                 renderMath();
                 mermaidReady = false;
@@ -621,7 +767,8 @@
           var content = freshHtml + '\u0000' + (freshSource || '');
           if (content === shownContent) return;
           shownContent = content;
-          mdBody.innerHTML = freshHtml;
+          if (FOLDER_DIFF) applyDiffHtml(freshHtml);
+          else mdBody.innerHTML = freshHtml;
           if (freshSource) sourceView.innerHTML = freshSource;
           renderMath();
           renderMermaid();

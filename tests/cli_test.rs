@@ -315,3 +315,15 @@ fn diff_in_a_one_commit_repo_suggests_nothing_it_cannot_run() {
         .stderr(predicate::str::contains("the repository's only commit"))
         .stderr(predicate::str::contains("HEAD~1").not());
 }
+
+#[test]
+fn diff_serves_two_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    for (side, text) in [("old", "# A\n"), ("new", "# B\n")] {
+        std::fs::create_dir(dir.path().join(side)).unwrap();
+        std::fs::write(dir.path().join(side).join("notes.md"), text).unwrap();
+    }
+    diff_in(dir.path(), &["old/", "new/"]).stderr(predicate::str::contains(
+        "birta: serving old \u{2194} new at http://",
+    ));
+}

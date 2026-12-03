@@ -17,6 +17,7 @@ use birta_core::diff::{DiffOptions, Layout};
 use birta_core::theme::SyntaxTheme;
 
 use crate::diff_input::{DEV_NULL, DiffInput, DiffSpec};
+use crate::diff_tree::{FolderDiff, Job, SyntaxId};
 use crate::render::{Features, Style};
 use crate::theme::{ResolvedTheme, ThemeRegistry, Variant};
 use crate::{render, template, watcher};
@@ -90,8 +91,72 @@ fn read_side(path: &StdPath) -> anyhow::Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))
 }
 
+/// What `--diff` compares: two files (or revisions), or two folders.
+pub(crate) enum DiffSource {
+    Files(FileDiff),
+    Folders(FolderDiff),
+}
+
+impl DiffSource {
+    /// Open two folders as a folder diff, anything else as a file diff.
+    pub(crate) fn open(spec: DiffSpec, layout: Layout) -> anyhow::Result<Self> {
+        if matches!(spec.old, DiffInput::Folder { .. } | DiffInput::EmptyFolder) {
+            Ok(DiffSource::Folders(FolderDiff::open(spec, layout)?))
+        } else {
+            Ok(DiffSource::Files(FileDiff::open(spec, layout)?))
+        }
+    }
+
+    pub(crate) fn title(&self) -> &str {
+        match self {
+            DiffSource::Files(diff) => &diff.title,
+            DiffSource::Folders(folder) => folder.title(),
+        }
+    }
+
+    /// The files to watch; a folder diff watches none yet.
+    pub(crate) fn files(&self) -> Vec<PathBuf> {
+        match self {
+            DiffSource::Files(diff) => diff.files(),
+            DiffSource::Folders(_) => Vec::new(),
+        }
+    }
+
+    /// The page to serve before any update: a file diff renders now, a folder
+    /// diff serves its placeholders until the worker publishes.
+    fn initial_html(&self, syntax: Option<&SyntaxTheme>) -> anyhow::Result<String> {
+        match self {
+            DiffSource::Files(source) => {
+                let diff = source.diff(syntax)?;
+                if diff.identical
+                    && let Some(note) = &source.identical_note
+                {
+                    eprintln!("birta: {note}");
+                }
+                Ok(diff.html)
+            }
+            DiffSource::Folders(folder) => Ok(folder.page()),
+        }
+    }
+
+    /// Re-read a file diff; a folder diff's page only changes through its worker.
+    pub(crate) fn render(&self, syntax: Option<&SyntaxTheme>) -> anyhow::Result<String> {
+        match self {
+            DiffSource::Files(diff) => diff.render(syntax),
+            DiffSource::Folders(folder) => Ok(folder.page()),
+        }
+    }
+
+    fn page_kind(&self) -> template::DiffPage {
+        match self {
+            DiffSource::Files(_) => template::DiffPage::File,
+            DiffSource::Folders(_) => template::DiffPage::Folder,
+        }
+    }
+}
+
 /// The two sides compared by `--diff`, with their column labels.
-pub(crate) struct DiffSource {
+pub(crate) struct FileDiff {
     old: DiffSide,
     new: DiffSide,
     labels: [String; 2],
@@ -100,7 +165,7 @@ pub(crate) struct DiffSource {
     identical_note: Option<String>,
 }
 
-impl DiffSource {
+impl FileDiff {
     /// Read both sides once, so an unreadable side fails before serving.
     pub(crate) fn open(spec: DiffSpec, layout: Layout) -> anyhow::Result<Self> {
         // Beside a revision label, a bare file name would hide which file it is
@@ -122,7 +187,7 @@ impl DiffSource {
             let title = format!("{old_name} \u{2194} {new_name}");
             ([old_name, new_name], title)
         };
-        Ok(DiffSource {
+        Ok(FileDiff {
             old: DiffSide::open(spec.old)?,
             new: DiffSide::open(spec.new)?,
             labels,
@@ -405,7 +470,7 @@ pub async fn run_diff(spec: DiffSpec, layout: Layout, opts: ServerOptions) -> an
     let listener = TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
 
-    eprintln!("birta: serving {} at http://{actual_addr}", source.title);
+    eprintln!("birta: serving {} at http://{actual_addr}", source.title());
 
     if !opts.no_open {
         let url = format!("http://{actual_addr}");
@@ -432,13 +497,9 @@ async fn serve_diff(
     listener: TcpListener,
     opts: ServerOptions,
 ) -> anyhow::Result<()> {
-    let diff = source.diff(opts.theme.active_data().syntax.as_ref())?;
-    if diff.identical
-        && let Some(note) = &source.identical_note
-    {
-        eprintln!("birta: {note}");
-    }
-    let content_html = diff.html;
+    let syntax = opts.theme.active_data().syntax.clone();
+    let syntax_id = SyntaxId::of(&opts.theme);
+    let content_html = source.initial_html(syntax.as_ref())?;
     // Diff mode serves no files besides the page, so this is never read
     let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -454,7 +515,7 @@ async fn serve_diff(
     let state = Arc::new(AppState {
         base_dir,
         source_file: None,
-        filename: source.title.clone(),
+        filename: source.title().to_string(),
         initial_relpath: None,
         diff: Some(source),
         custom_css: opts.custom_css,
@@ -479,7 +540,13 @@ async fn serve_diff(
         last_request: AtomicU64::new(now_secs()),
     });
 
-    let _debouncer = watcher::watch_diff(tx, Arc::clone(&state))?;
+    let _debouncer = match &state.diff {
+        Some(DiffSource::Folders(folder)) => {
+            folder.start(syntax, syntax_id, publish_to(&state))?;
+            None
+        }
+        _ => Some(watcher::watch_diff(tx, Arc::clone(&state))?),
+    };
 
     let app = router(state.clone());
     axum::serve(listener, app)
@@ -487,6 +554,25 @@ async fn serve_diff(
         .await?;
 
     Ok(())
+}
+
+/// Publishes a folder diff's pages to every client. It runs on the render
+/// worker's thread, outside the runtime, so it may wait for the lock.
+fn publish_to(state: &Arc<AppState>) -> impl Fn(String) + Send + 'static {
+    // Weak, as the state owns the worker's folder diff
+    let state = Arc::downgrade(state);
+    move |html: String| {
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        *state.current_html.blocking_write() = html.clone();
+        let _ = state.tx.send(ContentUpdate {
+            relpath: String::new(),
+            rendered_html: html,
+            source_html: String::new(),
+            file_stats: String::new(),
+        });
+    }
 }
 
 async fn shutdown_signal(state: Arc<AppState>) {
@@ -597,7 +683,7 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
         static_mode: false,
         keybindings_json: &state.keybindings_json,
         current_path: None,
-        diff: state.diff.is_some(),
+        diff: state.diff.as_ref().map(DiffSource::page_kind),
     });
     Html(page).into_response()
 }
@@ -682,7 +768,7 @@ async fn view_handler(Path(path): Path<String>, State(state): State<Arc<AppState
         static_mode: false,
         keybindings_json: &state.keybindings_json,
         current_path: Some(&path),
-        diff: false,
+        diff: None,
     });
     Html(page).into_response()
 }
@@ -770,7 +856,14 @@ async fn broadcast_theme_update(state: &AppState) {
     let active = theme.active_data();
 
     // Re-render markdown with new syntax theme
-    let (html, source) = if let Some(diff) = &state.diff {
+    let folder = match &state.diff {
+        Some(DiffSource::Folders(folder)) => Some(folder),
+        _ => None,
+    };
+    let (html, source) = if let Some(folder) = folder {
+        // The worker re-renders off the runtime and publishes the result as content
+        (folder.page(), String::new())
+    } else if let Some(diff) = &state.diff {
         match diff.render(active.syntax.as_ref()) {
             Ok(html) => (html, String::new()),
             Err(e) => {
@@ -828,6 +921,13 @@ async fn broadcast_theme_update(state: &AppState) {
         "active_variant": theme.active_variant.as_str(),
         "has_toggle": has_toggle,
     });
+
+    // A folder diff's stored page is kept by its worker, which may already be newer
+    if let Some(folder) = folder {
+        let _ = state.theme_tx.send(msg.to_string());
+        folder.request(Job::Theme(active.syntax.clone(), SyntaxId::of(theme)));
+        return;
+    }
 
     // Update stored content
     *state.current_html.write().await = html;
@@ -1361,12 +1461,12 @@ mod tests {
             new: DiffInput::Path(new.to_path_buf()),
             identical_note: None,
         };
-        let source = DiffSource::open(spec(&old, &new), Layout::Auto).unwrap();
+        let source = FileDiff::open(spec(&old, &new), Layout::Auto).unwrap();
         assert_eq!(source.labels, ["notes.md (old)", "notes.md (new)"]);
         assert_eq!(source.title, "notes.md");
 
         let null = StdPath::new("/dev/null");
-        let source = DiffSource::open(spec(null, &new), Layout::Auto).unwrap();
+        let source = FileDiff::open(spec(null, &new), Layout::Auto).unwrap();
         assert_eq!(source.labels, ["/dev/null", "notes.md"]);
         assert_eq!(source.title, "/dev/null \u{2194} notes.md");
         assert_eq!(source.files(), [new.canonicalize().unwrap()]);
