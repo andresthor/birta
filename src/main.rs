@@ -14,6 +14,7 @@ use clap::Parser;
   birta --light --no-header README.md    Light mode, no chrome
   birta --reading-mode README.md         Distraction-free reading
   birta --diff old.md new.md             Live diff of two files
+  birta --diff old/ new/                 Compare two folders
   birta --diff notes.md                  Uncommitted changes, against HEAD
   birta --diff HEAD~1:notes.md notes.md  What the last commit changed
   birta --list-themes                    Show available themes
@@ -28,9 +29,9 @@ struct Cli {
     file: Option<PathBuf>,
 
     // -- Diff -----------------------------------------------------------------
-    /// Show a live diff of OLD against NEW instead of a preview. Either side may be
-    /// REV:PATH, a file at a git revision (HEAD~1:notes.md). With one FILE,
-    /// compares HEAD:FILE with FILE
+    /// Show a live diff of OLD against NEW, two files or two folders, instead of a
+    /// preview. Either file may be REV:PATH, a file at a git revision (HEAD~1:notes.md).
+    /// With one FILE, compares HEAD:FILE with FILE
     #[arg(
         long,
         num_args = 1..=2,

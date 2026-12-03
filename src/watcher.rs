@@ -13,16 +13,16 @@ use crate::server::{AppState, ContentUpdate};
 ///
 /// notify reports birta's own reads as changes, so the watcher compares
 /// stamps instead of contents: `stat` raises no event, a read does.
-type Stamp = (SystemTime, u64);
+pub(crate) type Stamp = (SystemTime, u64);
 
-fn stamp(path: &Path) -> Option<Stamp> {
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
     Some((changed_at(&meta)?, meta.len()))
 }
 
 /// The later of mtime and ctime: `mv`, `cp -p` and `rsync -t` can set mtime back, but not ctime.
 #[cfg(unix)]
-fn changed_at(meta: &std::fs::Metadata) -> Option<SystemTime> {
+pub(crate) fn changed_at(meta: &std::fs::Metadata) -> Option<SystemTime> {
     use std::os::unix::fs::MetadataExt;
     let ctime = SystemTime::UNIX_EPOCH
         + Duration::new(u64::try_from(meta.ctime()).ok()?, meta.ctime_nsec() as u32);
@@ -30,7 +30,7 @@ fn changed_at(meta: &std::fs::Metadata) -> Option<SystemTime> {
 }
 
 #[cfg(not(unix))]
-fn changed_at(meta: &std::fs::Metadata) -> Option<SystemTime> {
+pub(crate) fn changed_at(meta: &std::fs::Metadata) -> Option<SystemTime> {
     meta.modified().ok()
 }
 

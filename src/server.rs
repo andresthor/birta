@@ -16,7 +16,7 @@ use tokio::sync::{Notify, RwLock, broadcast};
 use birta_core::diff::{DiffOptions, Layout};
 use birta_core::theme::SyntaxTheme;
 
-use crate::diff_input::{DiffInput, DiffSpec};
+use crate::diff_input::{DEV_NULL, DiffInput, DiffSpec};
 use crate::render::{Features, Style};
 use crate::theme::{ResolvedTheme, ThemeRegistry, Variant};
 use crate::{render, template, watcher};
@@ -65,6 +65,9 @@ impl DiffSide {
         let path = match input {
             DiffInput::Path(path) => path,
             DiffInput::Revision { text, .. } => return Ok(DiffSide::Fixed(text)),
+            DiffInput::Folder { .. } | DiffInput::EmptyFolder => {
+                anyhow::bail!("folder diffs are not served yet")
+            }
         };
         let text = read_side(&path)?;
         if path.metadata().is_ok_and(|m| m.is_file()) {
@@ -107,7 +110,8 @@ impl DiffSource {
         let label = |input: &DiffInput| match input {
             DiffInput::Revision { label, .. } => label.clone(),
             DiffInput::Path(path) if with_revision => path.display().to_string(),
-            DiffInput::Path(path) => side_name(path),
+            DiffInput::Path(path) | DiffInput::Folder { root: path, .. } => side_name(path),
+            DiffInput::EmptyFolder => DEV_NULL.to_string(),
         };
         let (old_name, new_name) = (label(&spec.old), label(&spec.new));
         let (labels, title) = if old_name == new_name {

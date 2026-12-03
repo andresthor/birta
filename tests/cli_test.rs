@@ -209,7 +209,14 @@ fn diff_reports_git_errors() {
             &["HEAD:missing.md", "notes.md"],
             "missing.md does not exist in HEAD",
         ),
-        (&["HEAD:.", "notes.md"], "is a folder in HEAD"),
+        (
+            &["HEAD:.", "notes.md"],
+            "not a folder and a file: HEAD:. is a folder, notes.md is a file",
+        ),
+        (
+            &["HEAD:.", "HEAD~1:."],
+            "cannot read HEAD:.: comparing folders at a git revision is not supported yet",
+        ),
         (&["HEAD~1:notes.md"], "name both sides"),
     ];
     for (args, message) in cases {
@@ -223,6 +230,43 @@ fn diff_reports_git_errors() {
         .failure()
         .stderr(predicate::str::contains("new.md does not exist in HEAD"))
         .stderr(predicate::str::contains("birta --diff /dev/null new.md"));
+}
+
+#[test]
+fn diff_rejects_a_folder_and_a_file_either_way() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("docs")).unwrap();
+    std::fs::write(dir.path().join("notes.md"), "# A\n").unwrap();
+    let message = "--diff compares two files or two folders, not a folder and a file: \
+                   docs is a folder, notes.md is a file";
+    for args in [["docs", "notes.md"], ["notes.md", "docs"]] {
+        diff_in(dir.path(), &args)
+            .failure()
+            .stderr(predicate::str::contains(message))
+            .stderr(predicate::str::contains("serving").not());
+    }
+}
+
+#[test]
+fn diff_rejects_the_same_folder_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("docs")).unwrap();
+    diff_in(dir.path(), &["docs", "./docs/"])
+        .failure()
+        .stderr(predicate::str::contains("both sides are the same folder: "))
+        .stderr(predicate::str::contains("serving").not());
+}
+
+#[test]
+fn diff_with_one_folder_asks_for_both_sides() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("docs")).unwrap();
+    diff_in(dir.path(), &["docs"])
+        .failure()
+        .stderr(predicate::str::contains(
+            "--diff with one argument takes a file; to compare folders, name both: \
+         birta --diff OLD NEW",
+        ));
 }
 
 #[test]
