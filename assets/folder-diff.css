@@ -1,0 +1,232 @@
+/* Folder diff page: summary bar, file list and one card per file around birta_core's diff HTML.
+ * Chrome colours come from diff.css's --birta-diff-* variables; only the counts add their own. */
+
+/* Primer --fgColor-success and --fgColor-danger, switched exactly as diff.css switches its colours */
+:root {
+  --birta-files-add: #1a7f37;
+  --birta-files-del: #d1242f;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --birta-files-add: #3fb950;
+    --birta-files-del: #f85149;
+  }
+}
+
+[data-theme="light"] {
+  --birta-files-add: #1a7f37;
+  --birta-files-del: #d1242f;
+}
+
+[data-theme="dark"] {
+  --birta-files-add: #3fb950;
+  --birta-files-del: #f85149;
+}
+
+/* Other birta themes: diff.css re-maps its colours inside .birta-diff only, so the chrome does the same */
+[data-birta-theme]:not([data-birta-theme="github"]) .birta-files {
+  --birta-files-add: var(--birta-diff-add, var(--alert-tip, #1a7f37));
+  --birta-files-del: var(--birta-diff-del, var(--alert-caution, #cf222e));
+  --birta-diff-empty-bg: var(--bgColor-muted, color-mix(in srgb, currentColor 6%, transparent));
+  --birta-diff-muted: var(--fgColor-muted, #59636e);
+  --birta-diff-border: var(--borderColor-default, #d1d9e0);
+}
+
+.birta-files {
+  --birta-files-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+  --birta-files-mono: var(--fontStack-monospace, ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace);
+}
+
+.birta-files .birta-files-banner {
+  margin: 0 0 16px;
+  padding: 8px 16px;
+  border: 1px solid var(--birta-diff-border);
+  border-radius: 6px;
+  background: var(--birta-diff-empty-bg);
+  font-size: 14px;
+}
+
+.birta-files .birta-files-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--birta-diff-border);
+  font-size: 14px;
+  line-height: 28px;
+}
+
+.birta-files .birta-files-roots {
+  font-family: var(--birta-files-mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.birta-files .birta-files-count {
+  font-weight: 600;
+}
+
+.birta-files .birta-files-bar button {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--birta-diff-border);
+  border-radius: 6px;
+  background: var(--birta-diff-empty-bg);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+/* Pushes the two buttons to the end of the bar */
+.birta-files .birta-files-bar button[data-action="expand-all"] {
+  margin-left: auto;
+}
+
+/* GitHub sets its counts in the UI font, 4px apart, even inside the monospace file header */
+.birta-files .birta-files-stat {
+  display: inline-flex;
+  gap: 4px;
+  font-family: var(--birta-files-sans);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.birta-files .birta-add {
+  color: var(--birta-files-add);
+}
+
+.birta-files .birta-del {
+  color: var(--birta-files-del);
+}
+
+.birta-files .birta-files-list {
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.birta-files .birta-files-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-family: var(--birta-files-mono);
+  font-size: 12px;
+  line-height: 24px;
+}
+
+.birta-files .birta-files-list a {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.birta-files .birta-files-list .birta-files-stat {
+  margin-left: auto;
+}
+
+.birta-files .birta-files-icon {
+  flex: none;
+  color: var(--birta-diff-muted);
+}
+
+.birta-files [data-status="added"] > .birta-files-icon {
+  color: var(--birta-files-add);
+}
+
+.birta-files [data-status="removed"] > .birta-files-icon {
+  color: var(--birta-files-del);
+}
+
+.birta-files .birta-files-note,
+.birta-files .birta-diff-note {
+  margin: 8px 0 16px;
+  color: var(--birta-diff-muted);
+  font-size: 14px;
+}
+
+.birta-files .birta-file {
+  margin: 16px 0;
+  border: 1px solid var(--birta-diff-border);
+  border-radius: 6px;
+  /* Clips the body to the rounded corners without making a scroll container */
+  overflow: clip;
+}
+
+.birta-files .birta-file-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  padding: 6px 8px;
+  background: var(--birta-diff-empty-bg);
+  font-family: var(--birta-files-mono);
+  font-size: 12px;
+  line-height: 32px;
+  cursor: pointer;
+}
+
+.birta-files .birta-file[open] > .birta-file-head {
+  border-bottom: 1px solid var(--birta-diff-border);
+}
+
+.birta-files .birta-file-head::-webkit-details-marker {
+  display: none;
+}
+
+/* Where GitHub's 28px collapse button centres its 16px icon */
+.birta-files .birta-file-chevron {
+  flex: none;
+  margin: 0 2px 0 6px;
+  color: var(--birta-diff-muted);
+}
+
+.birta-files .birta-file:not([open]) .birta-file-chevron {
+  transform: rotate(-90deg);
+}
+
+/* Truncates from the start so the file name stays visible; the LRMs keep the path itself left to right */
+.birta-files .birta-file-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  unicode-bidi: isolate;
+}
+
+.birta-files .birta-file-path::before,
+.birta-files .birta-file-path::after {
+  content: "\200E";
+}
+
+.birta-files .birta-file-head > .birta-files-stat {
+  margin-left: auto;
+}
+
+/* GitHub drops the header counts below its md breakpoint; the list and bar still show them */
+@media (max-width: 767.98px) {
+  .birta-files .birta-file-head > .birta-files-stat {
+    display: none;
+  }
+}
+
+/* A full-width block, or the .birta-diff container query collapses to 0 */
+.birta-files .birta-file-body {
+  display: block;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 400px;
+}
+
+.birta-files .birta-file-note {
+  padding: 8px 16px;
+  color: var(--birta-diff-muted);
+  font-size: 14px;
+}

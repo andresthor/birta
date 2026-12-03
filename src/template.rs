@@ -3,6 +3,16 @@ use birta_core::css;
 use crate::theme::ResolvedTheme;
 
 const VIEWER_HTML: &str = include_str!("../assets/viewer.html");
+const FOLDER_DIFF_CSS: &str = include_str!("../assets/folder-diff.css");
+
+/// Which kind of `--diff` page `content_html` holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffPage {
+    /// One `birta_core::diff` result.
+    File,
+    /// A folder diff: a summary, a file list and one card per file.
+    Folder,
+}
 
 pub struct PageOptions<'a> {
     pub filename: &'a str,
@@ -23,8 +33,8 @@ pub struct PageOptions<'a> {
     pub static_mode: bool,
     pub keybindings_json: &'a str,
     pub current_path: Option<&'a str>,
-    /// `content_html` is a `birta_core::diff` result rather than rendered markdown.
-    pub diff: bool,
+    /// Set when `content_html` is a diff page rather than rendered markdown.
+    pub diff: Option<DiffPage>,
 }
 
 pub fn render_page(opts: &PageOptions<'_>) -> String {
@@ -109,13 +119,17 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
         serde_json::to_string(&theme.variant_names()).unwrap_or_else(|_| "[]".to_string());
 
     // The diff runs edge to edge in the file box, as on GitHub
-    let diff_css = if opts.diff {
-        format!(
+    let diff_css = match opts.diff {
+        Some(DiffPage::File) => format!(
             "{}\n.container .markdown-body {{ padding: 0; border-radius: 0 0 6px 6px; overflow: hidden; }}",
             css::DIFF
-        )
-    } else {
-        String::new()
+        ),
+        // Cards carry their own borders; clip, unlike hidden, keeps sticky headers possible
+        Some(DiffPage::Folder) => format!(
+            "{}\n{FOLDER_DIFF_CSS}\n.container .markdown-body {{ padding: 16px; overflow: clip; }}",
+            css::DIFF
+        ),
+        None => String::new(),
     };
 
     fill_template(
@@ -127,7 +141,18 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
             ("SYNTAX_CSS", syntax_css),
             ("ALERTS_CSS", css::ALERTS),
             ("DIFF_CSS", &diff_css),
-            ("DIFF_MODE", if opts.diff { "true" } else { "false" }),
+            (
+                "DIFF_MODE",
+                if opts.diff.is_some() { "true" } else { "false" },
+            ),
+            (
+                "FOLDER_DIFF",
+                if opts.diff == Some(DiffPage::Folder) {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
             ("THEME_VARS_CSS", &theme_vars_css),
             ("FONT_CSS", font_css.unwrap_or("")),
             ("CUSTOM_CSS", &custom_style),
@@ -155,7 +180,7 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
             ("KEYBINDINGS_JSON", opts.keybindings_json),
             (
                 "INITIAL_VIEW",
-                if opts.raw_mode && !opts.diff {
+                if opts.raw_mode && opts.diff.is_none() {
                     "raw"
                 } else {
                     "preview"
@@ -244,7 +269,7 @@ mod tests {
             static_mode: false,
             keybindings_json: "{}",
             current_path: None,
-            diff: false,
+            diff: None,
         })
     }
 
@@ -309,7 +334,7 @@ mod tests {
             static_mode,
             keybindings_json: "{}",
             current_path: None,
-            diff: false,
+            diff: None,
         })
     }
 
@@ -439,7 +464,7 @@ mod tests {
             static_mode: false,
             keybindings_json: "{}",
             current_path: None,
-            diff: false,
+            diff: None,
         })
     }
 
@@ -521,7 +546,7 @@ mod tests {
             static_mode: false,
             keybindings_json: "{}",
             current_path: None,
-            diff: false,
+            diff: None,
         })
     }
 
@@ -616,7 +641,7 @@ mod tests {
             static_mode: false,
             keybindings_json: "{}",
             current_path: None,
-            diff: false,
+            diff: None,
         });
         assert!(!page.contains("<img src=x"));
         assert!(page.contains("&lt;img src=x onerror=alert(1)&gt;.md"));

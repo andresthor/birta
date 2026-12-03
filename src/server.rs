@@ -16,7 +16,8 @@ use tokio::sync::{Notify, RwLock, broadcast};
 use birta_core::diff::{DiffOptions, Layout};
 use birta_core::theme::SyntaxTheme;
 
-use crate::diff_input::{DiffInput, DiffSpec};
+use crate::diff_input::{DiffInput, DiffSpec, labels_and_title, mixed_kinds};
+use crate::diff_tree::{FolderDiff, Job, SyntaxId};
 use crate::render::{Features, Style};
 use crate::theme::{ResolvedTheme, ThemeRegistry, Variant};
 use crate::{render, template, watcher};
@@ -61,12 +62,15 @@ enum DiffSide {
 }
 
 impl DiffSide {
-    fn open(input: DiffInput) -> anyhow::Result<Self> {
+    fn open(input: &DiffInput, other: &DiffInput) -> anyhow::Result<Self> {
         let path = match input {
             DiffInput::Path(path) => path,
-            DiffInput::Revision { text, .. } => return Ok(DiffSide::Fixed(text)),
+            DiffInput::Revision { text, .. } => return Ok(DiffSide::Fixed(text.clone())),
+            DiffInput::Folder { .. } | DiffInput::EmptyFolder => {
+                anyhow::bail!("{}", mixed_kinds(&input.name(), &other.name()))
+            }
         };
-        let text = read_side(&path)?;
+        let text = read_side(path)?;
         if path.metadata().is_ok_and(|m| m.is_file()) {
             Ok(DiffSide::File(path.canonicalize()?))
         } else {
@@ -87,8 +91,73 @@ fn read_side(path: &StdPath) -> anyhow::Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))
 }
 
+/// What `--diff` compares: two files (or revisions), or two folders.
+pub(crate) enum DiffSource {
+    Files(FileDiff),
+    Folders(FolderDiff),
+}
+
+impl DiffSource {
+    /// Open two folders as a folder diff, anything else as a file diff.
+    pub(crate) fn open(spec: DiffSpec, layout: Layout) -> anyhow::Result<Self> {
+        match (spec.old.is_folder(), spec.new.is_folder()) {
+            (true, true) => Ok(DiffSource::Folders(FolderDiff::open(spec, layout)?)),
+            (false, false) => Ok(DiffSource::Files(FileDiff::open(spec, layout)?)),
+            (true, false) => anyhow::bail!("{}", mixed_kinds(&spec.old.name(), &spec.new.name())),
+            (false, true) => anyhow::bail!("{}", mixed_kinds(&spec.new.name(), &spec.old.name())),
+        }
+    }
+
+    pub(crate) fn title(&self) -> &str {
+        match self {
+            DiffSource::Files(diff) => &diff.title,
+            DiffSource::Folders(folder) => folder.title(),
+        }
+    }
+
+    /// The files to watch; a folder diff watches none yet.
+    pub(crate) fn files(&self) -> Vec<PathBuf> {
+        match self {
+            DiffSource::Files(diff) => diff.files(),
+            DiffSource::Folders(_) => Vec::new(),
+        }
+    }
+
+    /// The page to serve before any update: a file diff renders now, a folder
+    /// diff serves its placeholders until the worker publishes.
+    fn initial_html(&self, syntax: Option<&SyntaxTheme>) -> anyhow::Result<String> {
+        match self {
+            DiffSource::Files(source) => {
+                let diff = source.diff(syntax)?;
+                if diff.identical
+                    && let Some(note) = &source.identical_note
+                {
+                    eprintln!("birta: {note}");
+                }
+                Ok(diff.html)
+            }
+            DiffSource::Folders(folder) => Ok(folder.page()),
+        }
+    }
+
+    /// Re-read a file diff; a folder diff's page only changes through its worker.
+    pub(crate) fn render(&self, syntax: Option<&SyntaxTheme>) -> anyhow::Result<String> {
+        match self {
+            DiffSource::Files(diff) => diff.render(syntax),
+            DiffSource::Folders(folder) => Ok(folder.page()),
+        }
+    }
+
+    fn page_kind(&self) -> template::DiffPage {
+        match self {
+            DiffSource::Files(_) => template::DiffPage::File,
+            DiffSource::Folders(_) => template::DiffPage::Folder,
+        }
+    }
+}
+
 /// The two sides compared by `--diff`, with their column labels.
-pub(crate) struct DiffSource {
+pub(crate) struct FileDiff {
     old: DiffSide,
     new: DiffSide,
     labels: [String; 2],
@@ -97,7 +166,7 @@ pub(crate) struct DiffSource {
     identical_note: Option<String>,
 }
 
-impl DiffSource {
+impl FileDiff {
     /// Read both sides once, so an unreadable side fails before serving.
     pub(crate) fn open(spec: DiffSpec, layout: Layout) -> anyhow::Result<Self> {
         // Beside a revision label, a bare file name would hide which file it is
@@ -105,22 +174,13 @@ impl DiffSource {
             .iter()
             .any(|input| matches!(input, DiffInput::Revision { .. }));
         let label = |input: &DiffInput| match input {
-            DiffInput::Revision { label, .. } => label.clone(),
-            DiffInput::Path(path) if with_revision => path.display().to_string(),
-            DiffInput::Path(path) => side_name(path),
+            DiffInput::Path(path) if !with_revision => side_name(path),
+            other => other.name(),
         };
-        let (old_name, new_name) = (label(&spec.old), label(&spec.new));
-        let (labels, title) = if old_name == new_name {
-            // As with `git difftool`, whose OLD is a temp copy of the same file
-            let labels = [format!("{old_name} (old)"), format!("{new_name} (new)")];
-            (labels, new_name)
-        } else {
-            let title = format!("{old_name} \u{2194} {new_name}");
-            ([old_name, new_name], title)
-        };
-        Ok(DiffSource {
-            old: DiffSide::open(spec.old)?,
-            new: DiffSide::open(spec.new)?,
+        let (labels, title) = labels_and_title(label(&spec.old), label(&spec.new));
+        Ok(FileDiff {
+            old: DiffSide::open(&spec.old, &spec.new)?,
+            new: DiffSide::open(&spec.new, &spec.old)?,
             labels,
             title,
             layout,
@@ -401,7 +461,7 @@ pub async fn run_diff(spec: DiffSpec, layout: Layout, opts: ServerOptions) -> an
     let listener = TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
 
-    eprintln!("birta: serving {} at http://{actual_addr}", source.title);
+    eprintln!("birta: serving {} at http://{actual_addr}", source.title());
 
     if !opts.no_open {
         let url = format!("http://{actual_addr}");
@@ -428,13 +488,9 @@ async fn serve_diff(
     listener: TcpListener,
     opts: ServerOptions,
 ) -> anyhow::Result<()> {
-    let diff = source.diff(opts.theme.active_data().syntax.as_ref())?;
-    if diff.identical
-        && let Some(note) = &source.identical_note
-    {
-        eprintln!("birta: {note}");
-    }
-    let content_html = diff.html;
+    let syntax = opts.theme.active_data().syntax.clone();
+    let syntax_id = SyntaxId::of(&opts.theme);
+    let content_html = source.initial_html(syntax.as_ref())?;
     // Diff mode serves no files besides the page, so this is never read
     let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -450,7 +506,7 @@ async fn serve_diff(
     let state = Arc::new(AppState {
         base_dir,
         source_file: None,
-        filename: source.title.clone(),
+        filename: source.title().to_string(),
         initial_relpath: None,
         diff: Some(source),
         custom_css: opts.custom_css,
@@ -475,7 +531,13 @@ async fn serve_diff(
         last_request: AtomicU64::new(now_secs()),
     });
 
-    let _debouncer = watcher::watch_diff(tx, Arc::clone(&state))?;
+    let _debouncer = match &state.diff {
+        Some(DiffSource::Folders(folder)) => {
+            folder.start(syntax, syntax_id, publish_to(&state))?;
+            None
+        }
+        _ => Some(watcher::watch_diff(tx, Arc::clone(&state))?),
+    };
 
     let app = router(state.clone());
     axum::serve(listener, app)
@@ -483,6 +545,25 @@ async fn serve_diff(
         .await?;
 
     Ok(())
+}
+
+/// Publishes a folder diff's pages to every client. It runs on the render
+/// worker's thread, outside the runtime, so it may wait for the lock.
+fn publish_to(state: &Arc<AppState>) -> impl Fn(String) + Send + 'static {
+    // Weak, as the state owns the worker's folder diff
+    let state = Arc::downgrade(state);
+    move |html: String| {
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        *state.current_html.blocking_write() = html.clone();
+        let _ = state.tx.send(ContentUpdate {
+            relpath: String::new(),
+            rendered_html: html,
+            source_html: String::new(),
+            file_stats: String::new(),
+        });
+    }
 }
 
 async fn shutdown_signal(state: Arc<AppState>) {
@@ -593,7 +674,7 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
         static_mode: false,
         keybindings_json: &state.keybindings_json,
         current_path: None,
-        diff: state.diff.is_some(),
+        diff: state.diff.as_ref().map(DiffSource::page_kind),
     });
     Html(page).into_response()
 }
@@ -678,7 +759,7 @@ async fn view_handler(Path(path): Path<String>, State(state): State<Arc<AppState
         static_mode: false,
         keybindings_json: &state.keybindings_json,
         current_path: Some(&path),
-        diff: false,
+        diff: None,
     });
     Html(page).into_response()
 }
@@ -766,7 +847,14 @@ async fn broadcast_theme_update(state: &AppState) {
     let active = theme.active_data();
 
     // Re-render markdown with new syntax theme
-    let (html, source) = if let Some(diff) = &state.diff {
+    let folder = match &state.diff {
+        Some(DiffSource::Folders(folder)) => Some(folder),
+        _ => None,
+    };
+    let (html, source) = if let Some(folder) = folder {
+        // The worker re-renders off the runtime and publishes the result as content
+        (folder.page(), String::new())
+    } else if let Some(diff) = &state.diff {
         match diff.render(active.syntax.as_ref()) {
             Ok(html) => (html, String::new()),
             Err(e) => {
@@ -824,6 +912,13 @@ async fn broadcast_theme_update(state: &AppState) {
         "active_variant": theme.active_variant.as_str(),
         "has_toggle": has_toggle,
     });
+
+    // A folder diff's stored page is kept by its worker, which may already be newer
+    if let Some(folder) = folder {
+        let _ = state.theme_tx.send(msg.to_string());
+        folder.request(Job::Theme(active.syntax.clone(), SyntaxId::of(theme)));
+        return;
+    }
 
     // Update stored content
     *state.current_html.write().await = html;
@@ -942,6 +1037,11 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) ->
 async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     state.connections.fetch_add(1, Ordering::Relaxed);
 
+    // Subscribed before the snapshot is read, so a publish in between is not lost
+    let mut rx = state.tx.subscribe();
+    let mut theme_rx = state.theme_tx.subscribe();
+    let mut scroll_rx = state.scroll_tx.subscribe();
+
     // Send initial content as JSON
     let current = state.current_html.read().await.clone();
     let current_source = state.current_source_html.read().await.clone();
@@ -963,12 +1063,21 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
         return;
     }
 
-    let mut rx = state.tx.subscribe();
-    let mut theme_rx = state.theme_tx.subscribe();
-    let mut scroll_rx = state.scroll_tx.subscribe();
-
     loop {
         tokio::select! {
+            // A stale theme page must not land after newer content
+            biased;
+            result = theme_rx.recv() => {
+                match result {
+                    Ok(json_str) => {
+                        // theme_tx carries ready-to-send JSON (theme_update messages)
+                        if socket.send(Message::Text(json_str.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
             result = rx.recv() => {
                 match result {
                     Ok(update) => {
@@ -980,17 +1089,6 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                             "path": update.relpath,
                         });
                         if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            result = theme_rx.recv() => {
-                match result {
-                    Ok(json_str) => {
-                        // theme_tx carries ready-to-send JSON (theme_update messages)
-                        if socket.send(Message::Text(json_str.into())).await.is_err() {
                             break;
                         }
                     }
@@ -1357,14 +1455,81 @@ mod tests {
             new: DiffInput::Path(new.to_path_buf()),
             identical_note: None,
         };
-        let source = DiffSource::open(spec(&old, &new), Layout::Auto).unwrap();
+        let source = FileDiff::open(spec(&old, &new), Layout::Auto).unwrap();
         assert_eq!(source.labels, ["notes.md (old)", "notes.md (new)"]);
         assert_eq!(source.title, "notes.md");
 
         let null = StdPath::new("/dev/null");
-        let source = DiffSource::open(spec(null, &new), Layout::Auto).unwrap();
+        let source = FileDiff::open(spec(null, &new), Layout::Auto).unwrap();
         assert_eq!(source.labels, ["/dev/null", "notes.md"]);
         assert_eq!(source.title, "/dev/null \u{2194} notes.md");
         assert_eq!(source.files(), [new.canonicalize().unwrap()]);
+    }
+
+    #[test]
+    fn a_folder_opposite_a_file_is_refused_either_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, "a\n").unwrap();
+        let folder = || DiffInput::Folder {
+            root: dir.path().to_path_buf(),
+            prune: None,
+        };
+        let file_input = || DiffInput::Path(file.clone());
+        let expected = crate::diff_input::mixed_kinds(
+            &dir.path().display().to_string(),
+            &file.display().to_string(),
+        );
+        for (old, new) in [(folder(), file_input()), (file_input(), folder())] {
+            let spec = DiffSpec {
+                old,
+                new,
+                identical_note: None,
+            };
+            let error = DiffSource::open(spec, Layout::Auto).err().unwrap();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_published_before_the_greeting_is_not_lost() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let state = test_state();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = router(state.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Holding the lock parks handle_ws just before it reads the greeting
+        let snapshot = state.current_html.write().await;
+        let url = format!("ws://127.0.0.1:{port}/ws");
+        let client = tokio::spawn(tokio_tungstenite::connect_async(url));
+        let subscribed = async {
+            while state.tx.receiver_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), subscribed).await;
+        let _ = state.tx.send(ContentUpdate {
+            relpath: String::new(),
+            rendered_html: "<p>published</p>".to_string(),
+            source_html: String::new(),
+            file_stats: String::new(),
+        });
+        drop(snapshot);
+
+        let (mut ws, _) = client.await.unwrap().unwrap();
+        let mut htmls = Vec::new();
+        while htmls.len() < 2 {
+            let next = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+            let Ok(Some(Ok(WsMessage::Text(text)))) = next else {
+                break;
+            };
+            let msg: serde_json::Value = serde_json::from_str(&text).unwrap();
+            htmls.push(msg["html"].as_str().unwrap_or_default().to_string());
+        }
+        assert_eq!(htmls, ["<p>hello</p>", "<p>published</p>"]);
     }
 }

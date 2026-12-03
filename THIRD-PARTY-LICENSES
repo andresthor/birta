@@ -3615,8 +3615,12 @@ Used by:
   - atomic-waker 1.1.2
   - base64 0.22.1
   - bitflags 2.11.0
+  - bstr 1.12.1
   - cc 1.2.58
   - cfg-if 1.0.4
+  - crossbeam-deque 0.8.8
+  - crossbeam-epoch 0.9.21
+  - crossbeam-utils 0.8.23
   - equivalent 1.0.2
   - errno 0.3.14
   - fastrand 2.3.0
@@ -3638,6 +3642,7 @@ Used by:
   - parking_lot_core 0.9.12
   - percent-encoding 2.3.2
   - pkg-config 0.3.32
+  - regex-automata 0.4.14
   - regex-syntax 0.8.10
   - rustix 1.1.4
   - scopeguard 1.2.0
@@ -6740,6 +6745,9 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Used by:
+  - aho-corasick 1.1.4
+  - globset 0.4.18
+  - ignore 0.4.32
   - memchr 2.8.0
   - walkdir 2.5.0
 

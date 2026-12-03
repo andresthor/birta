@@ -288,3 +288,160 @@ async fn one_save_sends_one_diff() {
     }
     assert_eq!(count, 1, "{count} updates for one save");
 }
+
+async fn start_folder_diff_server(old: &Path, new: &Path) -> u16 {
+    let spec =
+        birta::diff_input::DiffSpec::from_args(&[old.to_path_buf(), new.to_path_buf()]).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        birta::server::start_diff(spec, birta_core::diff::Layout::Auto, listener, options())
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    port
+}
+
+/// Writes `files` under `dir`, creating parent folders.
+fn tree(dir: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+/// Old and new folders with one added, one removed, two changed and one unchanged file.
+fn folder_pair() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    tree(
+        &old,
+        &[
+            ("README.md", "# Readme\n\nold words\n"),
+            ("docs/guide.md", "# Guide\n\nstep one\n"),
+            ("docs/removed.md", "# Removed\n"),
+            ("docs/same.md", "# Same\n"),
+        ],
+    );
+    tree(
+        &new,
+        &[
+            ("README.md", "# Readme\n\nnew words\n"),
+            ("docs/guide.md", "# Guide\n\nstep two\n"),
+            ("docs/added.md", "# Added\n"),
+            ("docs/same.md", "# Same\n"),
+        ],
+    );
+    (dir, old, new)
+}
+
+/// Polls `/` until the worker has rendered every card.
+async fn rendered_page(port: u16) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let page = get(port, "/").await;
+        if !page.contains("data-pending>") {
+            return page;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "still pending: {page}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_folder_diff_serves_one_card_per_changed_file() {
+    let (_dir, old, new) = folder_pair();
+    let port = start_folder_diff_server(&old, &new).await;
+
+    let page = get(port, "/").await;
+    assert!(page.starts_with("HTTP/1.0 200"), "{}", &page[..40]);
+    assert!(page.contains("class=\"birta-files\" data-files=\"4\""));
+    assert!(page.contains("var FOLDER_DIFF = true;"));
+    assert!(page.contains("var DIFF_MODE = true;"));
+    assert!(
+        page.contains(".birta-files .birta-file-head {"),
+        "folder stylesheet is included"
+    );
+    assert!(page.contains("<title>old \u{2194} new — birta</title>"));
+
+    let page = rendered_page(port).await;
+    assert_eq!(page.matches("<details class=\"birta-file\"").count(), 4);
+    assert!(page.contains("class=\"birta-diff\""));
+    assert!(!page.contains("same.md"), "an unchanged file gets no card");
+}
+
+#[tokio::test]
+async fn a_file_diff_is_not_a_folder_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = write_pair(dir.path(), "a\n", "b\n");
+    let port = start_diff_server(&old, &new).await;
+
+    let page = get(port, "/").await;
+    assert!(page.contains("var FOLDER_DIFF = false;"));
+    assert!(!page.contains(".birta-files .birta-file-head {"));
+}
+
+#[tokio::test]
+async fn folder_mode_serves_no_files() {
+    let (_dir, old, new) = folder_pair();
+    std::fs::write(new.join("photo.png"), b"fake").unwrap();
+    let port = start_folder_diff_server(&old, &new).await;
+
+    for path in ["/local/photo.png", "/view/README.md", "/render/README.md"] {
+        let response = get(port, path).await;
+        assert!(
+            response.starts_with("HTTP/1.0 404"),
+            "{path}: {}",
+            &response[..20]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_github_variant_switch_in_a_folder_diff_re_renders_nothing() {
+    use futures_util::SinkExt;
+
+    let (_dir, old, new) = folder_pair();
+    let port = start_folder_diff_server(&old, &new).await;
+    rendered_page(port).await;
+
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let (mut ws, _) = connect_async(&url).await.expect("failed to connect");
+    let greeting = next_content(&mut ws).await;
+    assert!(!greeting.contains("data-pending"), "{greeting}");
+
+    let switch = r#"{"type":"variant_change","variant":"light"}"#;
+    ws.send(Message::Text(switch.into())).await.unwrap();
+
+    let msg = timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out waiting for theme update")
+        .expect("stream ended")
+        .expect("ws error");
+    let Message::Text(text) = msg else {
+        panic!("expected text message, got {msg:?}");
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["type"], "theme_update");
+    assert_eq!(parsed["html"].as_str().unwrap(), greeting);
+
+    let quiet = timeout(Duration::from_secs(1), ws.next()).await;
+    assert!(quiet.is_err(), "a variant switch sent {quiet:?}");
+}
+
+#[tokio::test]
+async fn hostile_file_names_are_escaped() {
+    let (_dir, old, new) = folder_pair();
+    tree(&new, &[("<img src=x onerror=alert(1)>.md", "# Hostile\n")]);
+    let port = start_folder_diff_server(&old, &new).await;
+
+    for page in [get(port, "/").await, rendered_page(port).await] {
+        assert!(!page.contains("<img src=x"), "{page}");
+        assert!(page.contains("&lt;img src=x onerror=alert(1)&gt;.md"));
+    }
+}
