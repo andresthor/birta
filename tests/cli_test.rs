@@ -420,10 +420,73 @@ fn diff_reports_folder_errors() {
     }
 }
 
+/// Runs git in `dir` on `input`, with no user or system config, and returns its output.
+fn git_output(dir: &std::path::Path, args: &[&str], input: &[u8]) -> String {
+    use std::io::Write;
+    let mut child = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn diff_of_a_folder_never_reads_outside_it_for_a_crafted_tree_entry() {
+    let repo = git_repo();
+    // No leading dot, which the check for hidden folders would catch on its own
+    let outside = tempfile::Builder::new()
+        .prefix("outside")
+        .tempdir()
+        .unwrap();
+    let secret = outside.path().join("outside.md");
+    std::fs::write(&secret, "# Outside\n").unwrap();
+
+    // git accepts a tree entry whose name holds slashes, so `ls-tree` lists an absolute path
+    let git = |args: &[&str], input: &[u8]| git_output(repo.path(), args, input);
+    let blob = git(&["hash-object", "-w", "--stdin"], b"# Inside\n");
+    let notes = git(&["rev-parse", "HEAD:docs/notes.md"], b"");
+    let mut docs = Vec::new();
+    for (name, id) in [(secret.to_str().unwrap(), &blob), ("notes.md", &notes)] {
+        docs.extend_from_slice(format!("100644 {name}\0").as_bytes());
+        let id = (0..id.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&id[i..i + 2], 16).unwrap());
+        docs.extend(id);
+    }
+    let docs = git(
+        &["hash-object", "-t", "tree", "--literally", "-w", "--stdin"],
+        &docs,
+    );
+    let root = git(
+        &["mktree"],
+        format!("040000 tree {docs}\tdocs\n").as_bytes(),
+    );
+    let args = ["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree"];
+    let commit = git(
+        &[&args[..], &[root.as_str(), "-m", "crafted"]].concat(),
+        b"",
+    );
+    git(&["update-ref", "refs/heads/crafted", &commit], b"");
+    let listed = git(&["ls-tree", "-r", "--name-only", "crafted:docs"], b"");
+    assert!(listed.contains(secret.to_str().unwrap()), "{listed}");
+
+    diff_in(repo.path(), &["crafted:docs", "docs"]).stderr(predicate::str::contains(
+        "compared 1 markdown files: 0 added, 0 removed, 0 changed, 1 unchanged",
+    ));
+}
+
 #[test]
 fn diff_of_a_folder_with_crlf_checkout_shows_no_line_ending_noise() {
     let repo = git_repo();
-    std::fs::write(repo.path().join(".gitattributes"), "*.md eol=crlf\n").unwrap();
+    std::fs::write(repo.path().join(".gitattributes"), "docs/*.md eol=crlf\n").unwrap();
     std::fs::write(repo.path().join("docs/other.md"), "# Other\n\nline\n").unwrap();
     git_in(repo.path(), &["add", "."]);
     git_in(repo.path(), &["commit", "-qm", "crlf"]);

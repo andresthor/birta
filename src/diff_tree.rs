@@ -48,13 +48,24 @@ impl RelPath {
         Self(joined)
     }
 
-    /// A path as git lists it: raw bytes, joined with `/`.
-    pub(crate) fn from_git(bytes: &[u8]) -> Self {
+    /// A path as git lists it: raw bytes, joined with `/`. `None` unless every
+    /// part is a plain name, as a tree entry may hold slashes or `..`.
+    pub(crate) fn from_git(bytes: &[u8]) -> Option<Self> {
+        if bytes
+            .split(|&b| b == b'/')
+            .any(|part| matches!(part, b"" | b"." | b".."))
+        {
+            return None;
+        }
         #[cfg(unix)]
         let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes);
         #[cfg(not(unix))]
         let path = String::from_utf8_lossy(bytes).into_owned();
-        Self::new(Path::new(&path))
+        let path = Path::new(&path);
+        // On Windows a backslash or drive prefix also splits or roots a path
+        path.components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+            .then(|| Self::new(path))
     }
 
     pub(crate) fn as_path(&self) -> &Path {
@@ -388,14 +399,14 @@ pub(crate) fn classify(bytes: Vec<u8>, len: u64) -> Side {
 
 /// A markdown file at a git revision, read once.
 #[derive(Clone, Debug)]
-pub(crate) struct Blob {
+pub(crate) struct RevisionFile {
     pub(crate) side: Side,
     /// Size and FNV-1a hash of all its bytes, to tell it unchanged without keeping them.
     pub(crate) len: u64,
     pub(crate) hash: u64,
 }
 
-impl Blob {
+impl RevisionFile {
     /// Whether the regular file at `path` holds the same bytes.
     fn matches(&self, path: &Path) -> bool {
         if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == self.len) {
@@ -422,7 +433,7 @@ impl Blob {
 /// A folder at a git revision: its markdown files, and how many other files it holds.
 #[derive(Clone, Debug, Default)]
 pub struct TreeFiles {
-    pub(crate) files: BTreeMap<RelPath, Blob>,
+    pub(crate) files: BTreeMap<RelPath, RevisionFile>,
     pub(crate) other_files: usize,
 }
 
@@ -665,9 +676,15 @@ impl FolderSide {
     fn same_file(&self, other: &FolderSide, rel: &RelPath) -> bool {
         match (self, other) {
             (FolderSide::Revision(a), FolderSide::Revision(b)) => {
-                match (a.files.get(rel), b.files.get(rel)) {
-                    (Some(a), Some(b)) => (a.len, a.hash) == (b.len, b.hash),
-                    _ => false,
+                let (Some(a), Some(b)) = (a.files.get(rel), b.files.get(rel)) else {
+                    return false;
+                };
+                match (&a.side, &b.side) {
+                    (Side::Text(a), Side::Text(b)) => a == b,
+                    (Side::Text(_) | Side::Unreadable(_) | Side::Missing, _)
+                    | (_, Side::Text(_) | Side::Unreadable(_) | Side::Missing) => false,
+                    // Too large, binary or not UTF-8: only the hash of the bytes was kept
+                    _ => (a.len, a.hash) == (b.len, b.hash),
                 }
             }
             (FolderSide::Revision(tree), disk) | (disk, FolderSide::Revision(tree)) => {
@@ -2475,7 +2492,7 @@ mod tests {
                 let bytes = fs::read(root.join(rel.as_path())).unwrap();
                 let (len, hash) = (bytes.len() as u64, fnv1a(&bytes));
                 let side = classify(bytes, len);
-                (rel.clone(), Blob { side, len, hash })
+                (rel.clone(), RevisionFile { side, len, hash })
             })
             .collect();
         DiffInput::RevisionFolder {
@@ -2495,6 +2512,79 @@ mod tests {
                 prune: None,
             },
             identical_note: None,
+        }
+    }
+
+    fn revision_file(bytes: &[u8]) -> RevisionFile {
+        let len = bytes.len() as u64;
+        let hash = fnv1a(bytes);
+        let side = classify(bytes.to_vec(), len);
+        RevisionFile { side, len, hash }
+    }
+
+    fn revision_side(rel: &RelPath, file: RevisionFile) -> FolderSide {
+        let files = BTreeMap::from([(rel.clone(), file)]);
+        FolderSide::Revision(TreeFiles {
+            files,
+            other_files: 0,
+        })
+    }
+
+    #[test]
+    fn a_git_path_is_only_plain_names() {
+        let rel = RelPath::from_git(b"sub/a.md").unwrap();
+        assert_eq!(rel.display(), "sub/a.md");
+        for odd in [
+            "/tmp/a.md",
+            "sub//a.md",
+            "./a.md",
+            "sub/../a.md",
+            "..",
+            "a.md/",
+            "",
+        ] {
+            assert!(RelPath::from_git(odd.as_bytes()).is_none(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn two_revisions_compare_text_by_text_and_never_call_unreadable_files_the_same() {
+        let rel = RelPath::new(Path::new("a.md"));
+        let same = |a: RevisionFile, b: RevisionFile| {
+            revision_side(&rel, a).same_file(&revision_side(&rel, b), &rel)
+        };
+        assert!(same(revision_file(b"one\n"), revision_file(b"one\n")));
+        let mut forged = revision_file(b"two\n");
+        forged.hash = fnv1a(b"one\n");
+        assert!(!same(revision_file(b"one\n"), forged));
+        let unreadable = || RevisionFile {
+            side: Side::Unreadable("its name holds a line break".into()),
+            len: 0,
+            hash: 0,
+        };
+        assert!(!same(unreadable(), unreadable()));
+        assert!(!same(unreadable(), revision_file(b"")));
+    }
+
+    #[test]
+    fn a_same_length_change_to_a_non_text_file_is_a_change() {
+        let rel = RelPath::new(Path::new("a.md"));
+        let big = |byte: u8| vec![byte; 300 * 1024];
+        let cases: [(Vec<u8>, Vec<u8>); 2] =
+            [(b"a\0b".to_vec(), b"a\0c".to_vec()), (big(b'x'), big(b'y'))];
+        for (old, new) in cases {
+            let disk = tempfile::tempdir().unwrap();
+            fs::write(disk.path().join("a.md"), &new).unwrap();
+            let disk = FolderSide::Disk {
+                root: disk.path().to_path_buf(),
+                prune: None,
+            };
+            let old_side = revision_side(&rel, revision_file(&old));
+            let new_side = revision_side(&rel, revision_file(&new));
+            assert!(!old_side.same_file(&new_side, &rel));
+            assert!(!old_side.same_file(&disk, &rel));
+            assert!(new_side.same_file(&revision_side(&rel, revision_file(&new)), &rel));
+            assert!(new_side.same_file(&disk, &rel));
         }
     }
 

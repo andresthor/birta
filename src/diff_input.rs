@@ -7,8 +7,8 @@ use std::process::{Command, Output, Stdio};
 use anyhow::{Context, bail};
 
 use crate::diff_tree::{
-    Blob, FNV_OFFSET, MAX_FILE_BYTES, MAX_FILES, RelPath, Side, TreeFiles, classify, fnv1a_from,
-    is_markdown, too_many_files,
+    FNV_OFFSET, MAX_FILE_BYTES, MAX_FILES, RelPath, RevisionFile, Side, TreeFiles, classify,
+    fnv1a_from, is_markdown, too_many_files,
 };
 
 /// One side of a diff as given on the command line.
@@ -422,13 +422,16 @@ fn list_tree(out: &[u8]) -> Listing {
         if !matches!(mode, b"100644" | b"100755") || kind != b"blob" {
             continue;
         }
+        // An entry name may hold slashes, so a part can be empty, as in an absolute path
         if path
             .split(|&b| b == b'/')
-            .any(|part| part.starts_with(b"."))
+            .any(|part| part.is_empty() || part.starts_with(b"."))
         {
             continue;
         }
-        let rel = RelPath::from_git(path);
+        let Some(rel) = RelPath::from_git(path) else {
+            continue;
+        };
         if is_markdown(rel.as_path()) {
             listing
                 .files
@@ -469,12 +472,12 @@ fn read_tree(object: &Object, label: &str) -> anyhow::Result<TreeFiles> {
         // The batch protocol is one line per file
         if path.contains(&b'\n') {
             let side = Side::Unreadable("its name holds a line break".to_string());
-            let blob = Blob {
+            let file = RevisionFile {
                 side,
                 len: 0,
                 hash: 0,
             };
-            tree.files.insert(rel, blob);
+            tree.files.insert(rel, file);
             continue;
         }
         input.extend_from_slice(id.as_bytes());
@@ -500,15 +503,16 @@ fn read_tree(object: &Object, label: &str) -> anyhow::Result<TreeFiles> {
     let mut stdin = child.stdin.take().context("git has no stdin")?;
     // Written from its own thread, as git answers while it reads and a full pipe would stall both
     let writer = std::thread::spawn(move || stdin.write_all(&input));
+    // Drained throughout, as filters write to it for every file and a full pipe stalls git
+    let stderr = child.stderr.take().context("git has no stderr")?;
+    let errors = std::thread::spawn(move || last_bytes(stderr, 4096));
     let stdout = child.stdout.take().context("git has no stdout")?;
     let read = read_batch(&mut BufReader::new(stdout), sent, &marker, &mut tree);
     let _ = writer.join();
     let status = child.wait();
+    let stderr = errors.join().unwrap_or_default();
     if let Err(e) = read {
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_string(&mut stderr);
-        }
+        let stderr = String::from_utf8_lossy(&stderr);
         let reason = if stderr.trim().is_empty() {
             format!("{e:#}")
         } else {
@@ -548,42 +552,57 @@ fn read_batch(
     tree: &mut TreeFiles,
 ) -> anyhow::Result<()> {
     let end = format!("{marker} missing\n").into_bytes();
+    // git ends a file's bytes with a newline of its own, just before the marker's line
+    let ending = [b"\n".as_slice(), &end].concat();
     let mut line = Vec::new();
     for rel in sent {
         next_line(out, &mut line)?;
         let header = String::from_utf8_lossy(&line).trim_end().to_string();
         if header.ends_with(" missing") || header.split(' ').nth(1) != Some("blob") {
             let side = Side::Unreadable(format!("git answered: {header}"));
-            let blob = Blob {
+            let file = RevisionFile {
                 side,
                 len: 0,
                 hash: 0,
             };
-            tree.files.insert(rel, blob);
+            tree.files.insert(rel, file);
             next_line(out, &mut line)?;
             if line != end {
                 bail!("git cat-file answered out of order");
             }
             continue;
         }
-        let mut bytes = Taken::default();
-        // git ends the bytes with a newline of its own, so a line is taken only once the next is read
-        let mut held = Vec::new();
-        loop {
-            next_line(out, &mut line)?;
-            if line == end {
-                break;
-            }
-            bytes.take(&held);
-            std::mem::swap(&mut held, &mut line);
-        }
-        held.pop();
-        bytes.take(&held);
+        let bytes = take_until(out, &ending)?;
         let side = classify(bytes.kept, bytes.len);
         let (len, hash) = (bytes.len, bytes.hash);
-        tree.files.insert(rel, Blob { side, len, hash });
+        tree.files.insert(rel, RevisionFile { side, len, hash });
     }
     Ok(())
+}
+
+/// Takes the bytes before the first `ending` and consumes it, holding only what
+/// [`Taken`] keeps, one read, and the tail that may begin `ending`.
+fn take_until(out: &mut impl BufRead, ending: &[u8]) -> anyhow::Result<Taken> {
+    let mut taken = Taken::default();
+    let mut window = Vec::new();
+    loop {
+        let chunk = out.fill_buf()?;
+        if chunk.is_empty() {
+            bail!("git cat-file stopped early");
+        }
+        let chunk = &chunk[..chunk.len().min(64 * 1024)];
+        let (carried, read) = (window.len(), chunk.len());
+        window.extend_from_slice(chunk);
+        if let Some(at) = window.windows(ending.len()).position(|w| w == ending) {
+            taken.take(&window[..at]);
+            out.consume(at + ending.len() - carried);
+            return Ok(taken);
+        }
+        out.consume(read);
+        let done = window.len() - (ending.len() - 1).min(window.len());
+        taken.take(&window[..done]);
+        window.drain(..done);
+    }
 }
 
 /// A file's bytes as they stream past: their count and hash, and the first
@@ -611,6 +630,24 @@ impl Taken {
         self.kept.extend_from_slice(&bytes[..room]);
         self.len += bytes.len() as u64;
         self.hash = fnv1a_from(self.hash, bytes);
+    }
+}
+
+/// The last `keep` bytes `pipe` gives before it closes.
+fn last_bytes(mut pipe: impl Read, keep: usize) -> Vec<u8> {
+    let mut tail = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => return tail,
+            Ok(n) => {
+                tail.extend_from_slice(&buf[..n]);
+                let over = tail.len().saturating_sub(keep);
+                tail.drain(..over);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return tail,
+        }
     }
 }
 
@@ -920,6 +957,82 @@ mod tests {
     }
 
     #[test]
+    fn ls_tree_records_with_odd_parts_are_left_out() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let records = [
+            "/tmp/elsewhere/outside.md",
+            "sub//a.md",
+            "sub/../a.md",
+            "../a.md",
+            "sub/a.md",
+        ]
+        .map(|path| format!("100644 blob {id}\t{path}"));
+        let listing = list_tree(records.join("\0").as_bytes());
+        let files: Vec<String> = listing.files.iter().map(|(rel, _)| rel.display()).collect();
+        assert_eq!(files, ["sub/a.md"]);
+        assert_eq!(listing.other_files, 0);
+    }
+
+    /// Counts the heap bytes this thread holds, to bound what a read keeps.
+    struct Counting;
+
+    thread_local! {
+        static HELD: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    fn held(change: isize) {
+        let _ = HELD.try_with(|held| {
+            let (now, peak) = held.get();
+            held.set((now + change, peak.max(now + change)));
+        });
+    }
+
+    // SAFETY: every call goes straight to the system allocator; only the count is added
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            held(layout.size().cast_signed());
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            held(-layout.size().cast_signed());
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+            held(size.cast_signed() - layout.size().cast_signed());
+            unsafe { std::alloc::System.realloc(ptr, layout, size) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    #[test]
+    fn a_long_line_is_read_in_pieces() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let marker = format!("{id}ff");
+        let size = 4 * 1024 * 1024;
+        let stream = format!("{id} blob {size}\n{}\n{marker} missing\n", "x".repeat(size));
+        let rel = RelPath::from_git(b"long.md").unwrap();
+        let mut tree = TreeFiles::default();
+        let mut out = BufReader::new(stream.as_bytes());
+
+        let start = HELD.with(|held| {
+            let (now, _) = held.get();
+            held.set((now, now));
+            now
+        });
+        read_batch(&mut out, vec![rel.clone()], &marker, &mut tree).unwrap();
+        let peak = HELD.with(|held| held.get().1) - start;
+
+        let file = &tree.files[&rel];
+        assert_eq!(file.side, Side::TooLarge(size as u64));
+        assert_eq!(file.len, size as u64);
+        assert!(peak < 1024 * 1024, "held {peak} bytes at once");
+    }
+
+    #[test]
     fn paths_join_by_name() {
         assert_eq!(join_lexically("", "./"), "");
         assert_eq!(join_lexically("docs/", "./"), "docs");
@@ -942,7 +1055,7 @@ mod tests {
         .concat();
         let rels: Vec<RelPath> = ["a.md", "b.md", "c.md", "d.md", "e.md"]
             .iter()
-            .map(|name| RelPath::from_git(name.as_bytes()))
+            .map(|name| RelPath::from_git(name.as_bytes()).unwrap())
             .collect();
         let mut tree = TreeFiles::default();
         let marker = format!("{id}ff");
@@ -993,7 +1106,8 @@ mod tests {
         let started = std::time::Instant::now();
         let spec = DiffSpec::from_args(&[arg, docs.clone()]).unwrap();
         let elapsed = started.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        // Generous: only a stall or a process per file should trip it
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
 
         let tree = revision_folder(&spec.old);
         assert_eq!(tree.files.len(), 303, "{:?}", names(tree));
@@ -1004,11 +1118,33 @@ mod tests {
                 .any(|n| n.contains("obsidian") || n == "link.md")
         );
         assert_eq!(tree.other_files, 1);
-        let side = |name: &str| &tree.files[&RelPath::from_git(name.as_bytes())].side;
+        let side = |name: &str| &tree.files[&RelPath::from_git(name.as_bytes()).unwrap()].side;
         assert_eq!(side("n0.md"), &Side::Text("# Note 0\n".into()));
         assert_eq!(side("img.md"), &Side::Binary);
         assert_eq!(side("big.md"), &Side::TooLarge(300 * 1024));
         assert!(matches!(spec.new, DiffInput::Folder { .. }));
+    }
+
+    #[test]
+    fn a_filter_that_writes_much_to_stderr_does_not_stall_the_read() {
+        let repo = tree_repo(4);
+        std::fs::write(repo.path().join(".gitattributes"), "*.md filter=noisy\n").unwrap();
+        // About 200 KB of warnings per file, past what a pipe holds unread
+        let noisy = "awk 'BEGIN { for (i = 0; i < 20000; i++) print \"warning:\" }' >&2; cat";
+        git_in(repo.path(), &["config", "filter.noisy.smudge", noisy]);
+        let docs = repo.path().join("docs");
+        let arg = PathBuf::from(format!("HEAD:{}", docs.display()));
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(DiffInput::parse(&arg).map_err(|e| e.to_string())));
+        let input = receive
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the read stalled")
+            .unwrap();
+        let tree = revision_folder(&input);
+        assert_eq!(
+            tree.files[&RelPath::from_git(b"n1.md").unwrap()].side,
+            Side::Text("# Note 1\n".into())
+        );
     }
 
     #[test]
@@ -1030,7 +1166,7 @@ mod tests {
         };
         assert_eq!(label, &format!("HEAD:{}", docs.display()));
         assert_eq!(
-            tree.files[&RelPath::from_git(b"n0.md")].side,
+            tree.files[&RelPath::from_git(b"n0.md").unwrap()].side,
             Side::Text("# Note 0, edited\n".into())
         );
         assert!(matches!(&spec.new, DiffInput::Folder { root, .. } if *root == docs));
