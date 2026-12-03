@@ -1833,7 +1833,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_folder_that_could_not_be_watched_is_tried_again_when_a_root_returns() {
+    async fn a_link_folder_that_could_not_be_watched_is_tried_again_at_the_next_wake() {
         use std::os::unix::fs::PermissionsExt;
 
         let (dir, old, new) = two_trees();
@@ -1849,13 +1849,53 @@ mod tests {
             std::fs::set_permissions(&outside, mode(0o755)).unwrap();
             return;
         }
-        let (state, _watcher, _) = settled_folder_diff(&old, &new).await;
+        let (state, _watcher, last) = settled_folder_diff(&old, &new).await;
         let mut ws = connect(&state).await;
+        // A watch that keeps failing is retried at each job, and must not make one
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            folder(&state).counts(),
+            last,
+            "a failing watch woke the worker"
+        );
         std::fs::set_permissions(&outside, mode(0o755)).unwrap();
 
-        let aside = dir.path().join("aside");
-        std::fs::rename(&new, &aside).unwrap();
-        std::fs::rename(&aside, &new).unwrap();
+        std::fs::write(new.join("wake.md"), "# Wake\n").unwrap();
+        next_page(&mut ws, |page| page.contains("wake.md")).await;
         edit_reaches_the_page(&state, &mut ws, &outside.join("linked.md")).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_root_moved_aside_then_deleted_is_still_watched() {
+        let (dir, old, new) = two_trees();
+        let (state, _watcher, _) = settled_folder_diff(&old, &new).await;
+        let mut ws = connect(&state).await;
+
+        // As `mv out out.bak && regenerate out && rm -rf out.bak`
+        let aside = dir.path().join("old.bak");
+        std::fs::rename(&old, &aside).unwrap();
+        nested_tree(&old, "back");
+        std::fs::write(old.join("returned.md"), "# Returned\n").unwrap();
+        next_page(&mut ws, |page| page.contains("returned.md")).await;
+        settle(&state).await;
+        std::fs::remove_dir_all(&aside).unwrap();
+        settle(&state).await;
+        edit_reaches_the_page(&state, &mut ws, &old.join("level0/note0.md")).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_root_renamed_back_beside_a_linked_file_is_watched_again() {
+        let (dir, old, new) = two_trees();
+        // The link's folder is the roots' parent, so the root watcher sees the root's name go
+        std::fs::write(dir.path().join("shared.md"), "# Shared\n\nfirst\n").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("shared.md"), new.join("shared.md")).unwrap();
+        let (state, _watcher, _) = settled_folder_diff(&old, &new).await;
+        let mut ws = connect(&state).await;
+
+        let aside = dir.path().join("aside");
+        std::fs::rename(&old, &aside).unwrap();
+        std::fs::rename(&aside, &old).unwrap();
+        edit_reaches_the_page(&state, &mut ws, &old.join("level0/note0.md")).await;
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -242,9 +243,9 @@ pub(crate) fn watch_folder_diff(state: Arc<AppState>) -> anyhow::Result<FolderWa
     };
     let paths = folder.watch_paths();
     let wake = Arc::clone(&state);
-    let debouncer = new_debouncer_opt(
+    let roots: Debouncer<Lossless<AllEvents>> = new_debouncer_opt(
         debouncer_config(),
-        // An error such as an inotify queue overflow may hide a change, so it wakes the worker too
+        // An error, such as an inotify queue overflow, may hide a change, so it wakes the worker too
         move |_: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
             if let Some(DiffSource::Folders(folder)) = &wake.diff {
                 folder.request(Job::Rescan);
@@ -258,7 +259,7 @@ pub(crate) fn watch_folder_diff(state: Arc<AppState>) -> anyhow::Result<FolderWa
         Arc::clone(&marked),
     )?;
     let watches = Arc::new(Mutex::new(FolderWatches {
-        debouncer,
+        roots,
         parents,
         tried: HashMap::new(),
         failed: HashSet::new(),
@@ -292,7 +293,7 @@ fn watch_root_names(
     state: Arc<AppState>,
     roots: Vec<PathBuf>,
     marked: Arc<Mutex<HashSet<PathBuf>>>,
-) -> anyhow::Result<Debouncer<NameWatcher>> {
+) -> anyhow::Result<Debouncer<Lossless<NameEvents>>> {
     let debouncer = new_debouncer_opt(
         debouncer_config(),
         move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
@@ -316,36 +317,59 @@ fn watch_root_names(
     Ok(debouncer)
 }
 
-/// A watcher that passes on only the events that can change which folder a name names.
+/// Which events a [`Lossless`] watcher passes on.
+trait EventFilter {
+    fn keep(event: &notify::Event) -> bool;
+}
+
+/// Every event.
+struct AllEvents;
+
+impl EventFilter for AllEvents {
+    fn keep(_: &notify::Event) -> bool {
+        true
+    }
+}
+
+/// Only the events that can change which folder a name names.
 ///
 /// The parent of a root also reports opening the root, which every walk and every
 /// recursive watch does; were that to re-watch the root, the two would wake each other.
-struct NameWatcher(RecommendedWatcher);
+struct NameEvents;
 
-impl notify::Watcher for NameWatcher {
+impl EventFilter for NameEvents {
+    fn keep(event: &notify::Event) -> bool {
+        use notify::EventKind;
+        use notify::event::ModifyKind;
+        matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        )
+    }
+}
+
+/// notify sends an inotify queue overflow as an event with no path, which the debouncer
+/// drops, so it becomes an error, which the debouncer passes on.
+fn lost_as_error(event: notify::Result<notify::Event>) -> notify::Result<notify::Event> {
+    match event {
+        Ok(event) if event.need_rescan() => Err(notify::Error::generic("events were lost")),
+        event => event,
+    }
+}
+
+/// A watcher that reports lost events as an error, and passes on only the events `K` keeps.
+struct Lossless<K>(RecommendedWatcher, PhantomData<fn() -> K>);
+
+impl<K: EventFilter> notify::Watcher for Lossless<K> {
     fn new<F: notify::EventHandler>(
         mut handler: F,
         config: notify::Config,
     ) -> notify::Result<Self> {
-        use notify::EventKind;
-        use notify::event::ModifyKind;
-        let filter = move |event: notify::Result<notify::Event>| match event {
-            // The debouncer drops an event with no path, as an overflow is
-            Ok(event) if event.need_rescan() => {
-                handler.handle_event(Err(notify::Error::generic("events were lost")));
-            }
-            Ok(notify::Event {
-                kind: EventKind::Create(_) | EventKind::Remove(_),
-                ..
-            })
-            | Ok(notify::Event {
-                kind: EventKind::Modify(ModifyKind::Name(_)),
-                ..
-            })
-            | Err(_) => handler.handle_event(event),
-            Ok(_) => {}
+        let filter = move |event| match lost_as_error(event) {
+            Ok(event) if !K::keep(&event) => {}
+            event => handler.handle_event(event),
         };
-        RecommendedWatcher::new(filter, config).map(Self)
+        RecommendedWatcher::new(filter, config).map(|watcher| Self(watcher, PhantomData))
     }
 
     fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()> {
@@ -381,13 +405,17 @@ enum Role {
 }
 
 struct FolderWatches {
-    debouncer: Watcher,
-    parents: Debouncer<NameWatcher>,
-    /// Each path tried, with its identity then; it is tried again only once that changes,
-    /// or, after a failure other than the watch limit, once a root is marked.
+    /// Each root, recursively, and each link folder.
+    roots: Debouncer<Lossless<AllEvents>>,
+    /// The folders that hold the roots.
+    parents: Debouncer<Lossless<NameEvents>>,
+    /// Each path tried, with its identity then; it is tried again once that changes.
     tried: HashMap<(PathBuf, Role), Option<Identity>>,
+    /// Paths whose watch failed other than on the watch limit. A link or parent is retried at
+    /// each sync; a root, whose watch lists folders, only once a root is marked.
     failed: HashSet<(PathBuf, Role)>,
-    /// Roots whose name changed in their parent; each is watched again, even if it looks the same.
+    /// Roots whose name changed in their parent; each is watched afresh, even if it looks the same,
+    /// as the root watcher may have dropped its watch, or kept a moved tree's under that name.
     marked: Arc<Mutex<HashSet<PathBuf>>>,
     warned: HashSet<PathBuf>,
 }
@@ -398,16 +426,20 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl FolderWatches {
     /// Watches each root recursively, its parent and each link folder not, and says whether
-    /// it added a watch. A path is retried only once it is replaced or a root is marked, since
+    /// it added a watch. A root is retried only once it is replaced or a root is marked, since
     /// adding a recursive watch lists folders, and that wakes the worker again.
     fn sync(&mut self, (roots, link_dirs): &WatchPaths) -> bool {
         let marked: Vec<PathBuf> = lock(&self.marked).drain().collect();
-        if !marked.is_empty() {
-            for root in marked {
-                self.tried.remove(&(root, Role::Root));
-            }
-            for key in self.failed.drain() {
-                self.tried.remove(&key);
+        let any_marked = !marked.is_empty();
+        for root in marked {
+            // notify still files the watches of a tree moved away under the name it had
+            let _ = self.roots.watcher().unwatch(&root);
+            self.tried.remove(&(root, Role::Root));
+        }
+        // A single watch opens nothing, so a failed one can be retried without waking anything
+        for key in &self.failed {
+            if any_marked || key.1 != Role::Root {
+                self.tried.remove(key);
             }
         }
         let mut wanted: Vec<(PathBuf, String, Role)> = roots
@@ -444,12 +476,9 @@ impl FolderWatches {
             }
             let (path, _) = &key;
             let result = match role {
-                Role::Root => self
-                    .debouncer
-                    .watcher()
-                    .watch(path, RecursiveMode::Recursive),
+                Role::Root => self.roots.watcher().watch(path, RecursiveMode::Recursive),
                 Role::Link => self
-                    .debouncer
+                    .roots
                     .watcher()
                     .watch(path, RecursiveMode::NonRecursive),
                 Role::Parent => self
@@ -458,7 +487,10 @@ impl FolderWatches {
                     .watch(path, RecursiveMode::NonRecursive),
             };
             match result {
-                Ok(()) => added = true,
+                Ok(()) => {
+                    self.failed.remove(&key);
+                    added = true;
+                }
                 Err(e) => {
                     let limit = matches!(e.kind, notify::ErrorKind::MaxFilesWatch);
                     if self.warn(path, &format!("watching {label} failed: {e}")) && limit {
@@ -500,4 +532,20 @@ fn identity(path: &Path) -> Option<Identity> {
 fn identity(path: &Path) -> Option<Identity> {
     let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_dir())?;
     Some((0, 0, meta.created().ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{CreateKind, Flag};
+    use notify::{Event, EventKind};
+
+    #[test]
+    fn an_overflow_becomes_an_error_and_other_events_pass() {
+        let overflow = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        assert!(lost_as_error(Ok(overflow)).is_err());
+
+        let created = Event::new(EventKind::Create(CreateKind::Folder)).add_path("/a".into());
+        assert_eq!(lost_as_error(Ok(created.clone())).unwrap(), created);
+    }
 }
