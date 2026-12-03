@@ -180,7 +180,31 @@ Or set it up once in `~/.gitconfig` and run `git difftool -t birta -y -- '*.md'`
     cmd = birta --diff "$LOCAL" "$REMOTE"
 ```
 
-Git opens one file at a time: birta exits a few seconds after you close its tab, and then the next file opens.
+Git opens one file at a time: birta exits a few seconds after you close its tab, and then the next file opens. To see every changed file on one page, add `-d` (`git difftool -d -t birta`): git then passes two temporary folders, and keeps them until birta exits.
+
+**Folders.** Give `--diff` two folders to get one page shaped like GitHub's "Files changed": a summary bar with Expand all and Collapse all, a list of changed files, and one collapsible card per file. A card you collapse stays collapsed when the page reloads.
+
+```bash
+birta --diff old/ new/
+birta --diff /dev/null docs/   # an empty side: every file shows as added
+```
+
+- Only markdown is compared: `.md` and `.markdown`, in any case. Other files are counted in one note, not listed.
+- Hidden files and folders below the roots (`.git`, `.obsidian`, `.github`) are skipped. Inside a git repo, `.gitignore` applies.
+- Symlinked folders are not followed. A symlinked markdown file is read, even when it points outside the folder, as on `git difftool -d`'s working-tree side.
+- A file that is hidden or ignored on one side only is still compared, so it does not show as added or removed.
+- Renames are not detected: a moved file shows as removed and added.
+- Both sides must be folders, or both files. A folder diff does not reload live; run birta again to see new edits.
+
+| Limit | Value | Over the limit |
+|---|---|---|
+| Markdown files per side | 10,000 | birta stops with an error; compare a subfolder |
+| Size per file | 256 KiB | The card says the diff is not shown |
+| Changed files with a rendered diff | 200 | Later cards show only their counts and a note |
+| Diff HTML on the page | 24 MiB | The same as above |
+| Changed lines in one file | 1,000 | The card starts collapsed |
+
+Binary files, files that are not UTF-8 and files birta cannot read get a card with a note instead of a diff. Large folders render in the background: the page opens at once and fills in as each diff is ready.
 
 Keep birta running when no tab is open, for example to read from a phone that drops the connection when it sleeps:
 
