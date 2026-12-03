@@ -240,13 +240,10 @@ pub(crate) fn watch_folder_diff(state: Arc<AppState>) -> anyhow::Result<FolderWa
     let Some(DiffSource::Folders(folder)) = &state.diff else {
         anyhow::bail!("not a folder diff");
     };
+    let paths = folder.watch_paths();
     let wake = Arc::clone(&state);
-    // The walk never follows a folder link, so a watch through one would only wake it for nothing
-    let config = notify_debouncer_mini::Config::default()
-        .with_timeout(Duration::from_millis(200))
-        .with_notify_config(notify::Config::default().with_follow_symlinks(false));
     let debouncer = new_debouncer_opt(
-        config,
+        debouncer_config(),
         // An error such as an inotify queue overflow may hide a change, so it wakes the worker too
         move |_: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
             if let Some(DiffSource::Folders(folder)) = &wake.diff {
@@ -254,12 +251,21 @@ pub(crate) fn watch_folder_diff(state: Arc<AppState>) -> anyhow::Result<FolderWa
             }
         },
     )?;
+    let marked = Arc::new(Mutex::new(HashSet::new()));
+    let parents = watch_root_names(
+        Arc::clone(&state),
+        paths.0.iter().map(|(root, _)| root.clone()).collect(),
+        Arc::clone(&marked),
+    )?;
     let watches = Arc::new(Mutex::new(FolderWatches {
         debouncer,
+        parents,
         tried: HashMap::new(),
+        failed: HashSet::new(),
+        marked,
         warned: HashSet::new(),
     }));
-    lock(&watches).sync(&folder.watch_paths());
+    lock(&watches).sync(&paths);
     // Weak, as the worker lives in `state` and the watcher's callback holds `state`
     let handle = Arc::downgrade(&watches);
     folder.watch_with(Box::new(move |paths| {
@@ -270,41 +276,150 @@ pub(crate) fn watch_folder_diff(state: Arc<AppState>) -> anyhow::Result<FolderWa
     Ok(FolderWatcher { _watches: watches })
 }
 
+fn debouncer_config() -> notify_debouncer_mini::Config {
+    // The walk never follows a folder link, so a watch through one would only wake it for nothing
+    notify_debouncer_mini::Config::default()
+        .with_timeout(Duration::from_millis(200))
+        .with_notify_config(notify::Config::default().with_follow_symlinks(false))
+}
+
+/// Watches the folders that hold the roots, and marks a root to be watched again when
+/// its name is created, removed or renamed, then wakes the worker.
+///
+/// It has its own inotify instance: an instance that sees a name leave a watched folder
+/// drops its watch on the folder under that name, which would end the root's watch.
+fn watch_root_names(
+    state: Arc<AppState>,
+    roots: Vec<PathBuf>,
+    marked: Arc<Mutex<HashSet<PathBuf>>>,
+) -> anyhow::Result<Debouncer<NameWatcher>> {
+    let debouncer = new_debouncer_opt(
+        debouncer_config(),
+        move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
+            let named: Vec<PathBuf> = match events {
+                Ok(events) => roots
+                    .iter()
+                    .filter(|root| events.iter().any(|event| event.path == **root))
+                    .cloned()
+                    .collect(),
+                Err(_) => roots.clone(),
+            };
+            if named.is_empty() {
+                return;
+            }
+            lock(&marked).extend(named);
+            if let Some(DiffSource::Folders(folder)) = &state.diff {
+                folder.request(Job::Rescan);
+            }
+        },
+    )?;
+    Ok(debouncer)
+}
+
+/// A watcher that passes on only the events that can change which folder a name names.
+///
+/// The parent of a root also reports opening the root, which every walk and every
+/// recursive watch does; were that to re-watch the root, the two would wake each other.
+struct NameWatcher(RecommendedWatcher);
+
+impl notify::Watcher for NameWatcher {
+    fn new<F: notify::EventHandler>(
+        mut handler: F,
+        config: notify::Config,
+    ) -> notify::Result<Self> {
+        use notify::EventKind;
+        use notify::event::ModifyKind;
+        let filter = move |event: notify::Result<notify::Event>| match event {
+            // The debouncer drops an event with no path, as an overflow is
+            Ok(event) if event.need_rescan() => {
+                handler.handle_event(Err(notify::Error::generic("events were lost")));
+            }
+            Ok(notify::Event {
+                kind: EventKind::Create(_) | EventKind::Remove(_),
+                ..
+            })
+            | Ok(notify::Event {
+                kind: EventKind::Modify(ModifyKind::Name(_)),
+                ..
+            })
+            | Err(_) => handler.handle_event(event),
+            Ok(_) => {}
+        };
+        RecommendedWatcher::new(filter, config).map(Self)
+    }
+
+    fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()> {
+        self.0.watch(path, recursive_mode)
+    }
+
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+        self.0.unwatch(path)
+    }
+
+    fn configure(&mut self, option: notify::Config) -> notify::Result<bool> {
+        self.0.configure(option)
+    }
+
+    fn kind() -> notify::WatcherKind {
+        RecommendedWatcher::kind()
+    }
+}
+
 /// A folder diff's running watcher; dropping it stops the watch.
 pub(crate) struct FolderWatcher {
     _watches: Arc<Mutex<FolderWatches>>,
 }
 
+/// Why a path is watched, which decides by which watcher and how.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Role {
+    Root,
+    /// The folder that holds a root, so its name coming back is seen.
+    Parent,
+    /// The folder of a linked file outside both roots.
+    Link,
+}
+
 struct FolderWatches {
     debouncer: Watcher,
-    /// Each path tried, with its identity then; it is tried again only once that changes.
-    tried: HashMap<PathBuf, Option<Identity>>,
+    parents: Debouncer<NameWatcher>,
+    /// Each path tried, with its identity then; it is tried again only once that changes,
+    /// or, after a failure other than the watch limit, once a root is marked.
+    tried: HashMap<(PathBuf, Role), Option<Identity>>,
+    failed: HashSet<(PathBuf, Role)>,
+    /// Roots whose name changed in their parent; each is watched again, even if it looks the same.
+    marked: Arc<Mutex<HashSet<PathBuf>>>,
     warned: HashSet<PathBuf>,
 }
 
-fn lock(watches: &Mutex<FolderWatches>) -> std::sync::MutexGuard<'_, FolderWatches> {
-    watches.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl FolderWatches {
     /// Watches each root recursively, its parent and each link folder not, and says whether
-    /// it added a watch. A path is retried only once it is replaced, since adding a recursive
-    /// watch lists folders, and that wakes the worker again.
+    /// it added a watch. A path is retried only once it is replaced or a root is marked, since
+    /// adding a recursive watch lists folders, and that wakes the worker again.
     fn sync(&mut self, (roots, link_dirs): &WatchPaths) -> bool {
-        let inside_root = |path: &Path| roots.iter().any(|(root, _)| path.starts_with(root));
-        let mut wanted: Vec<(PathBuf, String, RecursiveMode)> = roots
+        let marked: Vec<PathBuf> = lock(&self.marked).drain().collect();
+        if !marked.is_empty() {
+            for root in marked {
+                self.tried.remove(&(root, Role::Root));
+            }
+            for key in self.failed.drain() {
+                self.tried.remove(&key);
+            }
+        }
+        let mut wanted: Vec<(PathBuf, String, Role)> = roots
             .iter()
-            .map(|(root, label)| (root.clone(), label.clone(), RecursiveMode::Recursive))
+            .map(|(root, label)| (root.clone(), label.clone(), Role::Root))
             .collect();
-        // Seeing the root's own name come and go is the only way to notice it return
         for (root, label) in roots {
             match root.parent() {
-                // A non-recursive watch would replace the recursive one notify keeps for the root
-                Some(parent) if inside_root(parent) => {}
                 Some(parent) => wanted.push((
                     parent.to_path_buf(),
                     format!("the folder above {label}"),
-                    RecursiveMode::NonRecursive,
+                    Role::Parent,
                 )),
                 None => {
                     self.warn(root, &format!("{label} has no parent folder to watch"));
@@ -312,33 +427,47 @@ impl FolderWatches {
             }
         }
         for dir in link_dirs {
-            wanted.push((
-                dir.clone(),
-                dir.display().to_string(),
-                RecursiveMode::NonRecursive,
-            ));
+            wanted.push((dir.clone(), dir.display().to_string(), Role::Link));
         }
 
         let mut added = false;
-        for (path, label, mode) in wanted {
+        for (path, label, role) in wanted {
             let id = identity(&path);
-            if self.tried.get(&path) == Some(&id) {
+            let key = (path, role);
+            if self.tried.get(&key) == Some(&id) {
                 continue;
             }
-            self.tried.insert(path.clone(), id);
+            self.tried.insert(key.clone(), id);
             // A path that is gone gets its watch when it comes back
             if id.is_none() {
                 continue;
             }
-            match self.debouncer.watcher().watch(&path, mode) {
+            let (path, _) = &key;
+            let result = match role {
+                Role::Root => self
+                    .debouncer
+                    .watcher()
+                    .watch(path, RecursiveMode::Recursive),
+                Role::Link => self
+                    .debouncer
+                    .watcher()
+                    .watch(path, RecursiveMode::NonRecursive),
+                Role::Parent => self
+                    .parents
+                    .watcher()
+                    .watch(path, RecursiveMode::NonRecursive),
+            };
+            match result {
                 Ok(()) => added = true,
                 Err(e) => {
-                    if self.warn(&path, &format!("watching {label} failed: {e}"))
-                        && matches!(e.kind, notify::ErrorKind::MaxFilesWatch)
-                    {
+                    let limit = matches!(e.kind, notify::ErrorKind::MaxFilesWatch);
+                    if self.warn(path, &format!("watching {label} failed: {e}")) && limit {
                         eprintln!(
                             "birta: hint: on Linux, try increasing fs.inotify.max_user_watches"
                         );
+                    }
+                    if !limit {
+                        self.failed.insert(key);
                     }
                 }
             }
@@ -357,16 +486,18 @@ impl FolderWatches {
 }
 
 /// Which file a path names; a folder deleted and recreated gets a new one.
-type Identity = (u64, u64);
+/// The birth time is part of it, as a folder recreated at once often gets its old inode.
+type Identity = (u64, u64, Option<SystemTime>);
 
 #[cfg(unix)]
 fn identity(path: &Path) -> Option<Identity> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
+    Some((meta.dev(), meta.ino(), meta.created().ok()))
 }
 
 #[cfg(not(unix))]
 fn identity(path: &Path) -> Option<Identity> {
-    path.is_dir().then_some((0, 0))
+    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_dir())?;
+    Some((0, 0, meta.created().ok()))
 }

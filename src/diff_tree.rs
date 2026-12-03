@@ -665,7 +665,6 @@ impl Freeze {
     fn sides_to_walk(&self, force: bool, moved: [bool; 2]) -> [bool; 2] {
         match self {
             _ if force => [true; 2],
-            Freeze::Vanished(_) => [true; 2],
             // A side that walked fine alongside the failure was never taken in
             Freeze::WalkFailed(_) if moved.contains(&true) => [true; 2],
             _ => moved,
@@ -680,10 +679,16 @@ pub(crate) type WatchPaths = (Vec<(PathBuf, String)>, Vec<PathBuf>);
 /// Adds the watches a [`WatchPaths`] needs, and says whether it added any.
 pub(crate) type WatchSync = Box<dyn FnMut(&WatchPaths) -> bool + Send>;
 
-/// What a refresh did: whether it walked, and the entries it replaced, if it did.
+/// What a refresh did: whether it walked, and what the page showed before, if it changed that.
 struct Refreshed {
     walked: bool,
-    before: Option<BTreeMap<RelPath, Entry>>,
+    before: Option<Shown>,
+}
+
+/// The parts of the state a refresh replaces that the page draws.
+struct Shown {
+    entries: BTreeMap<RelPath, Entry>,
+    other_files: usize,
 }
 
 /// One stale card for the worker to render.
@@ -998,7 +1003,12 @@ impl Shared {
         let walked = plan.contains(&true);
         let mut before = None;
         if walked || self.entries_differ(&filled) {
-            before = Some(self.lock().entries.clone());
+            let state = self.lock();
+            before = Some(Shown {
+                entries: state.entries.clone(),
+                other_files: state.other_files,
+            });
+            drop(state);
             self.update_entries(walks, filled);
         }
         Ok(Refreshed { walked, before })
@@ -1189,7 +1199,7 @@ impl Shared {
     /// A walk or read during a slow `rm -rf` sees files go one by one, which are not deletions.
     fn undo_if_vanished(
         &self,
-        before: Option<BTreeMap<RelPath, Entry>>,
+        before: Option<Shown>,
         replaced: Vec<(RelPath, Option<Card>)>,
         publish: &dyn Fn(String),
     ) -> bool {
@@ -1197,8 +1207,9 @@ impl Shared {
             return false;
         }
         let mut state = self.lock();
-        if let Some(entries) = before {
-            state.entries = entries;
+        if let Some(shown) = before {
+            state.entries = shown.entries;
+            state.other_files = shown.other_files;
         } else {
             for (rel, card) in replaced.into_iter().rev() {
                 if let Some(entry) = state.entries.get_mut(&rel) {
@@ -2707,6 +2718,25 @@ mod tests {
             capped: false,
         };
         assert!(diff.shared.render_card(&item, None).is_none());
+    }
+
+    #[test]
+    fn a_root_gone_mid_job_restores_the_other_files_count_too() {
+        let (old, new) = sample();
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let shown = diff.shared.lock().other_files;
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(new.path().join(name), "x").unwrap();
+        }
+        let done = diff.shared.refresh(true).unwrap();
+        assert_eq!(diff.shared.lock().other_files, shown + 3);
+
+        fs::remove_dir_all(old.path()).unwrap();
+        assert!(
+            diff.shared
+                .undo_if_vanished(done.before, Vec::new(), &|_| {})
+        );
+        assert_eq!(diff.shared.lock().other_files, shown);
     }
 
     #[test]

@@ -1693,4 +1693,169 @@ mod tests {
             "an edit behind the link woke the worker"
         );
     }
+
+    type Ws = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// Serves `state` and connects to its socket, past the greeting.
+    async fn connect(state: &Arc<AppState>) -> Ws {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = router(Arc::clone(state));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("ws://127.0.0.1:{port}/ws");
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        next_page(&mut ws, |_| true).await;
+        ws
+    }
+
+    /// Waits for a page that passes `done`.
+    async fn next_page(ws: &mut Ws, done: impl Fn(&str) -> bool) -> String {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut last = String::new();
+        loop {
+            let Ok(msg) = tokio::time::timeout_at(deadline, ws.next()).await else {
+                panic!("no matching page arrived; the last one was: {last}");
+            };
+            let Some(Ok(WsMessage::Text(text))) = msg else {
+                continue;
+            };
+            let msg: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if msg["type"] != "content" {
+                continue;
+            }
+            last = msg["html"].as_str().unwrap_or_default().to_string();
+            if done(&last) {
+                return last;
+            }
+        }
+    }
+
+    /// Once the jobs settle, so no recheck of a fresh folder stamp is left to walk, edits
+    /// `path` in place, which moves no folder stamp: only a watch on its folder sees it.
+    async fn edit_reaches_the_page(state: &Arc<AppState>, ws: &mut Ws, path: &std::path::Path) {
+        let (scans, ..) = settle(state).await;
+        std::fs::write(path, "# Edited\n\nseen by a watch\n").unwrap();
+        next_page(ws, |page| page.contains("seen by a watch")).await;
+        assert_eq!(folder(state).counts().0, scans, "the edit came with a walk");
+    }
+
+    fn two_trees() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        nested_tree(&old, "old");
+        nested_tree(&new, "new");
+        (dir, old, new)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_root_deleted_and_recreated_is_watched_again() {
+        let (_dir, old, new) = two_trees();
+        let (state, _watcher, _) = settled_folder_diff(&old, &new).await;
+        let mut ws = connect(&state).await;
+
+        std::fs::remove_dir_all(&old).unwrap();
+        next_page(&mut ws, |page| page.contains("birta-files-banner")).await;
+        nested_tree(&old, "back");
+        std::fs::write(old.join("returned.md"), "# Returned\n").unwrap();
+        next_page(&mut ws, |page| {
+            page.contains("returned.md") && !page.contains("birta-files-banner")
+        })
+        .await;
+        edit_reaches_the_page(&state, &mut ws, &old.join("level0/note0.md")).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_root_replaced_in_one_go_is_watched_again() {
+        let (_dir, old, new) = two_trees();
+        let (state, _watcher, _) = settled_folder_diff(&old, &new).await;
+        let mut ws = connect(&state).await;
+
+        // As `rm -rf out && regenerate out`: no job sees the root gone, and ext4 often hands
+        // the new folder the old inode
+        std::fs::remove_dir_all(&old).unwrap();
+        nested_tree(&old, "back");
+        std::fs::write(old.join("returned.md"), "# Returned\n").unwrap();
+        next_page(&mut ws, |page| page.contains("returned.md")).await;
+        edit_reaches_the_page(&state, &mut ws, &old.join("level0/note0.md")).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_root_renamed_away_and_back_is_still_watched() {
+        let (dir, old, new) = two_trees();
+        let (state, _watcher, _) = settled_folder_diff(&old, &new).await;
+        let mut ws = connect(&state).await;
+
+        let aside = dir.path().join("aside");
+        std::fs::rename(&old, &aside).unwrap();
+        std::fs::rename(&aside, &old).unwrap();
+        edit_reaches_the_page(&state, &mut ws, &old.join("level0/note0.md")).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_beside_the_roots_wake_nothing() {
+        let (dir, old, new) = two_trees();
+        let (state, _watcher, last) = settled_folder_diff(&old, &new).await;
+        let mut updates = state.tx.subscribe();
+
+        for i in 0..20 {
+            let sibling = dir.path().join(format!("sibling{i}.txt"));
+            std::fs::write(&sibling, "x").unwrap();
+            std::fs::read(&sibling).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(folder(&state).counts(), last, "a sibling woke the worker");
+        assert!(updates.try_recv().is_err(), "a sibling sent an update");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_added_later_to_a_file_outside_is_watched() {
+        let (dir, old, new) = two_trees();
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("late.md"), "# Late\n\nfirst\n").unwrap();
+        let (state, _watcher, _) = settled_folder_diff(&old, &new).await;
+        let mut ws = connect(&state).await;
+
+        std::os::unix::fs::symlink(outside.join("late.md"), new.join("late.md")).unwrap();
+        next_page(&mut ws, |page| {
+            page.contains("late.md") && !page.contains("data-pending")
+        })
+        .await;
+        edit_reaches_the_page(&state, &mut ws, &outside.join("late.md")).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_that_could_not_be_watched_is_tried_again_when_a_root_returns() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, old, new) = two_trees();
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("linked.md"), "# Linked\n\nfirst\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("linked.md"), new.join("linked.md")).unwrap();
+        // inotify needs read access to a folder; its files stay reachable without it
+        let mode = |bits| std::fs::Permissions::from_mode(bits);
+        std::fs::set_permissions(&outside, mode(0o300)).unwrap();
+        if std::fs::read_dir(&outside).is_ok() {
+            // Root ignores permissions, so the watch cannot fail
+            std::fs::set_permissions(&outside, mode(0o755)).unwrap();
+            return;
+        }
+        let (state, _watcher, _) = settled_folder_diff(&old, &new).await;
+        let mut ws = connect(&state).await;
+        std::fs::set_permissions(&outside, mode(0o755)).unwrap();
+
+        let aside = dir.path().join("aside");
+        std::fs::rename(&new, &aside).unwrap();
+        std::fs::rename(&aside, &new).unwrap();
+        edit_reaches_the_page(&state, &mut ws, &outside.join("linked.md")).await;
+    }
 }
