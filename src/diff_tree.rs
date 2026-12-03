@@ -1222,10 +1222,26 @@ fn card_stat(card: Option<&Card>) -> String {
 }
 
 fn stat_html(added: usize, removed: usize) -> String {
+    // As on GitHub, a zero side is left out unless both are zero
+    let both_zero = added == 0 && removed == 0;
+    let add = if added > 0 || both_zero {
+        format!("<span class=\"birta-add\">+{added}</span>")
+    } else {
+        String::new()
+    };
+    let del = if removed > 0 || both_zero {
+        format!("<span class=\"birta-del\">-{removed}</span>")
+    } else {
+        String::new()
+    };
+    let gap = if add.is_empty() || del.is_empty() {
+        ""
+    } else {
+        " "
+    };
     format!(
         "<span class=\"birta-files-stat\" aria-label=\"Lines changed: {added} additions &amp; \
-         {removed} deletions\"><span class=\"birta-add\">+{added}</span> \
-         <span class=\"birta-del\">-{removed}</span></span>"
+         {removed} deletions\">{add}{gap}{del}</span>"
     )
 }
 

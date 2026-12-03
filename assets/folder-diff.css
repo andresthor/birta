@@ -34,6 +34,7 @@
 }
 
 .birta-files {
+  --birta-files-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
   --birta-files-mono: var(--fontStack-monospace, ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace);
 }
 
@@ -64,7 +65,7 @@
 }
 
 .birta-files .birta-files-count {
-  color: var(--birta-diff-muted);
+  font-weight: 600;
 }
 
 .birta-files .birta-files-bar button {
@@ -85,10 +86,14 @@
   margin-left: auto;
 }
 
+/* GitHub sets its counts in the UI font, 4px apart, even inside the monospace file header */
 .birta-files .birta-files-stat {
-  font-family: var(--birta-files-mono);
+  display: inline-flex;
+  gap: 4px;
+  font-family: var(--birta-files-sans);
   font-size: 12px;
   font-weight: 600;
+  line-height: 18px;
   white-space: nowrap;
 }
 
@@ -160,7 +165,7 @@
   align-items: center;
   gap: 8px;
   list-style: none;
-  padding: 4px 8px;
+  padding: 6px 8px;
   background: var(--birta-diff-empty-bg);
   font-family: var(--birta-files-mono);
   font-size: 12px;
@@ -176,8 +181,10 @@
   display: none;
 }
 
+/* Where GitHub's 28px collapse button centres its 16px icon */
 .birta-files .birta-file-chevron {
   flex: none;
+  margin: 0 2px 0 6px;
   color: var(--birta-diff-muted);
 }
 
@@ -185,12 +192,30 @@
   transform: rotate(-90deg);
 }
 
+/* Truncates from the start so the file name stays visible; the LRMs keep the path itself left to right */
 .birta-files .birta-file-path {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 600;
+  direction: rtl;
+  unicode-bidi: isolate;
+}
+
+.birta-files .birta-file-path::before,
+.birta-files .birta-file-path::after {
+  content: "\200E";
+}
+
+.birta-files .birta-file-head > .birta-files-stat {
+  margin-left: auto;
+}
+
+/* GitHub drops the header counts below its md breakpoint; the list and bar still show them */
+@media (max-width: 767.98px) {
+  .birta-files .birta-file-head > .birta-files-stat {
+    display: none;
+  }
 }
 
 /* A full-width block, or the .birta-diff container query collapses to 0 */
