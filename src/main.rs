@@ -17,6 +17,8 @@ use clap::Parser;
   birta --diff old/ new/                 Compare two folders
   birta --diff notes.md                  Uncommitted changes, against HEAD
   birta --diff HEAD~1:notes.md notes.md  What the last commit changed
+  birta --diff docs                      Uncommitted changes in a folder
+  birta --diff HEAD~1:docs docs          What the last commit changed in a folder
   birta --list-themes                    Show available themes
   cat notes.md | birta -                 Preview from stdin
 
@@ -30,8 +32,8 @@ struct Cli {
 
     // -- Diff -----------------------------------------------------------------
     /// Show a live diff of OLD against NEW, two files or two folders, instead of a
-    /// preview. Either file may be REV:PATH, a file at a git revision (HEAD~1:notes.md).
-    /// With one FILE, compares HEAD:FILE with FILE
+    /// preview. Either side may be REV:PATH, a file or folder at a git revision
+    /// (HEAD~1:notes.md). With one FILE or folder, compares HEAD:FILE with FILE
     #[arg(
         long,
         num_args = 1..=2,

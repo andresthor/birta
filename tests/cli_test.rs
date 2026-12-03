@@ -213,10 +213,6 @@ fn diff_reports_git_errors() {
             &["HEAD:.", "notes.md"],
             "not a folder and a file: HEAD:. is a folder, notes.md is a file",
         ),
-        (
-            &["HEAD:.", "HEAD~1:."],
-            "cannot read HEAD:.: comparing folders at a git revision is not supported yet",
-        ),
         (&["HEAD~1:notes.md"], "name both sides"),
     ];
     for (args, message) in cases {
@@ -258,14 +254,13 @@ fn diff_rejects_the_same_folder_twice() {
 }
 
 #[test]
-fn diff_with_one_folder_asks_for_both_sides() {
+fn diff_with_one_folder_outside_a_repo_says_so() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("docs")).unwrap();
     diff_in(dir.path(), &["docs"])
         .failure()
         .stderr(predicate::str::contains(
-            "--diff with one argument takes a file; to compare folders, name both: \
-         birta --diff OLD NEW",
+            "cannot read HEAD:docs: no such file, and not in a git repository",
         ));
 }
 
@@ -326,4 +321,184 @@ fn diff_serves_two_folders() {
     diff_in(dir.path(), &["old/", "new/"]).stderr(predicate::str::contains(
         "birta: serving old \u{2194} new at http://",
     ));
+}
+
+/// Runs git in `dir` with no user or system config.
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+#[test]
+fn diff_compares_a_folder_at_a_revision() {
+    let repo = git_repo();
+    diff_in(repo.path(), &["HEAD~1:docs", "docs"])
+        .stderr(predicate::str::contains(
+            "serving HEAD~1:docs \u{2194} docs",
+        ))
+        .stderr(predicate::str::contains(
+            "compared 1 markdown files: 0 added, 0 removed, 1 changed, 0 unchanged",
+        ));
+}
+
+#[test]
+fn diff_compares_two_folders_at_revisions_from_a_subfolder() {
+    let repo = git_repo();
+    diff_in(&repo.path().join("docs"), &["HEAD~1:.", "HEAD:."])
+        .stderr(predicate::str::contains("serving HEAD~1:. \u{2194} HEAD:."))
+        .stderr(predicate::str::contains("1 changed"));
+}
+
+#[test]
+fn diff_with_one_folder_compares_with_head() {
+    let repo = git_repo();
+    let docs = repo.path().join("docs");
+    std::fs::write(docs.join("kept.md"), "# Kept\n").unwrap();
+    git_in(repo.path(), &["add", "docs/kept.md"]);
+    git_in(repo.path(), &["commit", "-qm", "kept"]);
+    std::fs::write(docs.join(".gitignore"), "kept.md\nscratch.md\n").unwrap();
+    std::fs::write(docs.join("scratch.md"), "# Ignored\n").unwrap();
+    std::fs::write(docs.join("new.md"), "# Untracked\n").unwrap();
+    std::fs::write(docs.join("notes.md"), "# Three\n").unwrap();
+    diff_in(repo.path(), &["docs"])
+        .stderr(predicate::str::contains("serving HEAD:docs \u{2194} docs"))
+        .stderr(predicate::str::contains(
+            "compared 3 markdown files: 1 added, 0 removed, 1 changed, 1 unchanged",
+        ));
+}
+
+#[test]
+fn diff_with_one_clean_folder_says_so() {
+    let repo = git_repo();
+    diff_in(repo.path(), &["docs"]).stderr(predicate::str::contains(
+        "No differences: docs matches HEAD. To see what the last commit changed, run: \
+             birta --diff HEAD~1:docs docs",
+    ));
+}
+
+#[test]
+fn diff_reports_folder_errors() {
+    let repo = git_repo();
+    std::fs::create_dir(repo.path().join("fresh")).unwrap();
+    std::fs::write(repo.path().join("fresh/a.md"), "# A\n").unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["fresh"],
+            "cannot read HEAD:fresh: fresh does not exist in HEAD; for a new folder, \
+             compare with an empty one: birta --diff /dev/null fresh",
+        ),
+        (
+            &["HEAD:missing", "docs"],
+            "cannot read HEAD:missing: missing does not exist in HEAD",
+        ),
+        (
+            &["HEAD~9:docs", "docs"],
+            "cannot read HEAD~9:docs: no such file, and HEAD~9 is not a known revision",
+        ),
+        (
+            &["HEAD:docs", "docs/notes.md"],
+            "not a folder and a file: HEAD:docs is a folder, docs/notes.md is a file",
+        ),
+        (
+            &["HEAD:docs/notes.md", "docs"],
+            "not a folder and a file: docs is a folder, HEAD:docs/notes.md is a file",
+        ),
+    ];
+    for (args, message) in cases {
+        diff_in(repo.path(), args)
+            .failure()
+            .stderr(predicate::str::contains(*message))
+            .stderr(predicate::str::contains("serving").not());
+    }
+}
+
+/// Runs git in `dir` on `input`, with no user or system config, and returns its output.
+fn git_output(dir: &std::path::Path, args: &[&str], input: &[u8]) -> String {
+    use std::io::Write;
+    let mut child = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn diff_of_a_folder_never_reads_outside_it_for_a_crafted_tree_entry() {
+    let repo = git_repo();
+    // No leading dot, which the check for hidden folders would catch on its own
+    let outside = tempfile::Builder::new()
+        .prefix("outside")
+        .tempdir()
+        .unwrap();
+    let secret = outside.path().join("outside.md");
+    std::fs::write(&secret, "# Outside\n").unwrap();
+
+    // git accepts a tree entry whose name holds slashes, so `ls-tree` lists an absolute path
+    let git = |args: &[&str], input: &[u8]| git_output(repo.path(), args, input);
+    let blob = git(&["hash-object", "-w", "--stdin"], b"# Inside\n");
+    let notes = git(&["rev-parse", "HEAD:docs/notes.md"], b"");
+    let mut docs = Vec::new();
+    for (name, id) in [(secret.to_str().unwrap(), &blob), ("notes.md", &notes)] {
+        docs.extend_from_slice(format!("100644 {name}\0").as_bytes());
+        let id = (0..id.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&id[i..i + 2], 16).unwrap());
+        docs.extend(id);
+    }
+    let docs = git(
+        &["hash-object", "-t", "tree", "--literally", "-w", "--stdin"],
+        &docs,
+    );
+    let root = git(
+        &["mktree"],
+        format!("040000 tree {docs}\tdocs\n").as_bytes(),
+    );
+    let args = ["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree"];
+    let commit = git(
+        &[&args[..], &[root.as_str(), "-m", "crafted"]].concat(),
+        b"",
+    );
+    git(&["update-ref", "refs/heads/crafted", &commit], b"");
+    let listed = git(&["ls-tree", "-r", "--name-only", "crafted:docs"], b"");
+    assert!(listed.contains(secret.to_str().unwrap()), "{listed}");
+
+    diff_in(repo.path(), &["crafted:docs", "docs"]).stderr(predicate::str::contains(
+        "compared 1 markdown files: 0 added, 0 removed, 0 changed, 1 unchanged",
+    ));
+}
+
+#[test]
+fn diff_of_a_folder_with_crlf_checkout_shows_no_line_ending_noise() {
+    let repo = git_repo();
+    std::fs::write(repo.path().join(".gitattributes"), "docs/*.md eol=crlf\n").unwrap();
+    std::fs::write(repo.path().join("docs/other.md"), "# Other\n\nline\n").unwrap();
+    git_in(repo.path(), &["add", "."]);
+    git_in(repo.path(), &["commit", "-qm", "crlf"]);
+    for name in ["notes.md", "other.md"] {
+        std::fs::remove_file(repo.path().join("docs").join(name)).unwrap();
+    }
+    git_in(repo.path(), &["checkout", "--", "docs"]);
+    let on_disk = std::fs::read(repo.path().join("docs/other.md")).unwrap();
+    assert_eq!(on_disk, b"# Other\r\n\r\nline\r\n");
+    diff_in(repo.path(), &["docs"])
+        .stderr(predicate::str::contains(
+            "compared 2 markdown files: 0 added, 0 removed, 0 changed, 2 unchanged",
+        ))
+        .stderr(predicate::str::contains("docs matches HEAD"));
 }

@@ -45,7 +45,7 @@
 - **GitHub-style rendering** — full GFM compliance via comrak, including tables, task lists, footnotes, alerts, and math
 - **Live reload** — file changes push to the browser instantly over WebSocket
 - **Raw mode** — toggle between rendered preview and syntax-highlighted source with line numbers
-- **Live diff** — `birta --diff old.md new.md` shows a highlighted source diff, side by side or unified, and updates as either file changes; either side can be a git revision (`HEAD~1:notes.md`)
+- **Live diff** — `birta --diff old.md new.md` shows a highlighted source diff, side by side or unified, and updates as either file changes; either side can be a git revision (`HEAD~1:notes.md`), and two folders get one page of changed files
 - **11 bundled themes** — github, catppuccin, dracula, gruvbox, nord, rose-pine, tokyo-night, and more, with runtime hot-swap
 - **Syntax highlighting** — server-side via syntect, with per-theme tmTheme support
 - **Reading mode** — distraction-free viewing with scroll progress indicator
@@ -187,14 +187,19 @@ Git opens one file at a time: birta exits a few seconds after you close its tab,
 ```bash
 birta --diff old/ new/
 birta --diff /dev/null docs/   # an empty side: every file shows as added
+birta --diff docs              # uncommitted changes in a folder: HEAD:docs against docs
+birta --diff HEAD~1:docs docs  # what the last commit changed in a folder, plus any uncommitted edits
+birta --diff HEAD~1:docs HEAD:docs
 ```
+
+A folder at a git revision (`REV:DIR`) is read once and never reloads; the folder on disk does. On disk, `.gitignore` applies, so with `birta --diff docs` an untracked file shows as added, an ignored one is left out, and a tracked file that is now ignored is still compared. The revision side follows the same rules: markdown only, hidden files and folders skipped, the same limits. Symlinks and submodules in it are left out. Its files are read with git's checkout conversions, so a CRLF checkout shows no line-ending changes.
 
 - Only markdown is compared: `.md` and `.markdown`, in any case. Other files are counted in one note, not listed.
 - Hidden files and folders below the roots (`.git`, `.obsidian`, `.github`) are skipped. Inside a git repo, `.gitignore` applies.
 - Symlinked folders are not followed. A symlinked markdown file is read only when it links to a markdown file, which may be outside the folder, as on `git difftool -d`'s working-tree side. A link to any other file shows as unreadable.
 - A file that is hidden or ignored on one side only is still compared, so it does not show as added or removed.
 - Renames are not detected: a moved file shows as removed and added.
-- Both sides must be folders, or both files.
+- Both sides must be folders, or both files. `/dev/null` opposite a folder is an empty folder.
 - The page reloads live: a file added, removed or edited on either side updates its card, and the rest stay as they are. Edits behind `git difftool -d`'s symlinks count too. If a folder is deleted, the page keeps the last comparison and says so, and goes live again once the folder is back.
 
 | Limit | Value | Over the limit |

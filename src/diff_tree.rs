@@ -48,6 +48,26 @@ impl RelPath {
         Self(joined)
     }
 
+    /// A path as git lists it: raw bytes, joined with `/`. `None` unless every
+    /// part is a plain name, as a tree entry may hold slashes or `..`.
+    pub(crate) fn from_git(bytes: &[u8]) -> Option<Self> {
+        if bytes
+            .split(|&b| b == b'/')
+            .any(|part| matches!(part, b"" | b"." | b".."))
+        {
+            return None;
+        }
+        #[cfg(unix)]
+        let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes);
+        #[cfg(not(unix))]
+        let path = String::from_utf8_lossy(bytes).into_owned();
+        let path = Path::new(&path);
+        // On Windows a backslash or drive prefix also splits or roots a path
+        path.components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+            .then(|| Self::new(path))
+    }
+
     pub(crate) fn as_path(&self) -> &Path {
         Path::new(&self.0)
     }
@@ -190,7 +210,7 @@ pub(crate) fn scan(root: &Path, prune: Option<&Path>) -> Result<Scan, ScanError>
         };
         if scan.files.len() == MAX_FILES {
             return Err(ScanError {
-                error: too_many_files(root),
+                error: too_many_files(root.display()),
                 reached: scan,
             });
         }
@@ -206,11 +226,8 @@ pub(crate) fn scan(root: &Path, prune: Option<&Path>) -> Result<Scan, ScanError>
     Ok(scan)
 }
 
-fn too_many_files(root: &Path) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{} has more than {MAX_FILES} markdown files; compare a subfolder",
-        root.display()
-    )
+pub(crate) fn too_many_files(name: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("{name} has more than {MAX_FILES} markdown files; compare a subfolder")
 }
 
 /// Adds to each scan the files listed only on the other side that exist on its own disk.
@@ -240,8 +257,28 @@ pub(crate) fn fill_missing(
     look_up(new, new_root, new_prune, only_old);
     for (scan, root) in [(old, old_root), (new, new_root)] {
         if scan.files.len() > MAX_FILES {
-            return Err(too_many_files(root));
+            return Err(too_many_files(root.display()));
         }
+    }
+    Ok(())
+}
+
+/// Adds to a disk side's scan the files only `listed` has that exist on its disk.
+fn fill_from(
+    scan: &mut Scan,
+    listed: &Scan,
+    root: &Path,
+    prune: Option<&Path>,
+) -> anyhow::Result<()> {
+    let only: Vec<RelPath> = listed
+        .files
+        .keys()
+        .filter(|rel| !scan.files.contains_key(*rel))
+        .cloned()
+        .collect();
+    look_up(scan, root, prune, only);
+    if scan.files.len() > MAX_FILES {
+        return Err(too_many_files(root.display()));
     }
     Ok(())
 }
@@ -282,7 +319,7 @@ fn real_parents(root: &Path, rel: &RelPath) -> bool {
 }
 
 /// One side of one file, read for diffing.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Side {
     Missing,
     Text(String),
@@ -346,6 +383,11 @@ fn read_open(path: &Path) -> Side {
     if let Err(e) = file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes) {
         return Side::Unreadable(e.to_string());
     }
+    classify(bytes, len)
+}
+
+/// Classifies a file of `len` bytes from its first bytes, of which it needs [`MAX_FILE_BYTES`] plus one.
+pub(crate) fn classify(bytes: Vec<u8>, len: u64) -> Side {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Side::TooLarge(len.max(bytes.len() as u64));
     }
@@ -355,7 +397,47 @@ fn read_open(path: &Path) -> Side {
     String::from_utf8(bytes).map_or(Side::NotUtf8, Side::Text)
 }
 
-fn is_markdown(path: &Path) -> bool {
+/// A markdown file at a git revision, read once.
+#[derive(Clone, Debug)]
+pub(crate) struct RevisionFile {
+    pub(crate) side: Side,
+    /// Size and FNV-1a hash of all its bytes, to tell it unchanged without keeping them.
+    pub(crate) len: u64,
+    pub(crate) hash: u64,
+}
+
+impl RevisionFile {
+    /// Whether the regular file at `path` holds the same bytes.
+    fn matches(&self, path: &Path) -> bool {
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == self.len) {
+            return false;
+        }
+        if let Side::Text(text) = &self.side {
+            return matches!(read_side(path), Side::Text(disk) if disk == *text);
+        }
+        let Ok(mut file) = open_file(path) else {
+            return false;
+        };
+        let mut buf = vec![0; 64 * 1024];
+        let mut hash = FNV_OFFSET;
+        loop {
+            match fill(&mut file, &mut buf) {
+                Ok(0) => return hash == self.hash,
+                Ok(n) => hash = fnv1a_from(hash, &buf[..n]),
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+/// A folder at a git revision: its markdown files, and how many other files it holds.
+#[derive(Clone, Debug, Default)]
+pub struct TreeFiles {
+    pub(crate) files: BTreeMap<RelPath, RevisionFile>,
+    pub(crate) other_files: usize,
+}
+
+pub(crate) fn is_markdown(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
         let ext = ext.as_encoded_bytes();
         ext.eq_ignore_ascii_case(b"md") || ext.eq_ignore_ascii_case(b"markdown")
@@ -378,6 +460,9 @@ fn file_stamp(path: &Path) -> Option<Stamp> {
 
 /// Brings a walk's file stamps up to date without listing anything; a file gone is dropped.
 fn restat(side: &FolderSide, walk: &mut Scan) {
+    if !matches!(side, FolderSide::Disk { .. }) {
+        return;
+    }
     walk.files.retain(
         |rel, then| match side.path(rel).and_then(|path| file_stamp(&path)) {
             Some(now) => {
@@ -536,18 +621,18 @@ enum FolderSide {
         prune: Option<PathBuf>,
     },
     Empty,
+    /// A folder at a git revision, which never changes, so it is never watched or re-read.
+    Revision(TreeFiles),
 }
 
 impl FolderSide {
-    fn from_input(input: &DiffInput, other: &DiffInput) -> anyhow::Result<Self> {
+    fn from_input(input: DiffInput, other: &str) -> anyhow::Result<Self> {
         match input {
-            DiffInput::Folder { root, prune } => Ok(FolderSide::Disk {
-                root: root.clone(),
-                prune: prune.clone(),
-            }),
+            DiffInput::Folder { root, prune } => Ok(FolderSide::Disk { root, prune }),
             DiffInput::EmptyFolder => Ok(FolderSide::Empty),
+            DiffInput::RevisionFolder { tree, .. } => Ok(FolderSide::Revision(tree)),
             DiffInput::Path(_) | DiffInput::Revision { .. } => {
-                bail!("{}", mixed_kinds(&other.name(), &input.name()))
+                bail!("{}", mixed_kinds(other, &input.name()))
             }
         }
     }
@@ -556,13 +641,62 @@ impl FolderSide {
         match self {
             FolderSide::Disk { root, prune } => scan(root, prune.as_deref()),
             FolderSide::Empty => Ok(Scan::default()),
+            FolderSide::Revision(tree) => Ok(Scan {
+                files: tree
+                    .files
+                    .iter()
+                    .map(|(rel, blob)| (rel.clone(), (SystemTime::UNIX_EPOCH, blob.len)))
+                    .collect(),
+                other_files: tree.other_files,
+                ..Scan::default()
+            }),
         }
     }
 
+    /// The file on disk; `None` for a side that is not on disk.
     fn path(&self, rel: &RelPath) -> Option<PathBuf> {
         match self {
             FolderSide::Disk { root, .. } => Some(root.join(rel.as_path())),
-            FolderSide::Empty => None,
+            FolderSide::Empty | FolderSide::Revision(_) => None,
+        }
+    }
+
+    fn read(&self, rel: &RelPath) -> Side {
+        match self {
+            FolderSide::Disk { root, .. } => read_side(&root.join(rel.as_path())),
+            FolderSide::Empty => Side::Missing,
+            FolderSide::Revision(tree) => tree
+                .files
+                .get(rel)
+                .map_or(Side::Missing, |blob| blob.side.clone()),
+        }
+    }
+
+    /// Whether `rel` holds the same bytes on both sides.
+    fn same_file(&self, other: &FolderSide, rel: &RelPath) -> bool {
+        match (self, other) {
+            (FolderSide::Revision(a), FolderSide::Revision(b)) => {
+                let (Some(a), Some(b)) = (a.files.get(rel), b.files.get(rel)) else {
+                    return false;
+                };
+                match (&a.side, &b.side) {
+                    (Side::Text(a), Side::Text(b)) => a == b,
+                    (Side::Text(_) | Side::Unreadable(_) | Side::Missing, _)
+                    | (_, Side::Text(_) | Side::Unreadable(_) | Side::Missing) => false,
+                    // Too large, binary or not UTF-8: only the hash of the bytes was kept
+                    _ => (a.len, a.hash) == (b.len, b.hash),
+                }
+            }
+            (FolderSide::Revision(tree), disk) | (disk, FolderSide::Revision(tree)) => {
+                match (tree.files.get(rel), disk.path(rel)) {
+                    (Some(blob), Some(path)) => blob.matches(&path),
+                    _ => false,
+                }
+            }
+            _ => match (self.path(rel), other.path(rel)) {
+                (Some(a), Some(b)) => same_contents(&a, &b),
+                _ => false,
+            },
         }
     }
 
@@ -731,8 +865,9 @@ impl FolderDiff {
     /// Scans both folders and builds a page of placeholders; nothing renders until [`start`](Self::start).
     pub(crate) fn open(spec: DiffSpec, layout: Layout) -> anyhow::Result<Self> {
         let (labels, title) = labels_and_title(folder_label(&spec.old)?, folder_label(&spec.new)?);
-        let old = FolderSide::from_input(&spec.old, &spec.new)?;
-        let new = FolderSide::from_input(&spec.new, &spec.old)?;
+        let (old_name, new_name) = (spec.old.name(), spec.new.name());
+        let old = FolderSide::from_input(spec.old, &new_name)?;
+        let new = FolderSide::from_input(spec.new, &old_name)?;
         let nested_note = [&old, &new].into_iter().find_map(|side| match side {
             FolderSide::Disk {
                 root,
@@ -910,25 +1045,32 @@ impl Shared {
     /// Both walks with the files only the other side listed looked up; it only stats.
     fn fill_sides(&self, walks: &(Scan, Scan)) -> anyhow::Result<(Scan, Scan)> {
         let (mut old, mut new) = walks.clone();
-        if let (
-            FolderSide::Disk {
-                root: old_root,
-                prune: old_prune,
-            },
-            FolderSide::Disk {
-                root: new_root,
-                prune: new_prune,
-            },
-        ) = (&self.old, &self.new)
-        {
-            fill_missing(
+        match (&self.old, &self.new) {
+            (
+                FolderSide::Disk {
+                    root: old_root,
+                    prune: old_prune,
+                },
+                FolderSide::Disk {
+                    root: new_root,
+                    prune: new_prune,
+                },
+            ) => fill_missing(
                 &mut old,
                 old_root,
                 old_prune.as_deref(),
                 &mut new,
                 new_root,
                 new_prune.as_deref(),
-            )?;
+            )?,
+            // A revision lists every file it has, so only the disk side can have left one out
+            (FolderSide::Revision(_), FolderSide::Disk { root, prune }) => {
+                fill_from(&mut new, &old, root, prune.as_deref())?;
+            }
+            (FolderSide::Disk { root, prune }, FolderSide::Revision(_)) => {
+                fill_from(&mut old, &new, root, prune.as_deref())?;
+            }
+            _ => {}
         }
         Ok((old, new))
     }
@@ -1042,11 +1184,7 @@ impl Shared {
                 (_, (Some(_), None)) => Status::Removed,
                 (_, (None, _)) => Status::Added,
                 (_, (Some(_), Some(_))) => {
-                    let same = match (self.old.path(rel), self.new.path(rel)) {
-                        (Some(a), Some(b)) => same_contents(&a, &b),
-                        _ => false,
-                    };
-                    if same {
+                    if self.old.same_file(&self.new, rel) {
                         Status::Unchanged
                     } else {
                         Status::Changed
@@ -1350,9 +1488,12 @@ impl Shared {
         if item.rel.display() == PANIC_FILE {
             panic!("diff failed");
         }
-        let read = |side: &FolderSide, present: bool| match side.path(&item.rel) {
-            Some(path) if present => read_side(&path),
-            _ => Side::Missing,
+        let read = |side: &FolderSide, present: bool| {
+            if present {
+                side.read(&item.rel)
+            } else {
+                Side::Missing
+            }
         };
         let (old_present, new_present) =
             (item.status != Status::Added, item.status != Status::Removed);
@@ -1438,6 +1579,14 @@ impl Shared {
                 .count()
         };
         let skipped = skipped(&state);
+        if let Some(note) = &self.identical_note
+            && state
+                .entries
+                .values()
+                .all(|e| e.status == Status::Unchanged)
+        {
+            eprintln!("birta: {note}");
+        }
         eprintln!(
             "birta: compared {} markdown files: {} added, {} removed, {} changed, {} unchanged{}",
             state.entries.len(),
@@ -1650,8 +1799,14 @@ fn anchor(rel: &RelPath) -> String {
     format!("{:016x}", fnv1a(rel.0.as_encoded_bytes()))
 }
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
+    fnv1a_from(FNV_OFFSET, bytes)
+}
+
+/// Continues an FNV-1a hash over more bytes.
+pub(crate) fn fnv1a_from(mut hash: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -2325,6 +2480,172 @@ mod tests {
             ],
         );
         (old, new)
+    }
+
+    /// The files under `root` as a folder at a git revision would hold them.
+    fn revision(root: &Path) -> DiffInput {
+        let walk = scan(root, None).unwrap();
+        let files = walk
+            .files
+            .keys()
+            .map(|rel| {
+                let bytes = fs::read(root.join(rel.as_path())).unwrap();
+                let (len, hash) = (bytes.len() as u64, fnv1a(&bytes));
+                let side = classify(bytes, len);
+                (rel.clone(), RevisionFile { side, len, hash })
+            })
+            .collect();
+        DiffInput::RevisionFolder {
+            label: "HEAD:docs".into(),
+            tree: TreeFiles {
+                files,
+                other_files: walk.other_files,
+            },
+        }
+    }
+
+    fn revision_and_folder(old: &Path, new: &Path) -> DiffSpec {
+        DiffSpec {
+            old: revision(old),
+            new: DiffInput::Folder {
+                root: new.to_path_buf(),
+                prune: None,
+            },
+            identical_note: None,
+        }
+    }
+
+    fn revision_file(bytes: &[u8]) -> RevisionFile {
+        let len = bytes.len() as u64;
+        let hash = fnv1a(bytes);
+        let side = classify(bytes.to_vec(), len);
+        RevisionFile { side, len, hash }
+    }
+
+    fn revision_side(rel: &RelPath, file: RevisionFile) -> FolderSide {
+        let files = BTreeMap::from([(rel.clone(), file)]);
+        FolderSide::Revision(TreeFiles {
+            files,
+            other_files: 0,
+        })
+    }
+
+    #[test]
+    fn a_git_path_is_only_plain_names() {
+        let rel = RelPath::from_git(b"sub/a.md").unwrap();
+        assert_eq!(rel.display(), "sub/a.md");
+        for odd in [
+            "/tmp/a.md",
+            "sub//a.md",
+            "./a.md",
+            "sub/../a.md",
+            "..",
+            "a.md/",
+            "",
+        ] {
+            assert!(RelPath::from_git(odd.as_bytes()).is_none(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn two_revisions_compare_text_by_text_and_never_call_unreadable_files_the_same() {
+        let rel = RelPath::new(Path::new("a.md"));
+        let same = |a: RevisionFile, b: RevisionFile| {
+            revision_side(&rel, a).same_file(&revision_side(&rel, b), &rel)
+        };
+        assert!(same(revision_file(b"one\n"), revision_file(b"one\n")));
+        let mut forged = revision_file(b"two\n");
+        forged.hash = fnv1a(b"one\n");
+        assert!(!same(revision_file(b"one\n"), forged));
+        let unreadable = || RevisionFile {
+            side: Side::Unreadable("its name holds a line break".into()),
+            len: 0,
+            hash: 0,
+        };
+        assert!(!same(unreadable(), unreadable()));
+        assert!(!same(unreadable(), revision_file(b"")));
+    }
+
+    #[test]
+    fn a_same_length_change_to_a_non_text_file_is_a_change() {
+        let rel = RelPath::new(Path::new("a.md"));
+        let big = |byte: u8| vec![byte; 300 * 1024];
+        let cases: [(Vec<u8>, Vec<u8>); 2] =
+            [(b"a\0b".to_vec(), b"a\0c".to_vec()), (big(b'x'), big(b'y'))];
+        for (old, new) in cases {
+            let disk = tempfile::tempdir().unwrap();
+            fs::write(disk.path().join("a.md"), &new).unwrap();
+            let disk = FolderSide::Disk {
+                root: disk.path().to_path_buf(),
+                prune: None,
+            };
+            let old_side = revision_side(&rel, revision_file(&old));
+            let new_side = revision_side(&rel, revision_file(&new));
+            assert!(!old_side.same_file(&new_side, &rel));
+            assert!(!old_side.same_file(&disk, &rel));
+            assert!(new_side.same_file(&revision_side(&rel, revision_file(&new)), &rel));
+            assert!(new_side.same_file(&disk, &rel));
+        }
+    }
+
+    #[test]
+    fn a_revision_side_compares_by_content_and_only_the_disk_side_is_watched() {
+        let (old, new) = sample();
+        for dir in [&old, &new] {
+            tree(
+                dir.path(),
+                &[("img.md", b"a\0b"), ("big.md", &[b'x'; 300 * 1024])],
+            );
+        }
+        let diff =
+            FolderDiff::open(revision_and_folder(old.path(), new.path()), Layout::Auto).unwrap();
+        let new_name = new.path().file_name().unwrap().to_string_lossy();
+        assert_eq!(diff.title(), format!("HEAD:docs \u{2194} {new_name}"));
+        let page = settled(&start(&diff));
+        for (name, status) in [
+            ("removed.md", "removed"),
+            ("added.md", "added"),
+            ("docs/a.md", "changed"),
+            ("docs/b.md", "changed"),
+        ] {
+            let status = format!("data-status=\"{status}\"");
+            assert!(card(&page, name).1.contains(&status), "{name}: {page}");
+        }
+        for same in ["same.md", "img.md", "big.md"] {
+            assert!(!page.contains(&format!("aria-label=\"{same}\"")), "{same}");
+        }
+        let (roots, links) = diff.watch_paths();
+        let roots: Vec<PathBuf> = roots.into_iter().map(|(root, _)| root).collect();
+        assert_eq!(roots, [new.path().canonicalize().unwrap()]);
+        assert!(links.is_empty());
+
+        jobs_done(&diff, 1);
+        let before = diffs(&diff);
+        fs::write(new.path().join("docs/b.md"), "y\nz\nw\n").unwrap();
+        diff.request(Job::Rescan);
+        jobs_done(&diff, 2);
+        assert_eq!(diffs(&diff) - before, 1);
+        let after = diff.page();
+        for name in ["removed.md", "added.md", "docs/a.md", "docs/b.md"] {
+            let moved = card(&page, name).0 != card(&after, name).0;
+            assert_eq!(moved, name == "docs/b.md", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_ignored_on_disk_is_not_removed_at_a_revision() {
+        let (old, new) = sample();
+        tree(old.path(), &[("drafts/idea.md", b"idea\n")]);
+        tree(
+            new.path(),
+            &[(".gitignore", b"drafts/\n"), ("drafts/idea.md", b"idea\n")],
+        );
+        git_init(new.path());
+        let diff =
+            FolderDiff::open(revision_and_folder(old.path(), new.path()), Layout::Auto).unwrap();
+        let page = settled(&start(&diff));
+        assert!(!page.contains("drafts/idea.md"), "{page}");
+        assert!(page.contains("data-files=\"4\""), "{page}");
     }
 
     #[test]
