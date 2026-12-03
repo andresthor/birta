@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use birta_core::diff::{DiffOptions, Layout};
 
-use crate::diff_input::{DEV_NULL, DiffInput, DiffSpec};
+use crate::diff_input::{DiffInput, DiffSpec, labels_and_title, mixed_kinds};
 use crate::theme::{ResolvedTheme, SyntaxTheme, Variant};
 use crate::watcher::{Stamp, changed_at, stamp};
 
@@ -258,6 +258,14 @@ pub(crate) fn read_side(path: &Path) -> Side {
     if !meta.is_file() {
         return Side::Missing;
     }
+    // A markdown name may link to any file, such as a key outside the folder
+    if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        match path.canonicalize() {
+            Ok(target) if is_markdown(&target) => {}
+            Ok(_) => return Side::Unreadable(NOTE_LINK_NOT_MARKDOWN.to_string()),
+            Err(e) => return Side::Unreadable(e.to_string()),
+        }
+    }
     read_open(path)
 }
 
@@ -381,12 +389,27 @@ const MAX_THREADS: usize = 8;
 const NOTE_PENDING: &str = "Loading diff\u{2026}";
 const NOTE_BINARY: &str = "Binary file not shown.";
 const NOTE_NOT_UTF8: &str = "Not shown: not valid UTF-8.";
-const NOTE_TOO_LARGE: &str = "Diff not shown: larger than 256 KiB.";
-const NOTE_MAX_FILES: &str = "Diff not rendered: the page shows at most 200 changed files. \
-                              Compare a subfolder to see it.";
 const NOTE_FAILED: &str = "Not shown: the diff failed.";
-const NOTE_MAX_BYTES: &str = "Diff not rendered: the page shows at most 24 MiB of diffs. \
-                              Compare a subfolder to see it.";
+const NOTE_LINK_NOT_MARKDOWN: &str = "links to a file that is not markdown";
+
+fn note_too_large() -> String {
+    format!("Diff not shown: larger than {} KiB.", MAX_FILE_BYTES / 1024)
+}
+
+fn note_max_files() -> String {
+    format!(
+        "Diff not rendered: the page shows at most {MAX_RENDERED} changed files. \
+         Compare a subfolder to see it."
+    )
+}
+
+fn note_max_bytes() -> String {
+    format!(
+        "Diff not rendered: the page shows at most {} MiB of diffs. \
+         Compare a subfolder to see it.",
+        MAX_PAGE_BYTES / (1024 * 1024)
+    )
+}
 
 /// Which syntax colours a card was rendered with; equal ids render equal HTML.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,12 +458,15 @@ enum FolderSide {
 }
 
 impl FolderSide {
-    fn from_input(input: DiffInput) -> anyhow::Result<Self> {
+    fn from_input(input: &DiffInput, other: &DiffInput) -> anyhow::Result<Self> {
         match input {
-            DiffInput::Folder { root, prune } => Ok(FolderSide::Disk { root, prune }),
+            DiffInput::Folder { root, prune } => Ok(FolderSide::Disk {
+                root: root.clone(),
+                prune: prune.clone(),
+            }),
             DiffInput::EmptyFolder => Ok(FolderSide::Empty),
             DiffInput::Path(_) | DiffInput::Revision { .. } => {
-                bail!("--diff compares two files or two folders, not a folder and a file")
+                bail!("{}", mixed_kinds(&other.name(), &input.name()))
             }
         }
     }
@@ -476,9 +502,7 @@ fn folder_label(input: &DiffInput) -> anyhow::Result<String> {
                 |name| name.to_string_lossy().into_owned(),
             ))
         }
-        DiffInput::EmptyFolder => Ok(DEV_NULL.to_string()),
-        DiffInput::Path(path) => Ok(path.display().to_string()),
-        DiffInput::Revision { label, .. } => Ok(label.clone()),
+        other => Ok(other.name()),
     }
 }
 
@@ -571,16 +595,9 @@ pub(crate) struct FolderDiff {
 impl FolderDiff {
     /// Scans both folders and builds a page of placeholders; nothing renders until [`start`](Self::start).
     pub(crate) fn open(spec: DiffSpec, layout: Layout) -> anyhow::Result<Self> {
-        let (old_name, new_name) = (folder_label(&spec.old)?, folder_label(&spec.new)?);
-        let (labels, title) = if old_name == new_name {
-            let labels = [format!("{old_name} (old)"), format!("{new_name} (new)")];
-            (labels, new_name)
-        } else {
-            let title = format!("{old_name} \u{2194} {new_name}");
-            ([old_name, new_name], title)
-        };
-        let old = FolderSide::from_input(spec.old)?;
-        let new = FolderSide::from_input(spec.new)?;
+        let (labels, title) = labels_and_title(folder_label(&spec.old)?, folder_label(&spec.new)?);
+        let old = FolderSide::from_input(&spec.old, &spec.new)?;
+        let new = FolderSide::from_input(&spec.new, &spec.old)?;
         let nested_note = [&old, &new].into_iter().find_map(|side| match side {
             FolderSide::Disk {
                 root,
@@ -971,7 +988,7 @@ impl Shared {
         let skip = [&old, &new].into_iter().find_map(|side| match side {
             Side::Binary => Some(NOTE_BINARY.to_string()),
             Side::NotUtf8 => Some(NOTE_NOT_UTF8.to_string()),
-            Side::TooLarge(_) => Some(NOTE_TOO_LARGE.to_string()),
+            Side::TooLarge(_) => Some(note_too_large()),
             Side::Unreadable(e) => Some(format!("Not shown: could not read the file ({e}).")),
             Side::Missing | Side::Text(_) => None,
         });
@@ -1009,7 +1026,7 @@ impl Shared {
             card.added = diff.stats.added;
             card.removed = diff.stats.removed;
             card.html = if item.capped {
-                note_html(NOTE_MAX_FILES)
+                note_html(&note_max_files())
             } else {
                 diff.html
             };
@@ -1164,7 +1181,7 @@ impl Shared {
                     over_budget = card.html.len() > budget;
                     if over_budget {
                         budget = 0;
-                        let body = note_html(NOTE_MAX_BYTES);
+                        let body = note_html(&note_max_bytes());
                         let rev = fnv1a(body.as_bytes());
                         (body, rev)
                     } else {
@@ -1463,6 +1480,48 @@ mod tests {
             read_side(&dir.path().join("x.md")),
             Side::Text("outside".into())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_markdown_link_to_a_file_that_is_not_markdown_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        tree(outside.path(), &[("id_ed25519", b"secret")]);
+        let link = dir.path().join("key.md");
+        symlink(outside.path().join("id_ed25519"), &link).unwrap();
+        let scan = scan(dir.path(), None).unwrap();
+        assert_eq!(names(&scan), ["key.md"]);
+        assert_eq!(
+            read_side(&link),
+            Side::Unreadable(NOTE_LINK_NOT_MARKDOWN.into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_found_by_look_up_is_checked_too() {
+        use std::os::unix::fs::symlink;
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        tree(
+            outside.path(),
+            &[("id_ed25519", b"secret"), ("notes.MD", b"linkedtoken")],
+        );
+        // Ignored on the old side only, so the old side's copy is found by look-up
+        tree(old.path(), &[(".gitignore", b"*.md\n")]);
+        fs::create_dir(old.path().join(".git")).unwrap();
+        tree(new.path(), &[("key.md", b"new"), ("notes.md", b"new")]);
+        symlink(outside.path().join("id_ed25519"), old.path().join("key.md")).unwrap();
+        symlink(outside.path().join("notes.MD"), old.path().join("notes.md")).unwrap();
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let page = settled(&start(&diff));
+        let unreadable = format!("could not read the file ({NOTE_LINK_NOT_MARKDOWN})");
+        assert_eq!(page.matches(&unreadable).count(), 1);
+        assert!(!page.contains("secret"));
+        assert!(page.contains("linkedtoken"));
     }
 
     #[cfg(unix)]
@@ -1994,12 +2053,12 @@ mod tests {
         let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
         let page = settled(&start(&diff));
         assert!(page.contains("201 files changed"));
-        assert_eq!(page.matches(NOTE_MAX_FILES).count(), 1);
+        assert_eq!(page.matches(&note_max_files()).count(), 1);
         let last = page
             .find(&format!("id=\"diff-{}\"", anchor(&rel("f200.md"))))
             .unwrap();
-        assert!(page[last..].contains(NOTE_MAX_FILES));
-        assert!(!page[..last].contains(NOTE_MAX_FILES));
+        assert!(page[last..].contains(&note_max_files()));
+        assert!(!page[..last].contains(&note_max_files()));
         // A capped card still shows its counts
         assert!(page[last..].contains("<span class=\"birta-add\">+1</span>"));
     }
@@ -2083,6 +2142,21 @@ mod tests {
     }
 
     #[test]
+    fn limit_notes_name_their_limits() {
+        assert_eq!(note_too_large(), "Diff not shown: larger than 256 KiB.");
+        assert_eq!(
+            note_max_files(),
+            "Diff not rendered: the page shows at most 200 changed files. \
+             Compare a subfolder to see it."
+        );
+        assert_eq!(
+            note_max_bytes(),
+            "Diff not rendered: the page shows at most 24 MiB of diffs. \
+             Compare a subfolder to see it."
+        );
+    }
+
+    #[test]
     fn skipped_sides_show_notes() {
         let old = tempfile::tempdir().unwrap();
         let new = tempfile::tempdir().unwrap();
@@ -2094,7 +2168,7 @@ mod tests {
         fs::write(new.path().join("big.md"), vec![b'a'; 300 * 1024]).unwrap();
         let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
         let page = settled(&start(&diff));
-        for note in [NOTE_BINARY, NOTE_NOT_UTF8, NOTE_TOO_LARGE] {
+        for note in [NOTE_BINARY, NOTE_NOT_UTF8, &note_too_large()] {
             assert!(page.contains(&note_html(note)), "{note}");
         }
         assert!(page.contains("<div class=\"birta-files-note\">3 skipped</div>"));
@@ -2222,7 +2296,7 @@ mod tests {
         let pages = start(&diff);
         let page = settled(&pages);
         let (before, head) = card(&page, "f201.md");
-        assert!(head.contains(NOTE_MAX_FILES));
+        assert!(head.contains(&note_max_files()));
         assert!(head.contains("+1</span>"));
         let before = before.to_string();
 
@@ -2321,7 +2395,7 @@ mod tests {
         let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
         let page = settled(&start(&diff));
         assert_eq!(page.matches(&note_html(NOTE_BINARY)).count(), 3);
-        assert!(!page.contains(NOTE_MAX_FILES));
+        assert!(!page.contains(&note_max_files()));
         assert_eq!(page.matches("class=\"birta-diff\"").count(), MAX_RENDERED);
     }
 }

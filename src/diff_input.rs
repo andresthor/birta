@@ -104,6 +104,34 @@ impl DiffInput {
     pub fn parse(arg: &Path) -> anyhow::Result<Self> {
         Parsed::new(arg)?.into_input()
     }
+
+    pub(crate) fn is_folder(&self) -> bool {
+        matches!(self, DiffInput::Folder { .. } | DiffInput::EmptyFolder)
+    }
+
+    /// The side as named on the command line.
+    pub(crate) fn name(&self) -> String {
+        match self {
+            DiffInput::Revision { label, .. } => label.clone(),
+            DiffInput::Path(path) | DiffInput::Folder { root: path, .. } => {
+                path.display().to_string()
+            }
+            DiffInput::EmptyFolder => DEV_NULL.to_string(),
+        }
+    }
+}
+
+/// Column labels and page title for two sides: `X (old)`/`X (new)` titled `X`
+/// when the names match, else the names themselves titled `old ↔ new`.
+pub(crate) fn labels_and_title(old_name: String, new_name: String) -> ([String; 2], String) {
+    if old_name == new_name {
+        // As with `git difftool`, whose OLD is a temp copy of the same file
+        let labels = [format!("{old_name} (old)"), format!("{new_name} (new)")];
+        (labels, new_name)
+    } else {
+        let title = format!("{old_name} \u{2194} {new_name}");
+        ([old_name, new_name], title)
+    }
 }
 
 /// One side as typed, before the two sides are checked against each other.
@@ -139,22 +167,16 @@ impl Parsed {
     }
 
     fn is_folder(&self) -> bool {
-        matches!(
-            self,
-            Parsed::RevisionTree { .. }
-                | Parsed::Input(DiffInput::Folder { .. } | DiffInput::EmptyFolder)
-        )
+        match self {
+            Parsed::RevisionTree { .. } => true,
+            Parsed::Input(input) => input.is_folder(),
+        }
     }
 
     fn name(&self) -> String {
         match self {
-            Parsed::RevisionTree { label } | Parsed::Input(DiffInput::Revision { label, .. }) => {
-                label.clone()
-            }
-            Parsed::Input(DiffInput::Path(path) | DiffInput::Folder { root: path, .. }) => {
-                path.display().to_string()
-            }
-            Parsed::Input(DiffInput::EmptyFolder) => DEV_NULL.to_string(),
+            Parsed::RevisionTree { label } => label.clone(),
+            Parsed::Input(input) => input.name(),
         }
     }
 
@@ -218,7 +240,7 @@ fn pair(mut old: Parsed, mut new: Parsed) -> anyhow::Result<(DiffInput, DiffInpu
     Ok((old, new))
 }
 
-fn mixed_kinds(folder: &str, file: &str) -> String {
+pub(crate) fn mixed_kinds(folder: &str, file: &str) -> String {
     format!(
         "--diff compares two files or two folders, not a folder and a file: \
          {folder} is a folder, {file} is a file"

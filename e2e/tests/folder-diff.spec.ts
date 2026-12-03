@@ -1,5 +1,7 @@
 import { test, expect, Page } from "@playwright/test";
 import { spawn, ChildProcess } from "child_process";
+import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 
 const PORT = 3471;
@@ -7,33 +9,28 @@ const BASE = `http://127.0.0.1:${PORT}`;
 
 let proc: ChildProcess;
 
-test.beforeAll(async () => {
+async function startBirta(port: number, old: string, neu: string): Promise<ChildProcess> {
   const cwd = path.resolve(__dirname, "..");
   // No variant flag, so the page follows the emulated colour scheme
-  proc = spawn(
+  const child = spawn(
     "cargo",
-    [
-      "run",
-      "--",
-      "--no-open",
-      "--keep-alive",
-      "--port",
-      String(PORT),
-      "--diff",
-      "fixtures/folder-diff/old",
-      "fixtures/folder-diff/new",
-    ],
+    ["run", "--", "--no-open", "--keep-alive", "--port", String(port), "--diff", old, neu],
     { cwd, stdio: "pipe" }
   );
   for (let i = 0; i < 240; i++) {
     try {
-      if ((await fetch(`${BASE}/health`)).ok) return;
+      if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) return child;
     } catch {
       // not ready yet
     }
     await new Promise((r) => setTimeout(r, 500));
   }
+  child.kill("SIGTERM");
   throw new Error("birta did not start");
+}
+
+test.beforeAll(async () => {
+  proc = await startBirta(PORT, "fixtures/folder-diff/old", "fixtures/folder-diff/new");
 });
 
 test.afterAll(() => {
@@ -164,3 +161,71 @@ for (const scheme of ["light", "dark"] as const) {
     expect(styles).toEqual({ ...want, barAdd: want.add, barDel: want.del });
   });
 }
+
+test.describe("a card over 1,000 changed lines", () => {
+  const BIG_PORT = 3472;
+  const BIG_BASE = `http://127.0.0.1:${BIG_PORT}`;
+  let bigProc: ChildProcess;
+  let tmp: string;
+
+  test.beforeAll(async () => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "birta-folder-diff-"));
+    fs.cpSync(path.resolve(__dirname, "../fixtures/folder-diff"), tmp, { recursive: true });
+    const lines = (word: string) =>
+      Array.from({ length: 600 }, (_, i) => `${word} line ${i}`).join("\n") + "\n";
+    fs.writeFileSync(path.join(tmp, "old", "big.md"), lines("old"));
+    fs.writeFileSync(path.join(tmp, "new", "big.md"), lines("new"));
+    bigProc = await startBirta(BIG_PORT, path.join(tmp, "old"), path.join(tmp, "new"));
+  });
+
+  test.afterAll(() => {
+    bigProc?.kill("SIGTERM");
+    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("starts collapsed on a fresh load", async ({ page }) => {
+    await page.goto(BIG_BASE);
+    await expect(page.locator("[data-pending]")).toHaveCount(0, { timeout: 15_000 });
+    await expect(card(page, "big.md")).not.toHaveAttribute("open");
+    await expect(card(page, "README.md")).toHaveAttribute("open", "");
+  });
+
+  test("collapses when its placeholder is filled in", async ({ page }) => {
+    // Hold the socket's greeting so the card can be put back to its placeholder first
+    const held: (string | Buffer)[] = [];
+    let flush = () => {};
+    await page.routeWebSocket(`ws://127.0.0.1:${BIG_PORT}/ws`, (ws) => {
+      const server = ws.connectToServer();
+      let holding = true;
+      server.onMessage((message) => (holding ? held.push(message) : ws.send(message)));
+      ws.onMessage((message) => server.send(message));
+      flush = () => {
+        holding = false;
+        held.splice(0).forEach((message) => ws.send(message));
+      };
+    });
+    // Rendered in full, so the page loads with no placeholders while the greeting is held
+    const pending = async () => (await (await fetch(BIG_BASE)).text()).includes("data-pending>");
+    await expect.poll(pending, { timeout: 15_000 }).toBe(false);
+    await page.goto(BIG_BASE);
+    await expect.poll(() => held.length).toBeGreaterThan(0);
+
+    const id = await card(page, "big.md").getAttribute("data-file-id");
+    await page.evaluate((id) => {
+      const big = document.getElementById(`diff-${id}`) as HTMLDetailsElement;
+      big.querySelector(".birta-file-body")!.innerHTML =
+        '<div class="birta-file-note" data-pending>Loading diff\u2026</div>';
+      big.setAttribute("data-rev", "0000000000000000");
+      big.open = true;
+    }, id);
+    await expect(card(page, "big.md")).toHaveAttribute("open", "");
+
+    flush();
+    await expect(card(page, "big.md").locator("[data-pending]")).toHaveCount(0);
+    await expect(card(page, "big.md")).not.toHaveAttribute("open");
+    // The server's default is not the reader's choice, so it is not stored
+    await page.waitForTimeout(100);
+    const stored = await page.evaluate(() => sessionStorage.getItem("birta-collapsed") || "[]");
+    expect(JSON.parse(stored)).not.toContain(id);
+  });
+});

@@ -342,7 +342,7 @@ async fn rendered_page(port: u16) -> String {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let page = get(port, "/").await;
-        if !page.contains("data-pending") {
+        if !page.contains("data-pending>") {
             return page;
         }
         assert!(

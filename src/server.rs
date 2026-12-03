@@ -16,7 +16,7 @@ use tokio::sync::{Notify, RwLock, broadcast};
 use birta_core::diff::{DiffOptions, Layout};
 use birta_core::theme::SyntaxTheme;
 
-use crate::diff_input::{DEV_NULL, DiffInput, DiffSpec};
+use crate::diff_input::{DiffInput, DiffSpec, labels_and_title, mixed_kinds};
 use crate::diff_tree::{FolderDiff, Job, SyntaxId};
 use crate::render::{Features, Style};
 use crate::theme::{ResolvedTheme, ThemeRegistry, Variant};
@@ -62,15 +62,15 @@ enum DiffSide {
 }
 
 impl DiffSide {
-    fn open(input: DiffInput) -> anyhow::Result<Self> {
+    fn open(input: &DiffInput, other: &DiffInput) -> anyhow::Result<Self> {
         let path = match input {
             DiffInput::Path(path) => path,
-            DiffInput::Revision { text, .. } => return Ok(DiffSide::Fixed(text)),
+            DiffInput::Revision { text, .. } => return Ok(DiffSide::Fixed(text.clone())),
             DiffInput::Folder { .. } | DiffInput::EmptyFolder => {
-                anyhow::bail!("folder diffs are not served yet")
+                anyhow::bail!("{}", mixed_kinds(&input.name(), &other.name()))
             }
         };
-        let text = read_side(&path)?;
+        let text = read_side(path)?;
         if path.metadata().is_ok_and(|m| m.is_file()) {
             Ok(DiffSide::File(path.canonicalize()?))
         } else {
@@ -100,10 +100,11 @@ pub(crate) enum DiffSource {
 impl DiffSource {
     /// Open two folders as a folder diff, anything else as a file diff.
     pub(crate) fn open(spec: DiffSpec, layout: Layout) -> anyhow::Result<Self> {
-        if matches!(spec.old, DiffInput::Folder { .. } | DiffInput::EmptyFolder) {
-            Ok(DiffSource::Folders(FolderDiff::open(spec, layout)?))
-        } else {
-            Ok(DiffSource::Files(FileDiff::open(spec, layout)?))
+        match (spec.old.is_folder(), spec.new.is_folder()) {
+            (true, true) => Ok(DiffSource::Folders(FolderDiff::open(spec, layout)?)),
+            (false, false) => Ok(DiffSource::Files(FileDiff::open(spec, layout)?)),
+            (true, false) => anyhow::bail!("{}", mixed_kinds(&spec.old.name(), &spec.new.name())),
+            (false, true) => anyhow::bail!("{}", mixed_kinds(&spec.new.name(), &spec.old.name())),
         }
     }
 
@@ -173,23 +174,13 @@ impl FileDiff {
             .iter()
             .any(|input| matches!(input, DiffInput::Revision { .. }));
         let label = |input: &DiffInput| match input {
-            DiffInput::Revision { label, .. } => label.clone(),
-            DiffInput::Path(path) if with_revision => path.display().to_string(),
-            DiffInput::Path(path) | DiffInput::Folder { root: path, .. } => side_name(path),
-            DiffInput::EmptyFolder => DEV_NULL.to_string(),
+            DiffInput::Path(path) if !with_revision => side_name(path),
+            other => other.name(),
         };
-        let (old_name, new_name) = (label(&spec.old), label(&spec.new));
-        let (labels, title) = if old_name == new_name {
-            // As with `git difftool`, whose OLD is a temp copy of the same file
-            let labels = [format!("{old_name} (old)"), format!("{new_name} (new)")];
-            (labels, new_name)
-        } else {
-            let title = format!("{old_name} \u{2194} {new_name}");
-            ([old_name, new_name], title)
-        };
+        let (labels, title) = labels_and_title(label(&spec.old), label(&spec.new));
         Ok(FileDiff {
-            old: DiffSide::open(spec.old)?,
-            new: DiffSide::open(spec.new)?,
+            old: DiffSide::open(&spec.old, &spec.new)?,
+            new: DiffSide::open(&spec.new, &spec.old)?,
             labels,
             title,
             layout,
@@ -1046,6 +1037,11 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) ->
 async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     state.connections.fetch_add(1, Ordering::Relaxed);
 
+    // Subscribed before the snapshot is read, so a publish in between is not lost
+    let mut rx = state.tx.subscribe();
+    let mut theme_rx = state.theme_tx.subscribe();
+    let mut scroll_rx = state.scroll_tx.subscribe();
+
     // Send initial content as JSON
     let current = state.current_html.read().await.clone();
     let current_source = state.current_source_html.read().await.clone();
@@ -1067,12 +1063,21 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
         return;
     }
 
-    let mut rx = state.tx.subscribe();
-    let mut theme_rx = state.theme_tx.subscribe();
-    let mut scroll_rx = state.scroll_tx.subscribe();
-
     loop {
         tokio::select! {
+            // A stale theme page must not land after newer content
+            biased;
+            result = theme_rx.recv() => {
+                match result {
+                    Ok(json_str) => {
+                        // theme_tx carries ready-to-send JSON (theme_update messages)
+                        if socket.send(Message::Text(json_str.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
             result = rx.recv() => {
                 match result {
                     Ok(update) => {
@@ -1084,17 +1089,6 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                             "path": update.relpath,
                         });
                         if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            result = theme_rx.recv() => {
-                match result {
-                    Ok(json_str) => {
-                        // theme_tx carries ready-to-send JSON (theme_update messages)
-                        if socket.send(Message::Text(json_str.into())).await.is_err() {
                             break;
                         }
                     }
@@ -1470,5 +1464,72 @@ mod tests {
         assert_eq!(source.labels, ["/dev/null", "notes.md"]);
         assert_eq!(source.title, "/dev/null \u{2194} notes.md");
         assert_eq!(source.files(), [new.canonicalize().unwrap()]);
+    }
+
+    #[test]
+    fn a_folder_opposite_a_file_is_refused_either_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, "a\n").unwrap();
+        let folder = || DiffInput::Folder {
+            root: dir.path().to_path_buf(),
+            prune: None,
+        };
+        let file_input = || DiffInput::Path(file.clone());
+        let expected = crate::diff_input::mixed_kinds(
+            &dir.path().display().to_string(),
+            &file.display().to_string(),
+        );
+        for (old, new) in [(folder(), file_input()), (file_input(), folder())] {
+            let spec = DiffSpec {
+                old,
+                new,
+                identical_note: None,
+            };
+            let error = DiffSource::open(spec, Layout::Auto).err().unwrap();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_published_before_the_greeting_is_not_lost() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let state = test_state();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = router(state.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Holding the lock parks handle_ws just before it reads the greeting
+        let snapshot = state.current_html.write().await;
+        let url = format!("ws://127.0.0.1:{port}/ws");
+        let client = tokio::spawn(tokio_tungstenite::connect_async(url));
+        let subscribed = async {
+            while state.tx.receiver_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), subscribed).await;
+        let _ = state.tx.send(ContentUpdate {
+            relpath: String::new(),
+            rendered_html: "<p>published</p>".to_string(),
+            source_html: String::new(),
+            file_stats: String::new(),
+        });
+        drop(snapshot);
+
+        let (mut ws, _) = client.await.unwrap().unwrap();
+        let mut htmls = Vec::new();
+        while htmls.len() < 2 {
+            let next = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+            let Ok(Some(Ok(WsMessage::Text(text)))) = next else {
+                break;
+            };
+            let msg: serde_json::Value = serde_json::from_str(&text).unwrap();
+            htmls.push(msg["html"].as_str().unwrap_or_default().to_string());
+        }
+        assert_eq!(htmls, ["<p>hello</p>", "<p>published</p>"]);
     }
 }

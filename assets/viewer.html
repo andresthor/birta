@@ -526,6 +526,7 @@
 
     function updateCard(card, fresh) {
       var folds = openFolds(card);
+      var pending = card.querySelector('.birta-file-body [data-pending]');
       card.querySelector('.birta-file-body').replaceWith(fresh.querySelector('.birta-file-body'));
       var head = card.querySelector('.birta-file-head');
       var stat = head.querySelector('.birta-files-stat');
@@ -536,7 +537,17 @@
       Array.prototype.forEach.call(fresh.attributes, function(attr) {
         if (attr.name !== 'open') card.setAttribute(attr.name, attr.value);
       });
+      // A placeholder's open state was never the reader's, so the server's default applies
+      if (pending && card.open !== fresh.open) {
+        card.birtaServerToggle = true;
+        card.open = fresh.open;
+      }
       reopenFolds(card, folds);
+    }
+
+    function setContent(html) {
+      if (FOLDER_DIFF) applyDiffHtml(html);
+      else mdBody.innerHTML = html;
     }
 
     // Patches a folder diff in place, so collapsed cards, open folds and scroll survive updates
@@ -598,6 +609,10 @@
       mdBody.addEventListener('toggle', function(e) {
         var card = e.target;
         if (!card.classList || !card.classList.contains('birta-file')) return;
+        if (card.birtaServerToggle) {
+          card.birtaServerToggle = false;
+          return;
+        }
         var id = card.getAttribute('data-file-id');
         var ids = storedCollapsed().filter(function(other) { return other !== id; });
         if (!card.open) ids.push(id);
@@ -678,8 +693,7 @@
               var content = msg.html + '\u0000' + (msg.source || '');
               if (content === shownContent) break;
               shownContent = content;
-              if (FOLDER_DIFF) applyDiffHtml(msg.html);
-              else mdBody.innerHTML = msg.html;
+              setContent(msg.html);
               if (msg.source) sourceView.innerHTML = msg.source;
               if (msg.file_stats) {
                 var statsEl = document.getElementById('file-stats');
@@ -712,8 +726,7 @@
                 mermaidReady = false;
                 refreshCurrentPage();
               } else {
-                if (FOLDER_DIFF) applyDiffHtml(msg.html);
-                else mdBody.innerHTML = msg.html;
+                setContent(msg.html);
                 if (msg.source) sourceView.innerHTML = msg.source;
                 renderMath();
                 mermaidReady = false;
@@ -767,8 +780,7 @@
           var content = freshHtml + '\u0000' + (freshSource || '');
           if (content === shownContent) return;
           shownContent = content;
-          if (FOLDER_DIFF) applyDiffHtml(freshHtml);
-          else mdBody.innerHTML = freshHtml;
+          setContent(freshHtml);
           if (freshSource) sourceView.innerHTML = freshSource;
           renderMath();
           renderMermaid();

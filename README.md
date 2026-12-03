@@ -191,7 +191,7 @@ birta --diff /dev/null docs/   # an empty side: every file shows as added
 
 - Only markdown is compared: `.md` and `.markdown`, in any case. Other files are counted in one note, not listed.
 - Hidden files and folders below the roots (`.git`, `.obsidian`, `.github`) are skipped. Inside a git repo, `.gitignore` applies.
-- Symlinked folders are not followed. A symlinked markdown file is read, even when it points outside the folder, as on `git difftool -d`'s working-tree side.
+- Symlinked folders are not followed. A symlinked markdown file is read only when it links to a markdown file, which may be outside the folder, as on `git difftool -d`'s working-tree side. A link to any other file shows as unreadable.
 - A file that is hidden or ignored on one side only is still compared, so it does not show as added or removed.
 - Renames are not detected: a moved file shows as removed and added.
 - Both sides must be folders, or both files. A folder diff does not reload live; run birta again to see new edits.
