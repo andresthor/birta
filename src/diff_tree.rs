@@ -1,23 +1,31 @@
-//! Walking two folders for `--diff OLD NEW`, and classifying each file.
+//! `--diff OLD NEW` for two folders: walking them, classifying each file, and
+//! rendering one page of per-file diff cards in a background worker.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use anyhow::bail;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
+use anyhow::{Context, bail};
+use birta_core::diff::{DiffOptions, Layout};
+
+use crate::diff_input::{DEV_NULL, DiffInput, DiffSpec};
+use crate::theme::{ResolvedTheme, SyntaxTheme, Variant};
 use crate::watcher::{Stamp, changed_at, stamp};
 
 /// Markdown files per side above which a folder diff refuses to start.
-#[allow(dead_code)]
 pub(crate) const MAX_FILES: usize = 10_000;
 /// Bytes per side of a file above which its diff is not shown.
-#[allow(dead_code)]
 pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// A NUL byte this early marks a file as binary, as git decides it.
-#[allow(dead_code)]
 pub(crate) const BINARY_WINDOW: usize = 8000;
 
 /// A path relative to a folder root, joined with `/`.
@@ -25,10 +33,8 @@ pub(crate) const BINARY_WINDOW: usize = 8000;
 /// Ordered by its bytes, which is git's path order (`a-b.md` < `a.md` < `a/b.md`),
 /// not `Path`'s component order. Kept as bytes so non-UTF-8 names stay distinct.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-#[allow(dead_code)]
 pub(crate) struct RelPath(OsString);
 
-#[allow(dead_code)]
 impl RelPath {
     fn new(rel: &Path) -> Self {
         let mut joined = OsString::new();
@@ -65,7 +71,6 @@ impl PartialOrd for RelPath {
 
 /// The markdown files under one root, and what a watcher needs to notice changes.
 #[derive(Debug, Default)]
-#[allow(dead_code)]
 pub(crate) struct Scan {
     pub(crate) files: BTreeMap<RelPath, Stamp>,
     /// Every directory walked, plus every `.gitignore` that can affect the walk.
@@ -79,7 +84,6 @@ pub(crate) struct Scan {
 ///
 /// Hidden entries below the root are skipped, `.gitignore` applies inside a git
 /// repository, and directory symlinks are never followed.
-#[allow(dead_code)]
 pub(crate) fn scan(root: &Path, prune: Option<&Path>) -> anyhow::Result<Scan> {
     if !root.is_dir() {
         bail!("{} is not a folder", root.display());
@@ -164,7 +168,6 @@ fn too_many_files(root: &Path) -> anyhow::Error {
 /// Adds to each scan the files listed only on the other side that exist on its own disk.
 ///
 /// A file hidden or ignored on one side only would otherwise read as added or removed.
-#[allow(dead_code)]
 pub(crate) fn fill_missing(
     old: &mut Scan,
     old_root: &Path,
@@ -232,7 +235,6 @@ fn real_parents(root: &Path, rel: &RelPath) -> bool {
 
 /// One side of one file, read for diffing.
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum Side {
     Missing,
     Text(String),
@@ -243,7 +245,6 @@ pub(crate) enum Side {
 }
 
 /// Reads one side of a file, never more than [`MAX_FILE_BYTES`] plus one.
-#[allow(dead_code)]
 pub(crate) fn read_side(path: &Path) -> Side {
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
@@ -264,14 +265,19 @@ const O_NONBLOCK: i32 = 0o4000;
 #[cfg(target_os = "macos")]
 const O_NONBLOCK: i32 = 0x0004;
 
-/// Opens and classifies a path that was a regular file when stat'ed.
-fn read_open(path: &Path) -> Side {
+/// Opens a path that was a regular file when stat'ed.
+fn open_file(path: &Path) -> std::io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     // The path may have become a FIFO since the stat; a blocking open would never return
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
-    let file = match options.open(path) {
+    options.open(path)
+}
+
+/// Opens and classifies a path that was a regular file when stat'ed.
+fn read_open(path: &Path) -> Side {
+    let file = match open_file(path) {
         Ok(file) => file,
         Err(e) => return Side::Unreadable(e.to_string()),
     };
@@ -319,6 +325,880 @@ fn record_gitignore(scan: &mut Scan, dir: &Path) {
     if let Some(stamp) = stamp(&path) {
         scan.dirs.insert(path, stamp);
     }
+}
+
+/// Whether two regular files hold the same bytes.
+fn same_contents(a: &Path, b: &Path) -> bool {
+    let (Ok(meta_a), Ok(meta_b)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if !meta_a.is_file() || !meta_b.is_file() || meta_a.len() != meta_b.len() {
+        return false;
+    }
+    let (Ok(mut file_a), Ok(mut file_b)) = (open_file(a), open_file(b)) else {
+        return false;
+    };
+    let mut buf_a = vec![0; 64 * 1024];
+    let mut buf_b = vec![0; 64 * 1024];
+    loop {
+        let (Ok(n_a), Ok(n_b)) = (fill(&mut file_a, &mut buf_a), fill(&mut file_b, &mut buf_b))
+        else {
+            return false;
+        };
+        if buf_a[..n_a] != buf_b[..n_b] {
+            return false;
+        }
+        if n_a < buf_a.len() {
+            return true;
+        }
+    }
+}
+
+/// Reads until `buf` is full or the file ends.
+fn fill(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Changed files per page whose diff is rendered; later ones show only their header and counts.
+pub(crate) const MAX_RENDERED: usize = 200;
+/// Bytes of diff HTML per page; cards past it show a note instead.
+pub(crate) const MAX_PAGE_BYTES: usize = 24 * 1024 * 1024;
+/// Changed lines above which a card starts collapsed.
+const COLLAPSE_LINES: usize = 1000;
+const PUBLISH_EVERY: Duration = Duration::from_secs(1);
+const MAX_THREADS: usize = 8;
+
+const NOTE_PENDING: &str = "Loading diff\u{2026}";
+const NOTE_BINARY: &str = "Binary file not shown.";
+const NOTE_NOT_UTF8: &str = "Not shown: not valid UTF-8.";
+const NOTE_TOO_LARGE: &str = "Diff not shown: larger than 256 KiB.";
+const NOTE_MAX_FILES: &str = "Diff not rendered: the page shows at most 200 changed files. \
+                              Compare a subfolder to see it.";
+const NOTE_MAX_BYTES: &str = "Diff not rendered: the page shows at most 24 MiB of diffs. \
+                              Compare a subfolder to see it.";
+
+/// Which syntax colours a card was rendered with; equal ids render equal HTML.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SyntaxId {
+    /// CSS classes, coloured in the browser for every variant.
+    Classes,
+    /// Inline colours from a theme's syntax theme.
+    Theme {
+        theme: String,
+        variant: Variant,
+        syntax: String,
+    },
+}
+
+impl SyntaxId {
+    /// The identity of `theme`'s active syntax colours.
+    #[allow(dead_code)]
+    pub(crate) fn of(theme: &ResolvedTheme) -> Self {
+        match &theme.active_data().syntax {
+            None => SyntaxId::Classes,
+            Some(syntax) => SyntaxId::Theme {
+                theme: theme.name.clone(),
+                variant: theme.active_variant,
+                syntax: syntax.theme_name.clone(),
+            },
+        }
+    }
+}
+
+/// Work for a folder diff's render worker. Queued jobs coalesce: the newest theme wins.
+// A theme switch is rare, so its size never matters
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Job {
+    /// Walk both folders again and render what changed.
+    Rescan,
+    /// Render with these syntax colours; a no-op when the id is unchanged.
+    #[allow(dead_code)]
+    Theme(Option<SyntaxTheme>, SyntaxId),
+}
+
+/// One side of a folder diff.
+enum FolderSide {
+    Disk {
+        root: PathBuf,
+        prune: Option<PathBuf>,
+    },
+    Empty,
+}
+
+impl FolderSide {
+    fn from_input(input: DiffInput) -> anyhow::Result<Self> {
+        match input {
+            DiffInput::Folder { root, prune } => Ok(FolderSide::Disk { root, prune }),
+            DiffInput::EmptyFolder => Ok(FolderSide::Empty),
+            DiffInput::Path(_) | DiffInput::Revision { .. } => {
+                bail!("--diff compares two files or two folders, not a folder and a file")
+            }
+        }
+    }
+
+    fn scan(&self) -> anyhow::Result<Scan> {
+        match self {
+            FolderSide::Disk { root, prune } => scan(root, prune.as_deref()),
+            FolderSide::Empty => Ok(Scan::default()),
+        }
+    }
+
+    fn path(&self, rel: &RelPath) -> Option<PathBuf> {
+        match self {
+            FolderSide::Disk { root, .. } => Some(root.join(rel.as_path())),
+            FolderSide::Empty => None,
+        }
+    }
+
+    fn vanished(&self) -> bool {
+        matches!(self, FolderSide::Disk { root, .. } if !root.is_dir())
+    }
+}
+
+/// A side's label: the folder's own name, as `git difftool -d` temp dirs differ only above it.
+fn folder_label(input: &DiffInput) -> anyhow::Result<String> {
+    match input {
+        DiffInput::Folder { root, .. } => {
+            let canonical = root
+                .canonicalize()
+                .with_context(|| format!("could not read {}", root.display()))?;
+            Ok(canonical.file_name().map_or_else(
+                || canonical.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            ))
+        }
+        DiffInput::EmptyFolder => Ok(DEV_NULL.to_string()),
+        DiffInput::Path(path) => Ok(path.display().to_string()),
+        DiffInput::Revision { label, .. } => Ok(label.clone()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Added,
+    Removed,
+    Changed,
+    Unchanged,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Added => "added",
+            Status::Removed => "removed",
+            Status::Changed => "changed",
+            Status::Unchanged => "unchanged",
+        }
+    }
+}
+
+/// What a card was rendered from; a card whose key differs from its entry's is stale.
+type CardKey = (Option<Stamp>, Option<Stamp>, SyntaxId, Layout);
+
+struct Card {
+    key: CardKey,
+    html: String,
+    added: usize,
+    removed: usize,
+    rev: u64,
+    /// Why the diff is not shown, for a side that is binary, too large and so on.
+    skip: Option<String>,
+    /// Past [`MAX_RENDERED`]: counts only, with a note.
+    capped: bool,
+}
+
+struct Entry {
+    status: Status,
+    old: Option<Stamp>,
+    new: Option<Stamp>,
+    card: Option<Card>,
+}
+
+struct FolderState {
+    entries: BTreeMap<RelPath, Entry>,
+    #[allow(dead_code)]
+    scan_old: Scan,
+    #[allow(dead_code)]
+    scan_new: Scan,
+    other_files: usize,
+    /// Banner text while the page shows a comparison that can no longer be refreshed.
+    frozen: Option<String>,
+    /// The last assembled page: the initial one, then each published one.
+    page: String,
+    reported: bool,
+}
+
+/// One stale card for the worker to render.
+struct Work {
+    rel: RelPath,
+    key: CardKey,
+    status: Status,
+    capped: bool,
+}
+
+/// The parts of a folder diff the render worker shares.
+struct Shared {
+    old: FolderSide,
+    new: FolderSide,
+    layout: Layout,
+    labels: [String; 2],
+    identical_note: Option<String>,
+    nested_note: Option<String>,
+    state: Mutex<FolderState>,
+    #[cfg(test)]
+    diffs: AtomicUsize,
+    #[cfg(test)]
+    jobs: AtomicUsize,
+}
+
+/// `--diff OLD NEW` for two folders: one page of per-file cards, rendered by a background worker.
+pub(crate) struct FolderDiff {
+    shared: Arc<Shared>,
+    title: String,
+    jobs: Sender<Job>,
+    inbox: Mutex<Option<Receiver<Job>>>,
+}
+
+impl FolderDiff {
+    /// Scans both folders and builds a page of placeholders; nothing renders until [`start`](Self::start).
+    #[allow(dead_code)]
+    pub(crate) fn open(spec: DiffSpec, layout: Layout) -> anyhow::Result<Self> {
+        let (old_name, new_name) = (folder_label(&spec.old)?, folder_label(&spec.new)?);
+        let (labels, title) = if old_name == new_name {
+            let labels = [format!("{old_name} (old)"), format!("{new_name} (new)")];
+            (labels, new_name)
+        } else {
+            let title = format!("{old_name} \u{2194} {new_name}");
+            ([old_name, new_name], title)
+        };
+        let old = FolderSide::from_input(spec.old)?;
+        let new = FolderSide::from_input(spec.new)?;
+        let nested_note = [&old, &new].into_iter().find_map(|side| match side {
+            FolderSide::Disk {
+                root,
+                prune: Some(prune),
+            } => Some(format!(
+                "{} is inside {} and was left out of it",
+                prune.display(),
+                root.display()
+            )),
+            _ => None,
+        });
+        let state = FolderState {
+            entries: BTreeMap::new(),
+            scan_old: Scan::default(),
+            scan_new: Scan::default(),
+            other_files: 0,
+            frozen: None,
+            page: String::new(),
+            reported: false,
+        };
+        let shared = Shared {
+            old,
+            new,
+            layout,
+            labels,
+            identical_note: spec.identical_note,
+            nested_note,
+            state: Mutex::new(state),
+            #[cfg(test)]
+            diffs: AtomicUsize::new(0),
+            #[cfg(test)]
+            jobs: AtomicUsize::new(0),
+        };
+        let (old_scan, new_scan) = shared.scan_sides()?;
+        shared.update_entries(old_scan, new_scan);
+        {
+            let mut state = shared.lock();
+            state.page = shared.assemble(&state);
+        }
+        let (jobs, inbox) = mpsc::channel();
+        // A second scan when the worker starts catches edits made since this one
+        let _ = jobs.send(Job::Rescan);
+        Ok(FolderDiff {
+            shared: Arc::new(shared),
+            title,
+            jobs,
+            inbox: Mutex::new(Some(inbox)),
+        })
+    }
+
+    /// Spawns the render worker, which calls `publish` with each new page; later calls do nothing.
+    #[allow(dead_code)]
+    pub(crate) fn start(
+        &self,
+        syntax: Option<SyntaxTheme>,
+        syntax_id: SyntaxId,
+        publish: impl Fn(String) + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let Some(inbox) = self
+            .inbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return Ok(());
+        };
+        let shared = Arc::clone(&self.shared);
+        std::thread::Builder::new()
+            .name("birta-folder-diff".into())
+            .spawn(move || shared.run(&inbox, (syntax, syntax_id), &publish))?;
+        Ok(())
+    }
+
+    /// Queues a job for the worker; it never blocks on rendering.
+    #[allow(dead_code)]
+    pub(crate) fn request(&self, job: Job) {
+        let _ = self.jobs.send(job);
+    }
+
+    /// The page title: both folder names, or one when they match.
+    #[allow(dead_code)]
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// The newest page: placeholders until the worker publishes, then the last published page.
+    #[allow(dead_code)]
+    pub(crate) fn page(&self) -> String {
+        self.shared.lock().page.clone()
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, FolderState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn scan_sides(&self) -> anyhow::Result<(Scan, Scan)> {
+        let (mut old, mut new) = (self.old.scan()?, self.new.scan()?);
+        if let (
+            FolderSide::Disk {
+                root: old_root,
+                prune: old_prune,
+            },
+            FolderSide::Disk {
+                root: new_root,
+                prune: new_prune,
+            },
+        ) = (&self.old, &self.new)
+        {
+            fill_missing(
+                &mut old,
+                old_root,
+                old_prune.as_deref(),
+                &mut new,
+                new_root,
+                new_prune.as_deref(),
+            )?;
+        }
+        Ok((old, new))
+    }
+
+    /// Replaces the entries with those of a new scan, re-reading only files whose stamps moved.
+    fn update_entries(&self, old: Scan, new: Scan) {
+        let previous: BTreeMap<RelPath, (Status, Option<Stamp>, Option<Stamp>)> = self
+            .lock()
+            .entries
+            .iter()
+            .map(|(rel, e)| (rel.clone(), (e.status, e.old, e.new)))
+            .collect();
+        let mut statuses = BTreeMap::new();
+        for rel in old.files.keys().chain(new.files.keys()) {
+            if statuses.contains_key(rel) {
+                continue;
+            }
+            let stamps = (old.files.get(rel).copied(), new.files.get(rel).copied());
+            let status = match (previous.get(rel), stamps) {
+                (Some(&(status, o, n)), _) if (o, n) == stamps => status,
+                (_, (Some(_), None)) => Status::Removed,
+                (_, (None, _)) => Status::Added,
+                (_, (Some(_), Some(_))) => {
+                    let same = match (self.old.path(rel), self.new.path(rel)) {
+                        (Some(a), Some(b)) => same_contents(&a, &b),
+                        _ => false,
+                    };
+                    if same {
+                        Status::Unchanged
+                    } else {
+                        Status::Changed
+                    }
+                }
+            };
+            statuses.insert(rel.clone(), (status, stamps));
+        }
+
+        let mut state = self.lock();
+        let mut cards: BTreeMap<RelPath, Card> = std::mem::take(&mut state.entries)
+            .into_iter()
+            .filter_map(|(rel, e)| Some((rel, e.card?)))
+            .collect();
+        state.entries = statuses
+            .into_iter()
+            .map(|(rel, (status, (o, n)))| {
+                let card = cards.remove(&rel).filter(|_| status != Status::Unchanged);
+                let entry = Entry {
+                    status,
+                    old: o,
+                    new: n,
+                    card,
+                };
+                (rel, entry)
+            })
+            .collect();
+        state.other_files = old.other_files.max(new.other_files);
+        state.scan_old = old;
+        state.scan_new = new;
+    }
+
+    fn run(
+        &self,
+        inbox: &Receiver<Job>,
+        mut syntax: (Option<SyntaxTheme>, SyntaxId),
+        publish: &dyn Fn(String),
+    ) {
+        while let Ok(first) = inbox.recv() {
+            let mut rescan = false;
+            for job in std::iter::once(first).chain(inbox.try_iter()) {
+                match job {
+                    Job::Rescan => rescan = true,
+                    Job::Theme(theme, id) => syntax = (theme, id),
+                }
+            }
+            self.run_job(rescan, (syntax.0.as_ref(), &syntax.1), publish);
+            #[cfg(test)]
+            self.jobs.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+    }
+
+    fn run_job(
+        &self,
+        rescan: bool,
+        syntax: (Option<&SyntaxTheme>, &SyntaxId),
+        publish: &dyn Fn(String),
+    ) {
+        let vanished = [(&self.old, &self.labels[0]), (&self.new, &self.labels[1])]
+            .into_iter()
+            .find(|(side, _)| side.vanished());
+        if let Some((_, label)) = vanished {
+            // A temp dir removed under --keep-alive would otherwise read as every file deleted
+            self.lock().frozen = Some(format!(
+                "{label} no longer exists; showing the last comparison."
+            ));
+            self.publish_if_changed(publish);
+            return;
+        }
+        if rescan {
+            match self.scan_sides() {
+                Ok((old, new)) => {
+                    self.update_entries(old, new);
+                    self.lock().frozen = None;
+                }
+                Err(e) => {
+                    self.lock().frozen = Some(format!("{e:#}"));
+                    self.publish_if_changed(publish);
+                    return;
+                }
+            }
+        }
+        let work = self.stale_cards(syntax.1);
+        if !work.is_empty() {
+            self.render_all(&work, syntax.0, publish);
+        }
+        self.publish_if_changed(publish);
+        self.report_once();
+    }
+
+    /// The cards to render, in path order.
+    fn stale_cards(&self, syntax_id: &SyntaxId) -> Vec<Work> {
+        let state = self.lock();
+        let changed = state
+            .entries
+            .iter()
+            .filter(|(_, e)| e.status != Status::Unchanged);
+        let mut work = Vec::new();
+        for (i, (rel, entry)) in changed.enumerate() {
+            let capped = i >= MAX_RENDERED;
+            let key = (entry.old, entry.new, syntax_id.clone(), self.layout);
+            let fresh = entry
+                .card
+                .as_ref()
+                .is_some_and(|card| card.key == key && card.capped == capped);
+            if !fresh {
+                work.push(Work {
+                    rel: rel.clone(),
+                    key,
+                    status: entry.status,
+                    capped,
+                });
+            }
+        }
+        work
+    }
+
+    /// Renders `work` on up to [`MAX_THREADS`] threads, publishing at most once per [`PUBLISH_EVERY`].
+    fn render_all(&self, work: &[Work], syntax: Option<&SyntaxTheme>, publish: &dyn Fn(String)) {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_THREADS)
+            .min(work.len());
+        let next = AtomicUsize::new(0);
+        let (done, finished) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let done = done.clone();
+                let next = &next;
+                scope.spawn(move || {
+                    while let Some(item) = work.get(next.fetch_add(1, AtomicOrdering::Relaxed)) {
+                        if done.send((item, self.render_card(item, syntax))).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(done);
+            let mut last = Instant::now();
+            loop {
+                match finished.recv_timeout(PUBLISH_EVERY.saturating_sub(last.elapsed())) {
+                    Ok((item, card)) => {
+                        if let Some(entry) = self.lock().entries.get_mut(&item.rel) {
+                            entry.card = Some(card);
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                if last.elapsed() >= PUBLISH_EVERY {
+                    self.publish_if_changed(publish);
+                    last = Instant::now();
+                }
+            }
+        });
+    }
+
+    fn render_card(&self, item: &Work, syntax: Option<&SyntaxTheme>) -> Card {
+        let read = |side: &FolderSide, present: bool| match side.path(&item.rel) {
+            Some(path) if present => read_side(&path),
+            _ => Side::Missing,
+        };
+        let old = read(&self.old, item.status != Status::Added);
+        let new = read(&self.new, item.status != Status::Removed);
+        let skip = [&old, &new].into_iter().find_map(|side| match side {
+            Side::Binary => Some(NOTE_BINARY.to_string()),
+            Side::NotUtf8 => Some(NOTE_NOT_UTF8.to_string()),
+            Side::TooLarge(_) => Some(NOTE_TOO_LARGE.to_string()),
+            Side::Unreadable(e) => Some(format!("Not shown: could not read the file ({e}).")),
+            Side::Missing | Side::Text(_) => None,
+        });
+        let mut card = Card {
+            key: item.key.clone(),
+            html: String::new(),
+            added: 0,
+            removed: 0,
+            rev: 0,
+            skip,
+            capped: item.capped,
+        };
+        if let Some(note) = &card.skip {
+            card.html = note_html(note);
+        } else {
+            let text = |side: &Side| match side {
+                Side::Text(text) => text.clone(),
+                _ => String::new(),
+            };
+            let mut opts = DiffOptions {
+                syntax_theme: syntax,
+                context: Some(3),
+                layout: self.layout,
+                labels: None,
+                ..Default::default()
+            };
+            if item.capped {
+                // Only the counts are shown, so skip the costly highlighting
+                opts.highlight_limit = 0;
+                opts.words = false;
+            }
+            #[cfg(test)]
+            self.diffs.fetch_add(1, AtomicOrdering::SeqCst);
+            let diff = birta_core::diff::diff(&text(&old), &text(&new), &opts);
+            card.added = diff.stats.added;
+            card.removed = diff.stats.removed;
+            card.html = if item.capped {
+                note_html(NOTE_MAX_FILES)
+            } else {
+                diff.html
+            };
+        }
+        card.rev = fnv1a(card.html.as_bytes());
+        card
+    }
+
+    fn publish_if_changed(&self, publish: &dyn Fn(String)) {
+        let html = {
+            let mut state = self.lock();
+            let html = self.assemble(&state);
+            if html == state.page {
+                return;
+            }
+            state.page.clone_from(&html);
+            html
+        };
+        publish(html);
+    }
+
+    fn report_once(&self) {
+        let mut state = self.lock();
+        if state.reported {
+            return;
+        }
+        state.reported = true;
+        let count = |status| {
+            state
+                .entries
+                .values()
+                .filter(|e| e.status == status)
+                .count()
+        };
+        let skipped = skipped(&state);
+        eprintln!(
+            "birta: compared {} markdown files: {} added, {} removed, {} changed, {} unchanged{}",
+            state.entries.len(),
+            count(Status::Added),
+            count(Status::Removed),
+            count(Status::Changed),
+            count(Status::Unchanged),
+            if skipped > 0 {
+                format!("; {skipped} skipped")
+            } else {
+                String::new()
+            },
+        );
+    }
+
+    /// The page HTML that goes inside `#content`.
+    fn assemble(&self, state: &FolderState) -> String {
+        let changed: Vec<(&RelPath, &Entry)> = state
+            .entries
+            .iter()
+            .filter(|(_, e)| e.status != Status::Unchanged)
+            .collect();
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "<div class=\"birta-files\" data-files=\"{}\">",
+            changed.len()
+        );
+        for banner in [&state.frozen, &self.nested_note].into_iter().flatten() {
+            let _ = writeln!(
+                out,
+                "<div class=\"birta-files-banner\">{}</div>",
+                escape(banner)
+            );
+        }
+        let [old_label, new_label] = &self.labels;
+        if changed.is_empty() {
+            let note = self
+                .identical_note
+                .clone()
+                .unwrap_or_else(|| format!("No differences between {old_label} and {new_label}."));
+            let _ = writeln!(
+                out,
+                "<div class=\"birta-diff-note\">{}</div>",
+                escape(&note)
+            );
+            out.push_str("</div>");
+            return out;
+        }
+
+        let cards = changed.iter().filter_map(|(_, e)| e.card.as_ref());
+        let (added, removed) = cards.fold((0, 0), |(a, r), c| (a + c.added, r + c.removed));
+        let _ = writeln!(
+            out,
+            "<div class=\"birta-files-bar\">\
+             <span class=\"birta-files-roots\">{} \u{2192} {}</span>\
+             <span class=\"birta-files-count\">{} file{} changed</span>{}\
+             <button type=\"button\" data-action=\"expand-all\">Expand all</button>\
+             <button type=\"button\" data-action=\"collapse-all\">Collapse all</button></div>",
+            escape(old_label),
+            escape(new_label),
+            changed.len(),
+            if changed.len() == 1 { "" } else { "s" },
+            stat_html(added, removed),
+        );
+
+        out.push_str("<ul class=\"birta-files-list\">\n");
+        for (rel, entry) in &changed {
+            let path = escape(&rel.display());
+            let _ = writeln!(
+                out,
+                "<li data-status=\"{}\">{}<a href=\"#diff-{}\" title=\"{path}\">{path}</a>{}</li>",
+                entry.status.as_str(),
+                status_icon(entry.status),
+                anchor(rel),
+                card_stat(entry.card.as_ref()),
+            );
+        }
+        out.push_str("</ul>\n");
+
+        let other = if state.other_files == 1 {
+            "other file not compared"
+        } else {
+            "other files not compared"
+        };
+        let parts = [
+            (state.entries.len() - changed.len(), "unchanged"),
+            (skipped(state), "skipped"),
+            (state.other_files, other),
+        ];
+        let parts: Vec<String> = parts
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect();
+        if !parts.is_empty() {
+            let _ = writeln!(
+                out,
+                "<div class=\"birta-files-note\">{}</div>",
+                parts.join(" \u{b7} ")
+            );
+        }
+
+        let mut budget = MAX_PAGE_BYTES;
+        for (rel, entry) in &changed {
+            let id = anchor(rel);
+            let path = escape(&rel.display());
+            let over_budget;
+            let (body, rev) = match &entry.card {
+                None => {
+                    let body =
+                        format!("<div class=\"birta-file-note\" data-pending>{NOTE_PENDING}</div>");
+                    let rev = fnv1a(body.as_bytes());
+                    (body, rev)
+                }
+                Some(card) if card.skip.is_none() && !card.capped => {
+                    over_budget = card.html.len() > budget;
+                    if over_budget {
+                        budget = 0;
+                        let body = note_html(NOTE_MAX_BYTES);
+                        let rev = fnv1a(body.as_bytes());
+                        (body, rev)
+                    } else {
+                        budget -= card.html.len();
+                        (card.html.clone(), card.rev)
+                    }
+                }
+                Some(card) => (card.html.clone(), card.rev),
+            };
+            let open = entry
+                .card
+                .as_ref()
+                .is_none_or(|card| card.added + card.removed <= COLLAPSE_LINES);
+            let _ = writeln!(
+                out,
+                "<details class=\"birta-file\" id=\"diff-{id}\" data-file-id=\"{id}\" \
+                 data-rev=\"{rev:016x}\" data-status=\"{}\" aria-label=\"{path}\"{}>\
+                 <summary class=\"birta-file-head\">{CHEVRON}\
+                 <span class=\"birta-file-path\" title=\"{path}\">{path}</span>{}</summary>\
+                 <div class=\"birta-file-body\">{body}</div></details>",
+                entry.status.as_str(),
+                if open { " open" } else { "" },
+                card_stat(entry.card.as_ref()),
+            );
+        }
+        out.push_str("</div>");
+        out
+    }
+}
+
+/// Files whose diff is not shown because a side is binary, too large and so on.
+fn skipped(state: &FolderState) -> usize {
+    state
+        .entries
+        .values()
+        .filter_map(|e| e.card.as_ref())
+        .filter(|card| card.skip.is_some())
+        .count()
+}
+
+fn card_stat(card: Option<&Card>) -> String {
+    match card {
+        Some(card) if card.skip.is_none() => stat_html(card.added, card.removed),
+        _ => String::new(),
+    }
+}
+
+fn stat_html(added: usize, removed: usize) -> String {
+    format!(
+        "<span class=\"birta-files-stat\" aria-label=\"Lines changed: {added} additions &amp; \
+         {removed} deletions\"><span class=\"birta-add\">+{added}</span> \
+         <span class=\"birta-del\">-{removed}</span></span>"
+    )
+}
+
+fn note_html(note: &str) -> String {
+    format!("<div class=\"birta-file-note\">{}</div>", escape(note))
+}
+
+/// A card's id: 16 hex digits of FNV-1a 64 over the path's bytes, stable across runs.
+fn anchor(rel: &RelPath) -> String {
+    format!("{:016x}", fnv1a(rel.0.as_encoded_bytes()))
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+// Primer Octicons (MIT), 16px.
+const CHEVRON: &str = "<svg class=\"birta-file-chevron\" aria-hidden=\"true\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"currentColor\"><path d=\"M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z\"/></svg>";
+
+fn status_icon(status: Status) -> String {
+    let (label, path) = match status {
+        Status::Added => (
+            "Added",
+            "M2 1.75C2 .784 2.784 0 3.75 0h6.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16h-9.5A1.75 1.75 0 0 1 2 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h9.5a.25.25 0 0 0 .25-.25V4.664a.25.25 0 0 0-.073-.177l-2.914-2.914a.25.25 0 0 0-.177-.073Zm4.48 3.758a.75.75 0 0 1 .755.745l.01 1.497h1.497a.75.75 0 0 1 0 1.5H9v1.507a.75.75 0 0 1-1.5 0V9.005l-1.502.01a.75.75 0 0 1-.01-1.5l1.507-.01-.01-1.492a.75.75 0 0 1 .745-.755Z",
+        ),
+        Status::Removed => (
+            "Removed",
+            "M2 1.75C2 .784 2.784 0 3.75 0h6.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16h-9.5A1.75 1.75 0 0 1 2 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h9.5a.25.25 0 0 0 .25-.25V4.664a.25.25 0 0 0-.073-.177l-2.914-2.914a.25.25 0 0 0-.177-.073Zm4.5 6h2.242a.75.75 0 0 1 0 1.5h-2.24l-2.254.015a.75.75 0 0 1-.01-1.5Z",
+        ),
+        Status::Changed | Status::Unchanged => (
+            "Changed",
+            "M1 1.75C1 .784 1.784 0 2.75 0h7.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h10.5a.25.25 0 0 0 .25-.25V4.664a.25.25 0 0 0-.073-.177l-2.914-2.914a.25.25 0 0 0-.177-.073ZM8 3.25a.75.75 0 0 1 .75.75v1.5h1.5a.75.75 0 0 1 0 1.5h-1.5v1.5a.75.75 0 0 1-1.5 0V7h-1.5a.75.75 0 0 1 0-1.5h1.5V4A.75.75 0 0 1 8 3.25Zm-3 8a.75.75 0 0 1 .75-.75h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1-.75-.75Z",
+        ),
+    };
+    format!(
+        "<svg class=\"birta-files-icon\" role=\"img\" aria-label=\"{label}\" width=\"16\" \
+         height=\"16\" viewBox=\"0 0 16 16\" fill=\"currentColor\"><path d=\"{path}\"/></svg>"
+    )
 }
 
 #[cfg(test)]
@@ -839,5 +1719,371 @@ mod tests {
         )
         .unwrap();
         assert_eq!(names(&new_scan), ["gone.md"]);
+    }
+
+    fn folders(old: &Path, new: &Path) -> DiffSpec {
+        let folder = |root: &Path| DiffInput::Folder {
+            root: root.to_path_buf(),
+            prune: None,
+        };
+        DiffSpec {
+            old: folder(old),
+            new: folder(new),
+            identical_note: None,
+        }
+    }
+
+    /// Starts the worker with class-mode syntax; each published page arrives on the receiver.
+    fn start(diff: &FolderDiff) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        diff.start(None, SyntaxId::Classes, move |page| {
+            let _ = tx.send(page);
+        })
+        .unwrap();
+        rx
+    }
+
+    fn settled(pages: &mpsc::Receiver<String>) -> String {
+        loop {
+            let page = pages.recv_timeout(Duration::from_secs(30)).unwrap();
+            if !page.contains("data-pending") {
+                return page;
+            }
+        }
+    }
+
+    fn jobs_done(diff: &FolderDiff, n: usize) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while diff.shared.jobs.load(AtomicOrdering::SeqCst) < n {
+            assert!(Instant::now() < until, "worker did not finish {n} jobs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn diffs(diff: &FolderDiff) -> usize {
+        diff.shared.diffs.load(AtomicOrdering::SeqCst)
+    }
+
+    fn sample() -> (tempfile::TempDir, tempfile::TempDir) {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        tree(
+            old.path(),
+            &[
+                ("removed.md", b"gone\n"),
+                ("docs/a.md", b"one\ntwo\n"),
+                ("docs/b.md", b"x\n"),
+                ("same.md", b"same\n"),
+            ],
+        );
+        tree(
+            new.path(),
+            &[
+                ("added.md", b"fresh\n"),
+                ("docs/a.md", b"one\n2\n"),
+                ("docs/b.md", b"y\nz\n"),
+                ("same.md", b"same\n"),
+            ],
+        );
+        (old, new)
+    }
+
+    #[test]
+    fn placeholders_first_then_one_card_per_changed_file() {
+        let (old, new) = sample();
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let first = diff.page();
+        assert!(first.contains("data-files=\"4\""));
+        assert_eq!(first.matches("data-pending").count(), 4);
+
+        let page = settled(&start(&diff));
+        assert_eq!(page.matches("<details class=\"birta-file\"").count(), 4);
+        for status in ["added", "removed"] {
+            let card = format!("data-status=\"{status}\" aria-label");
+            assert_eq!(page.matches(&card).count(), 1, "{status}");
+        }
+        assert_eq!(
+            page.matches("data-status=\"changed\" aria-label").count(),
+            2
+        );
+        assert!(!page.contains("same.md"));
+        assert!(page.contains("<span class=\"birta-files-count\">4 files changed</span>"));
+        assert!(page.contains("<div class=\"birta-files-note\">1 unchanged</div>"));
+        assert_eq!(page, diff.page());
+    }
+
+    #[test]
+    fn a_second_identical_job_hits_the_cache() {
+        let (old, new) = sample();
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let pages = start(&diff);
+        let page = settled(&pages);
+        jobs_done(&diff, 1);
+        let rendered = diffs(&diff);
+        assert_eq!(rendered, 4);
+
+        diff.request(Job::Rescan);
+        diff.request(Job::Theme(None, SyntaxId::Classes));
+        jobs_done(&diff, 2);
+        assert_eq!(diffs(&diff), rendered);
+        assert!(pages.try_recv().is_err());
+        assert_eq!(diff.page(), page);
+
+        let other = SyntaxId::Theme {
+            theme: "dracula".into(),
+            variant: Variant::Dark,
+            syntax: "Dracula".into(),
+        };
+        diff.request(Job::Theme(None, other));
+        jobs_done(&diff, 3);
+        assert_eq!(diffs(&diff), rendered * 2);
+    }
+
+    #[test]
+    fn an_edit_re_renders_only_its_file() {
+        let (old, new) = sample();
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let pages = start(&diff);
+        settled(&pages);
+        jobs_done(&diff, 1);
+        let rendered = diffs(&diff);
+
+        fs::write(new.path().join("docs/a.md"), "one\nthree\nfour\n").unwrap();
+        diff.request(Job::Rescan);
+        jobs_done(&diff, 2);
+        assert_eq!(diffs(&diff), rendered + 1);
+        assert!(settled(&pages).contains("four"));
+    }
+
+    #[test]
+    fn queued_rescans_coalesce() {
+        let (old, new) = sample();
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        for _ in 0..10 {
+            diff.request(Job::Rescan);
+        }
+        let pages = start(&diff);
+        settled(&pages);
+        jobs_done(&diff, 1);
+        std::thread::sleep(Duration::from_millis(200));
+        let jobs = diff.shared.jobs.load(AtomicOrdering::SeqCst);
+        assert!((1..=2).contains(&jobs), "{jobs} jobs");
+        assert_eq!(diffs(&diff), 4);
+    }
+
+    #[test]
+    fn the_file_past_the_cap_gets_a_note() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        for i in 0..=MAX_RENDERED {
+            let name = format!("f{i:03}.md");
+            fs::write(old.path().join(&name), format!("old {i}\n")).unwrap();
+            fs::write(new.path().join(&name), format!("new {i}\n")).unwrap();
+        }
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let page = settled(&start(&diff));
+        assert!(page.contains("201 files changed"));
+        assert_eq!(page.matches(NOTE_MAX_FILES).count(), 1);
+        let last = page
+            .find(&format!("id=\"diff-{}\"", anchor(&rel("f200.md"))))
+            .unwrap();
+        assert!(page[last..].contains(NOTE_MAX_FILES));
+        assert!(!page[..last].contains(NOTE_MAX_FILES));
+        // A capped card still shows its counts
+        assert!(page[last..].contains("<span class=\"birta-add\">+1</span>"));
+    }
+
+    #[test]
+    fn a_vanished_root_freezes_the_last_page() {
+        let (old, new) = sample();
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let pages = start(&diff);
+        settled(&pages);
+        let label = old
+            .path()
+            .canonicalize()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        fs::remove_dir_all(old.path()).unwrap();
+        diff.request(Job::Rescan);
+        let page = pages.recv_timeout(Duration::from_secs(30)).unwrap();
+        let banner = format!(
+            "<div class=\"birta-files-banner\">{label} no longer exists; showing the last comparison.</div>"
+        );
+        assert!(page.contains(&banner));
+        assert_eq!(page.matches("<details class=\"birta-file\"").count(), 4);
+        assert!(!page.contains("data-pending"));
+    }
+
+    #[test]
+    fn hostile_names_are_escaped() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        tree(
+            new.path(),
+            &[
+                ("<img src=x onerror=alert(1)>.md", b"x\n"),
+                ("a & \"b\" c.md", b"y\n"),
+            ],
+        );
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let page = settled(&start(&diff));
+        assert!(!page.contains("<img"));
+        assert!(!page.contains("\"b\""));
+        for name in [
+            "&lt;img src=x onerror=alert(1)&gt;.md",
+            "a &amp; &quot;b&quot; c.md",
+        ] {
+            assert!(
+                page.contains(&format!("title=\"{name}\">{name}</a>")),
+                "list: {name}"
+            );
+            assert!(
+                page.contains(&format!(
+                    "<span class=\"birta-file-path\" title=\"{name}\">{name}</span>"
+                )),
+                "head: {name}"
+            );
+            assert!(
+                page.contains(&format!("aria-label=\"{name}\"")),
+                "aria: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn anchors_hash_the_path() {
+        assert_eq!(anchor(&rel("docs/a.md")), "3347e6dfa511b0ed");
+        assert_ne!(anchor(&rel("a/b.md")), anchor(&rel("a-b.md")));
+    }
+
+    #[test]
+    fn every_card_follows_the_layout_and_has_no_column_heads() {
+        let (old, new) = sample();
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Split).unwrap();
+        let page = settled(&start(&diff));
+        assert_eq!(page.matches("class=\"birta-diff\"").count(), 4);
+        assert_eq!(page.matches("data-layout=\"split\"").count(), 4);
+        assert!(!page.contains("diff-head"));
+    }
+
+    #[test]
+    fn skipped_sides_show_notes() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        tree(
+            old.path(),
+            &[("bin.md", b"a\0b"), ("latin.md", b"a"), ("big.md", b"a")],
+        );
+        tree(new.path(), &[("bin.md", b"a\0c"), ("latin.md", b"caf\xe9")]);
+        fs::write(new.path().join("big.md"), vec![b'a'; 300 * 1024]).unwrap();
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let page = settled(&start(&diff));
+        for note in [NOTE_BINARY, NOTE_NOT_UTF8, NOTE_TOO_LARGE] {
+            assert!(page.contains(&note_html(note)), "{note}");
+        }
+        assert!(page.contains("<div class=\"birta-files-note\">3 skipped</div>"));
+        assert!(page.contains("3 files changed"));
+    }
+
+    #[test]
+    fn identical_folders_say_so() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        tree(old.path(), &[("a.md", b"a"), ("x.txt", b"x")]);
+        tree(new.path(), &[("a.md", b"a")]);
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let page = diff.page();
+        assert!(page.contains("data-files=\"0\""));
+        let [old_label, new_label] = &diff.shared.labels;
+        assert!(page.contains(&format!(
+            "<div class=\"birta-diff-note\">No differences between {old_label} and {new_label}.</div>"
+        )));
+        assert!(!page.contains("birta-files-bar"));
+    }
+
+    #[test]
+    fn one_change_is_singular_and_a_big_one_starts_closed() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        tree(old.path(), &[("x.txt", b"x")]);
+        let big: String = (0..=COLLAPSE_LINES).map(|i| format!("{i}\n")).collect();
+        tree(new.path(), &[("big.md", big.as_bytes()), ("y.txt", b"y")]);
+        let diff = FolderDiff::open(folders(old.path(), new.path()), Layout::Auto).unwrap();
+        let page = settled(&start(&diff));
+        assert!(page.contains("1 file changed"));
+        assert!(page.contains("<div class=\"birta-files-note\">1 other file not compared</div>"));
+        assert!(page.contains("data-status=\"added\" aria-label=\"big.md\">"));
+    }
+
+    #[test]
+    fn labels_and_title_follow_the_folder_names() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let (old, new) = (a.path().join("notes"), b.path().join("notes"));
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        let diff = FolderDiff::open(folders(&old, &new), Layout::Auto).unwrap();
+        assert_eq!(diff.title(), "notes");
+        assert_eq!(diff.shared.labels, ["notes (old)", "notes (new)"]);
+
+        let spec = DiffSpec {
+            old: DiffInput::EmptyFolder,
+            new: DiffInput::Folder {
+                root: new.clone(),
+                prune: None,
+            },
+            identical_note: None,
+        };
+        let diff = FolderDiff::open(spec, Layout::Auto).unwrap();
+        assert_eq!(diff.title(), "/dev/null \u{2194} notes");
+    }
+
+    #[test]
+    fn a_nested_root_is_noted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (docs, inner) = (dir.path().join("docs"), dir.path().join("docs/old"));
+        tree(&docs, &[("a.md", b"new"), ("old/a.md", b"old")]);
+        let spec = DiffSpec {
+            old: DiffInput::Folder {
+                root: inner.clone(),
+                prune: None,
+            },
+            new: DiffInput::Folder {
+                root: docs.clone(),
+                prune: Some(inner.clone()),
+            },
+            identical_note: None,
+        };
+        let diff = FolderDiff::open(spec, Layout::Auto).unwrap();
+        let note = format!(
+            "<div class=\"birta-files-banner\">{} is inside {} and was left out of it</div>",
+            escape(&inner.display().to_string()),
+            escape(&docs.display().to_string())
+        );
+        assert!(diff.page().contains(&note));
+        assert!(diff.page().contains("data-files=\"1\""));
+    }
+
+    #[test]
+    fn same_contents_compares_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let mut bytes = vec![b'a'; 200 * 1024];
+        fs::write(&a, &bytes).unwrap();
+        fs::write(&b, &bytes).unwrap();
+        assert!(same_contents(&a, &b));
+        *bytes.last_mut().unwrap() = b'b';
+        fs::write(&b, &bytes).unwrap();
+        assert!(!same_contents(&a, &b));
+        assert!(!same_contents(&a, &dir.path().join("none")));
+    }
+
+    fn rel(path: &str) -> RelPath {
+        RelPath::new(Path::new(path))
     }
 }
