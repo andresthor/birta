@@ -229,3 +229,148 @@ test.describe("a card over 1,000 changed lines", () => {
     expect(JSON.parse(stored)).not.toContain(id);
   });
 });
+
+test.describe("live updates keep the reader's state", () => {
+  let liveProc: ChildProcess | undefined;
+  let tmp: string | undefined;
+
+  async function serve(port: number): Promise<{ base: string; neu: string }> {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "birta-folder-live-"));
+    fs.cpSync(path.resolve(__dirname, "../fixtures/folder-diff"), tmp, { recursive: true });
+    liveProc = await startBirta(port, path.join(tmp, "old"), path.join(tmp, "new"));
+    return { base: `http://127.0.0.1:${port}`, neu: path.join(tmp, "new") };
+  }
+
+  async function openAt(page: Page, base: string) {
+    await page.goto(base);
+    await expect(page.locator("[data-pending]")).toHaveCount(0, { timeout: 15_000 });
+  }
+
+  function append(file: string, text: string) {
+    fs.appendFileSync(file, text);
+  }
+
+  test.afterEach(() => {
+    liveProc?.kill("SIGTERM");
+    liveProc = undefined;
+    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+    tmp = undefined;
+  });
+
+  test("a collapsed card stays collapsed through an edit", async ({ page }) => {
+    const { base, neu } = await serve(3475);
+    await openAt(page, base);
+    const guide = card(page, "docs/guide.md");
+    await guide.locator(".birta-file-head").click();
+    await expect(guide).not.toHaveAttribute("open");
+
+    append(path.join(neu, "README.md"), "\nReadme edited live.\n");
+    append(path.join(neu, "docs/guide.md"), "\nGuide edited live.\n");
+
+    await expect(card(page, "README.md")).toContainText("Readme edited live.", { timeout: 15_000 });
+    await expect(guide.locator(".birta-file-body")).toContainText("Guide edited live.", { timeout: 15_000 });
+    await expect(guide).not.toHaveAttribute("open");
+    await expect(card(page, "README.md")).toHaveAttribute("open", "");
+  });
+
+  test("an open fold stays open through an edit to another file", async ({ page }) => {
+    const { base, neu } = await serve(3476);
+    await openAt(page, base);
+    const fold = card(page, "docs/guide.md").locator("details.diff-fold").first();
+    await fold.locator("summary").click();
+    await expect(fold).toHaveAttribute("open", "");
+
+    append(path.join(neu, "README.md"), "\nReadme edited live.\n");
+    await expect(card(page, "README.md")).toContainText("Readme edited live.", { timeout: 15_000 });
+    await expect(card(page, "docs/guide.md").locator("details.diff-fold").first()).toHaveAttribute("open", "");
+
+    // An edit to the card itself replaces its body, so the fold is reopened by key
+    append(path.join(neu, "docs/guide.md"), "\nGuide edited live.\n");
+    await expect(card(page, "docs/guide.md")).toContainText("Guide edited live.", { timeout: 15_000 });
+    await expect(card(page, "docs/guide.md").locator("details.diff-fold").first()).toHaveAttribute("open", "");
+  });
+
+  test("the view holds still when an earlier card grows", async ({ page }) => {
+    const { base, neu } = await serve(3477);
+    await page.setViewportSize({ width: 1280, height: 400 });
+    await openAt(page, base);
+    // Off-screen bodies keep a placeholder size under content-visibility, so growth would not show.
+    // Chromium's own scroll anchoring would hide the viewer's; Safari has none.
+    await page.addStyleTag({
+      content: ".birta-file-body { content-visibility: visible !important; } * { overflow-anchor: none !important; }",
+    });
+
+    const readme = card(page, "README.md");
+    const target = card(page, "docs/removed.md");
+    await target.evaluate((el) => window.scrollTo(0, window.scrollY + el.getBoundingClientRect().top - 100));
+    const before = await page.evaluate(() => {
+      const r = document.querySelector('.birta-file[aria-label="README.md"]')!.getBoundingClientRect();
+      const t = document.querySelector('.birta-file[aria-label="docs/removed.md"]')!.getBoundingClientRect();
+      return { readmeBottom: r.bottom, readmeHeight: r.height, top: t.top };
+    });
+    expect(before.readmeBottom).toBeLessThan(0);
+    expect(before.top).toBeGreaterThan(0);
+
+    const lines = Array.from({ length: 30 }, (_, i) => `Grown line ${i}\n`).join("");
+    append(path.join(neu, "README.md"), "\n" + lines);
+    await expect(readme).toContainText("Grown line 29", { timeout: 15_000 });
+
+    const after = await page.evaluate(() => {
+      const r = document.querySelector('.birta-file[aria-label="README.md"]')!.getBoundingClientRect();
+      const t = document.querySelector('.birta-file[aria-label="docs/removed.md"]')!.getBoundingClientRect();
+      return { readmeHeight: r.height, top: t.top };
+    });
+    expect(after.readmeHeight - before.readmeHeight).toBeGreaterThan(300);
+    expect(Math.abs(after.top - before.top)).toBeLessThan(2);
+  });
+
+  test("a reconnect catches up and keeps collapsed cards", async ({ page }) => {
+    const port = 3478;
+    const { base, neu } = await serve(port);
+    let offline = false;
+    const drops: (() => Promise<void>)[] = [];
+    await page.routeWebSocket(/\/ws$/, (ws) => {
+      if (offline) {
+        ws.close();
+        return;
+      }
+      const server = ws.connectToServer();
+      drops.push(async () => {
+        await server.close();
+        await ws.close();
+      });
+    });
+
+    await openAt(page, base);
+    await expect.poll(() => drops.length).toBe(1);
+    const guide = card(page, "docs/guide.md");
+    await guide.locator(".birta-file-head").click();
+    await expect(guide).not.toHaveAttribute("open");
+
+    offline = true;
+    await drops[0]();
+    await expect(page.locator("#status")).toHaveClass(/visible/);
+
+    // A second client sees the broadcast, so the edit is known to have landed while the page was away
+    const watcher = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const broadcast = new Promise<void>((resolve) => {
+      watcher.onmessage = (event) => {
+        const msg = JSON.parse(String(event.data));
+        if (msg.type === "content" && String(msg.html).includes("Edited offline.")) resolve();
+      };
+    });
+    await new Promise((resolve) => (watcher.onopen = resolve));
+    append(path.join(neu, "README.md"), "\nEdited offline.\n");
+    append(path.join(neu, "docs/guide.md"), "\nGuide edited offline.\n");
+    await broadcast;
+    await page.waitForTimeout(1500);
+    watcher.close();
+    await expect(card(page, "README.md")).not.toContainText("Edited offline.");
+
+    offline = false;
+    await expect(card(page, "README.md")).toContainText("Edited offline.", { timeout: 15_000 });
+    await expect(guide.locator(".birta-file-body")).toContainText("Guide edited offline.", { timeout: 15_000 });
+    await expect(page.locator("#status")).not.toHaveClass(/visible/);
+    await expect(guide).not.toHaveAttribute("open");
+  });
+});
