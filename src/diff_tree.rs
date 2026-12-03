@@ -2,7 +2,7 @@
 //! rendering one page of per-file diff cards in a background worker.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
@@ -71,7 +71,7 @@ impl PartialOrd for RelPath {
 }
 
 /// The markdown files under one root, and what a watcher needs to notice changes.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Scan {
     pub(crate) files: BTreeMap<RelPath, Stamp>,
     /// Every directory walked, plus every `.gitignore` that can affect the walk.
@@ -329,6 +329,30 @@ fn file_stamp(path: &Path) -> Option<Stamp> {
     }
 }
 
+/// Brings a walk's file stamps up to date without listing anything; a file gone is dropped.
+fn restat(side: &FolderSide, walk: &mut Scan) {
+    walk.files.retain(
+        |rel, then| match side.path(rel).and_then(|path| file_stamp(&path)) {
+            Some(now) => {
+                *then = now;
+                true
+            }
+            None => false,
+        },
+    );
+}
+
+/// Takes the folders' current stamps as the baseline; a folder gone is dropped.
+fn restamp_dirs(walk: &mut Scan) {
+    walk.dirs.retain(|dir, then| match stamp(dir) {
+        Some(now) => {
+            *then = now;
+            true
+        }
+        None => false,
+    });
+}
+
 fn record_gitignore(scan: &mut Scan, dir: &Path) {
     let path = dir.join(".gitignore");
     if let Some(stamp) = stamp(&path) {
@@ -549,13 +573,16 @@ struct Entry {
 
 struct FolderState {
     entries: BTreeMap<RelPath, Entry>,
-    #[allow(dead_code)]
+    /// Each side as walked, before `fill_missing`: the baseline a wake compares stamps with.
     scan_old: Scan,
-    #[allow(dead_code)]
     scan_new: Scan,
+    /// Canonical targets of symlinked files on either side.
+    link_targets: Vec<PathBuf>,
     other_files: usize,
     /// Banner text while the page shows a comparison that can no longer be refreshed.
     frozen: Option<String>,
+    /// The last walk failed, so only a further change to a folder is worth another walk.
+    walk_failed: bool,
     /// The last assembled page: the initial one, then each published one.
     page: String,
     reported: bool,
@@ -578,6 +605,8 @@ struct Shared {
     identical_note: Option<String>,
     nested_note: Option<String>,
     state: Mutex<FolderState>,
+    #[cfg(test)]
+    scans: AtomicUsize,
     #[cfg(test)]
     diffs: AtomicUsize,
     #[cfg(test)]
@@ -613,8 +642,10 @@ impl FolderDiff {
             entries: BTreeMap::new(),
             scan_old: Scan::default(),
             scan_new: Scan::default(),
+            link_targets: Vec::new(),
             other_files: 0,
             frozen: None,
+            walk_failed: false,
             page: String::new(),
             reported: false,
         };
@@ -627,12 +658,15 @@ impl FolderDiff {
             nested_note,
             state: Mutex::new(state),
             #[cfg(test)]
+            scans: AtomicUsize::new(0),
+            #[cfg(test)]
             diffs: AtomicUsize::new(0),
             #[cfg(test)]
             jobs: AtomicUsize::new(0),
         };
-        let (old_scan, new_scan) = shared.scan_sides()?;
-        shared.update_entries(old_scan, new_scan);
+        let walks = shared.scan_sides()?;
+        let filled = shared.fill(&walks)?;
+        shared.update_entries(walks, filled);
         {
             let mut state = shared.lock();
             state.page = shared.assemble(&state);
@@ -684,6 +718,46 @@ impl FolderDiff {
     pub(crate) fn page(&self) -> String {
         self.shared.lock().page.clone()
     }
+
+    /// What a watcher must cover: each disk root (canonical, with its label, and
+    /// none inside another), then the folders of linked files outside both roots.
+    pub(crate) fn watch_paths(&self) -> (Vec<(PathBuf, String)>, Vec<PathBuf>) {
+        let mut roots: Vec<(PathBuf, String)> = Vec::new();
+        for (side, label) in [
+            (&self.shared.old, &self.shared.labels[0]),
+            (&self.shared.new, &self.shared.labels[1]),
+        ] {
+            if let FolderSide::Disk { root, .. } = side {
+                let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+                roots.push((root, label.clone()));
+            }
+        }
+        let outer: Vec<PathBuf> = roots.iter().map(|(root, _)| root.clone()).collect();
+        roots.retain(|(root, _)| {
+            !outer
+                .iter()
+                .any(|other| other != root && root.starts_with(other))
+        });
+        let dirs: BTreeSet<PathBuf> = self
+            .shared
+            .lock()
+            .link_targets
+            .iter()
+            .filter(|target| !outer.iter().any(|root| target.starts_with(root)))
+            .filter_map(|target| target.parent().map(Path::to_path_buf))
+            .collect();
+        (roots, dirs.into_iter().collect())
+    }
+
+    /// Folder walks and diffs so far, to check that wakes with no change cost neither.
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.shared.scans.load(AtomicOrdering::SeqCst),
+            self.shared.diffs.load(AtomicOrdering::SeqCst),
+            self.shared.jobs.load(AtomicOrdering::SeqCst),
+        )
+    }
 }
 
 impl Shared {
@@ -691,8 +765,20 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Walks one side. Listing a folder wakes the watcher, so a wake walks only when a stamp moved.
+    fn walk(&self, side: &FolderSide) -> anyhow::Result<Scan> {
+        #[cfg(test)]
+        self.scans.fetch_add(1, AtomicOrdering::SeqCst);
+        side.scan()
+    }
+
     fn scan_sides(&self) -> anyhow::Result<(Scan, Scan)> {
-        let (mut old, mut new) = (self.old.scan()?, self.new.scan()?);
+        Ok((self.walk(&self.old)?, self.walk(&self.new)?))
+    }
+
+    /// Both walks with the files only the other side listed looked up; it only stats.
+    fn fill(&self, walks: &(Scan, Scan)) -> anyhow::Result<(Scan, Scan)> {
+        let (mut old, mut new) = walks.clone();
         if let (
             FolderSide::Disk {
                 root: old_root,
@@ -716,8 +802,49 @@ impl Shared {
         Ok((old, new))
     }
 
+    /// Re-walks only a side whose folders or `.gitignore` files changed, and re-stats the
+    /// rest. Returns whether it walked.
+    ///
+    /// notify reports birta's own reads and listings as events, so a wake that finds
+    /// no moved stamp must not open anything, or it would wake the watcher again.
+    fn refresh(&self, force: bool) -> anyhow::Result<bool> {
+        let mut walks = {
+            let state = self.lock();
+            (state.scan_old.clone(), state.scan_new.clone())
+        };
+        let mut walked = false;
+        for (side, walk) in [(&self.old, &mut walks.0), (&self.new, &mut walks.1)] {
+            // A file created or removed moves its folder's stamp, and so does a new folder
+            if force
+                || walk
+                    .dirs
+                    .iter()
+                    .any(|(dir, then)| stamp(dir) != Some(*then))
+            {
+                *walk = self.walk(side)?;
+                walked = true;
+            } else {
+                restat(side, walk);
+            }
+        }
+        let filled = self.fill(&walks)?;
+        if walked || self.entries_differ(&filled) {
+            self.update_entries(walks, filled);
+        }
+        Ok(walked)
+    }
+
+    fn entries_differ(&self, (old, new): &(Scan, Scan)) -> bool {
+        let state = self.lock();
+        let listed: BTreeSet<&RelPath> = old.files.keys().chain(new.files.keys()).collect();
+        listed.len() != state.entries.len()
+            || state.entries.iter().any(|(rel, e)| {
+                (e.old, e.new) != (old.files.get(rel).copied(), new.files.get(rel).copied())
+            })
+    }
+
     /// Replaces the entries with those of a new scan, re-reading only files whose stamps moved.
-    fn update_entries(&self, old: Scan, new: Scan) {
+    fn update_entries(&self, walks: (Scan, Scan), (old, new): (Scan, Scan)) {
         let previous: BTreeMap<RelPath, (Status, Option<Stamp>, Option<Stamp>)> = self
             .lock()
             .entries
@@ -768,8 +895,12 @@ impl Shared {
             })
             .collect();
         state.other_files = old.other_files.max(new.other_files);
-        state.scan_old = old;
-        state.scan_new = new;
+        state.link_targets = old
+            .link_targets
+            .into_iter()
+            .chain(new.link_targets)
+            .collect();
+        (state.scan_old, state.scan_new) = walks;
     }
 
     fn run(
@@ -778,6 +909,8 @@ impl Shared {
         mut syntax: (Option<SyntaxTheme>, SyntaxId),
         publish: &dyn Fn(String),
     ) {
+        // The first job walks both sides again, to catch edits made since `open`
+        let mut walk = true;
         while let Ok(first) = inbox.recv() {
             let mut rescan = false;
             for job in std::iter::once(first).chain(inbox.try_iter()) {
@@ -786,7 +919,8 @@ impl Shared {
                     Job::Theme(theme, id) => syntax = (theme, id),
                 }
             }
-            self.run_job(rescan, (syntax.0.as_ref(), &syntax.1), publish);
+            self.run_job(rescan, walk, (syntax.0.as_ref(), &syntax.1), publish);
+            walk = false;
             #[cfg(test)]
             self.jobs.fetch_add(1, AtomicOrdering::SeqCst);
         }
@@ -795,22 +929,35 @@ impl Shared {
     fn run_job(
         &self,
         rescan: bool,
+        walk: bool,
         syntax: (Option<&SyntaxTheme>, &SyntaxId),
         publish: &dyn Fn(String),
     ) {
         if self.freeze_if_vanished(publish) {
             return;
         }
-        // A frozen page is out of date whatever the job, and only a scan can tell
-        let rescan = rescan || self.lock().frozen.is_some();
-        if rescan {
-            match self.scan_sides() {
-                Ok((old, new)) => {
-                    self.update_entries(old, new);
-                    self.lock().frozen = None;
+        let (frozen, walk_failed) = {
+            let state = self.lock();
+            (state.frozen.is_some(), state.walk_failed)
+        };
+        // A page frozen on a vanished root is out of date whatever the job; only a walk can tell
+        let walk = walk || (frozen && !walk_failed);
+        if rescan || walk {
+            match self.refresh(walk) {
+                Ok(true) => {
+                    let mut state = self.lock();
+                    state.frozen = None;
+                    state.walk_failed = false;
                 }
+                Ok(false) => {}
                 Err(e) => {
-                    self.lock().frozen = Some(format!("{e:#}"));
+                    let mut state = self.lock();
+                    state.frozen = Some(format!("{e:#}"));
+                    state.walk_failed = true;
+                    // Retrying at once would list the folders again, and that wakes the watcher
+                    restamp_dirs(&mut state.scan_old);
+                    restamp_dirs(&mut state.scan_new);
+                    drop(state);
                     self.publish_if_changed(publish);
                     return;
                 }

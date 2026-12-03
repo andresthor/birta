@@ -107,6 +107,19 @@ async fn keep_alive_survives_in_diff_mode() {
     assert!(!exited_within(&mut server, PAST_GRACE));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_alive_survives_in_folder_diff_mode() {
+    let dir = fixture();
+    for (side, text) in [("old", "# A\n"), ("new", "# A, edited\n")] {
+        std::fs::create_dir(dir.path().join(side)).unwrap();
+        std::fs::write(dir.path().join(side).join("a.md"), text).unwrap();
+    }
+    let mut server = spawn(dir.path(), &["--keep-alive", "--diff", "old", "new"]);
+    open_and_close_tab(server.port).await;
+    assert!(!exited_within(&mut server, PAST_GRACE));
+    assert_eq!(get_health(server.port).await, "ok");
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_stops_cleanly() {

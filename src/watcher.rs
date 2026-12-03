@@ -6,8 +6,9 @@ use std::time::{Duration, SystemTime};
 use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
 use tokio::sync::broadcast;
 
+use crate::diff_tree::Job;
 use crate::render;
-use crate::server::{AppState, ContentUpdate};
+use crate::server::{AppState, ContentUpdate, DiffSource};
 
 /// When a file last changed, and its length.
 ///
@@ -219,6 +220,46 @@ pub(crate) fn watch_diff(
             .watch(dir, notify::RecursiveMode::NonRecursive)
         {
             eprintln!("birta: warning: watching {} failed: {e}", dir.display());
+        }
+    }
+
+    Ok(debouncer)
+}
+
+/// Watch both folders of a folder diff, and ask its worker to check them after each batch.
+///
+/// The worker decides from stamps what changed. notify reports birta's own reads,
+/// so the callback reads nothing and every wake that finds no change costs only `stat`s.
+pub(crate) fn watch_folder_diff(
+    state: Arc<AppState>,
+) -> anyhow::Result<notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>> {
+    let Some(DiffSource::Folders(folder)) = &state.diff else {
+        anyhow::bail!("not a folder diff");
+    };
+    let (roots, link_dirs) = folder.watch_paths();
+    let wake = Arc::clone(&state);
+
+    let mut debouncer = new_debouncer(
+        Duration::from_millis(200),
+        // An error such as an inotify queue overflow may hide a change, so it wakes the worker too
+        move |_: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
+            if let Some(DiffSource::Folders(folder)) = &wake.diff {
+                folder.request(Job::Rescan);
+            }
+        },
+    )?;
+
+    let watches = roots
+        .into_iter()
+        .map(|(root, label)| (root, label, notify::RecursiveMode::Recursive))
+        .chain(link_dirs.into_iter().map(|dir| {
+            let label = dir.display().to_string();
+            (dir, label, notify::RecursiveMode::NonRecursive)
+        }));
+    for (path, label, mode) in watches {
+        if let Err(e) = debouncer.watcher().watch(&path, mode) {
+            eprintln!("birta: warning: watching {label} failed: {e}");
+            eprintln!("birta: hint: on Linux, try increasing fs.inotify.max_user_watches");
         }
     }
 

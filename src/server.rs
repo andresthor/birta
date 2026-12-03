@@ -115,7 +115,7 @@ impl DiffSource {
         }
     }
 
-    /// The files to watch; a folder diff watches none yet.
+    /// The files a file diff watches; a folder diff has its own watcher.
     pub(crate) fn files(&self) -> Vec<PathBuf> {
         match self {
             DiffSource::Files(diff) => diff.files(),
@@ -488,6 +488,19 @@ async fn serve_diff(
     listener: TcpListener,
     opts: ServerOptions,
 ) -> anyhow::Result<()> {
+    let (state, _debouncer) = diff_state(source, opts)?;
+    let app = router(state.clone());
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(state))
+        .await?;
+
+    Ok(())
+}
+
+type Watcher = notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>;
+
+/// The state for serving `source`, with its render worker and file watcher running.
+fn diff_state(source: DiffSource, opts: ServerOptions) -> anyhow::Result<(Arc<AppState>, Watcher)> {
     let syntax = opts.theme.active_data().syntax.clone();
     let syntax_id = SyntaxId::of(&opts.theme);
     let content_html = source.initial_html(syntax.as_ref())?;
@@ -531,20 +544,18 @@ async fn serve_diff(
         last_request: AtomicU64::new(now_secs()),
     });
 
-    let _debouncer = match &state.diff {
+    let debouncer = match &state.diff {
         Some(DiffSource::Folders(folder)) => {
             folder.start(syntax, syntax_id, publish_to(&state))?;
-            None
+            let debouncer = watcher::watch_folder_diff(Arc::clone(&state))?;
+            // Edits made between the first scan and the watch would otherwise wait for the next one
+            folder.request(Job::Rescan);
+            debouncer
         }
-        _ => Some(watcher::watch_diff(tx, Arc::clone(&state))?),
+        _ => watcher::watch_diff(tx, Arc::clone(&state))?,
     };
 
-    let app = router(state.clone());
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(state))
-        .await?;
-
-    Ok(())
+    Ok((state, debouncer))
 }
 
 /// Publishes a folder diff's pages to every client. It runs on the render
@@ -1531,5 +1542,91 @@ mod tests {
             htmls.push(msg["html"].as_str().unwrap_or_default().to_string());
         }
         assert_eq!(htmls, ["<p>hello</p>", "<p>published</p>"]);
+    }
+
+    fn server_options() -> ServerOptions {
+        ServerOptions {
+            port: 0,
+            no_open: true,
+            custom_css: None,
+            font_css: None,
+            theme: github_theme(),
+            enable_swap: false,
+            enable_toggle: true,
+            show_header: true,
+            reading_mode: false,
+            raw_mode: false,
+            features: Features::CLI,
+            keybindings_json: "{}".to_string(),
+            variant_explicit: false,
+            keep_alive: false,
+        }
+    }
+
+    /// Fifty markdown files in five nested folders, each one different on the two sides.
+    fn nested_tree(root: &std::path::Path, version: &str) {
+        let mut dir = root.to_path_buf();
+        for depth in 0..5 {
+            dir.push(format!("level{depth}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..10 {
+                let text = format!("# Note {depth}.{i}\n\n{version} text\n");
+                std::fs::write(dir.join(format!("note{i}.md")), text).unwrap();
+            }
+        }
+    }
+
+    fn read_everything(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                read_everything(&path);
+            } else {
+                std::fs::read(&path).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reading_a_folder_diff_walks_and_diffs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        nested_tree(&old, "old");
+        nested_tree(&new, "new");
+        let spec = DiffSpec::from_args(&[old.clone(), new.clone()]).unwrap();
+        let source = DiffSource::open(spec, Layout::Auto).unwrap();
+        let (state, _watcher) = diff_state(source, server_options()).unwrap();
+        let Some(DiffSource::Folders(folder)) = &state.diff else {
+            panic!("not a folder diff");
+        };
+
+        // Settled: every card rendered, and the wakes from those reads have run their jobs
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let mut last = folder.counts();
+        loop {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            let now = folder.counts();
+            if now == last && !folder.page().contains("data-pending") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "never settled: walks, diffs and jobs still at {now:?}"
+            );
+            last = now;
+        }
+        assert_eq!(last.1, 50, "one diff per file");
+
+        let mut updates = state.tx.subscribe();
+        read_everything(&old);
+        read_everything(&new);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let (scans, diffs, jobs) = folder.counts();
+        // inotify reports reads and listings, so the reads above did wake the worker
+        assert!(jobs > last.2, "the reads woke nothing");
+        assert!(scans - last.0 <= 2, "{} walks", scans - last.0);
+        assert_eq!(diffs, last.1, "a read re-rendered a card");
+        assert!(updates.try_recv().is_err(), "a read sent an update");
     }
 }

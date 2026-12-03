@@ -194,7 +194,8 @@ birta --diff /dev/null docs/   # an empty side: every file shows as added
 - Symlinked folders are not followed. A symlinked markdown file is read only when it links to a markdown file, which may be outside the folder, as on `git difftool -d`'s working-tree side. A link to any other file shows as unreadable.
 - A file that is hidden or ignored on one side only is still compared, so it does not show as added or removed.
 - Renames are not detected: a moved file shows as removed and added.
-- Both sides must be folders, or both files. A folder diff does not reload live; run birta again to see new edits.
+- Both sides must be folders, or both files.
+- The page reloads live: a file added, removed or edited on either side updates its card, and the rest stay as they are. Edits behind `git difftool -d`'s symlinks count too. If a folder is deleted, the page keeps the last comparison and says so.
 
 | Limit | Value | Over the limit |
 |---|---|---|
