@@ -1883,6 +1883,57 @@ mod tests {
         edit_reaches_the_page(&state, &mut ws, &old.join("level0/note0.md")).await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_root_regenerated_then_moved_aside_and_deleted_is_still_watched() {
+        let (dir, old, new) = two_trees();
+        let (state, _watcher, _) = settled_folder_diff(&old, &new).await;
+        let mut ws = connect(&state).await;
+
+        // Deleting a tree leaves notify stale watches under the root's name
+        std::fs::remove_dir_all(&old).unwrap();
+        next_page(&mut ws, |page| page.contains("birta-files-banner")).await;
+        nested_tree(&old, "back");
+        std::fs::write(old.join("returned.md"), "# Returned\n").unwrap();
+        next_page(&mut ws, |page| {
+            page.contains("returned.md") && !page.contains("birta-files-banner")
+        })
+        .await;
+        settle(&state).await;
+
+        let aside = dir.path().join("old.bak");
+        std::fs::rename(&old, &aside).unwrap();
+        nested_tree(&old, "again");
+        std::fs::write(old.join("again.md"), "# Again\n").unwrap();
+        next_page(&mut ws, |page| page.contains("again.md")).await;
+        settle(&state).await;
+        std::fs::remove_dir_all(&aside).unwrap();
+        settle(&state).await;
+        let mut level = old.clone();
+        for depth in 0..5 {
+            level.push(format!("level{depth}"));
+            edit_reaches_the_page(&state, &mut ws, &level.join(format!("note{depth}.md"))).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_root_renamed_away_and_back_again_and_again_settles() {
+        let (dir, old, new) = two_trees();
+        let (state, _watcher, _) = settled_folder_diff(&old, &new).await;
+        let mut ws = connect(&state).await;
+
+        let aside = dir.path().join("aside");
+        for _ in 0..3 {
+            std::fs::rename(&old, &aside).unwrap();
+            std::fs::rename(&aside, &old).unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        // Were re-watching a root to mark it again, the worker would never go idle
+        let settled = settle(&state).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(folder(&state).counts(), settled, "the worker kept waking");
+        edit_reaches_the_page(&state, &mut ws, &old.join("level0/note0.md")).await;
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_root_renamed_back_beside_a_linked_file_is_watched_again() {

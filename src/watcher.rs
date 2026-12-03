@@ -242,16 +242,7 @@ pub(crate) fn watch_folder_diff(state: Arc<AppState>) -> anyhow::Result<FolderWa
         anyhow::bail!("not a folder diff");
     };
     let paths = folder.watch_paths();
-    let wake = Arc::clone(&state);
-    let roots: Debouncer<Lossless<AllEvents>> = new_debouncer_opt(
-        debouncer_config(),
-        // An error, such as an inotify queue overflow, may hide a change, so it wakes the worker too
-        move |_: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
-            if let Some(DiffSource::Folders(folder)) = &wake.diff {
-                folder.request(Job::Rescan);
-            }
-        },
-    )?;
+    let roots = watch_roots(Arc::clone(&state))?;
     let marked = Arc::new(Mutex::new(HashSet::new()));
     let parents = watch_root_names(
         Arc::clone(&state),
@@ -259,6 +250,7 @@ pub(crate) fn watch_folder_diff(state: Arc<AppState>) -> anyhow::Result<FolderWa
         Arc::clone(&marked),
     )?;
     let watches = Arc::new(Mutex::new(FolderWatches {
+        state: Arc::clone(&state),
         roots,
         parents,
         tried: HashMap::new(),
@@ -275,6 +267,23 @@ pub(crate) fn watch_folder_diff(state: Arc<AppState>) -> anyhow::Result<FolderWa
             .is_some_and(|watches| lock(&watches).sync(paths))
     }));
     Ok(FolderWatcher { _watches: watches })
+}
+
+/// A watcher, with nothing watched yet, that wakes the worker after each batch.
+///
+/// Its callback only sends a job, so dropping it under any lock is safe: neither the
+/// debouncer nor notify joins its thread on drop.
+fn watch_roots(state: Arc<AppState>) -> anyhow::Result<Debouncer<Lossless<AllEvents>>> {
+    let roots = new_debouncer_opt(
+        debouncer_config(),
+        // An error, such as an inotify queue overflow, may hide a change, so it wakes the worker too
+        move |_: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
+            if let Some(DiffSource::Folders(folder)) = &state.diff {
+                folder.request(Job::Rescan);
+            }
+        },
+    )?;
+    Ok(roots)
 }
 
 fn debouncer_config() -> notify_debouncer_mini::Config {
@@ -405,6 +414,8 @@ enum Role {
 }
 
 struct FolderWatches {
+    /// For building a fresh root watcher; the state reaches these watches only by a Weak.
+    state: Arc<AppState>,
     /// Each root, recursively, and each link folder.
     roots: Debouncer<Lossless<AllEvents>>,
     /// The folders that hold the roots.
@@ -414,8 +425,8 @@ struct FolderWatches {
     /// Paths whose watch failed other than on the watch limit. A link or parent is retried at
     /// each sync; a root, whose watch lists folders, only once a root is marked.
     failed: HashSet<(PathBuf, Role)>,
-    /// Roots whose name changed in their parent; each is watched afresh, even if it looks the same,
-    /// as the root watcher may have dropped its watch, or kept a moved tree's under that name.
+    /// Roots whose name changed in their parent. Any mark rebuilds the root watcher, even if the
+    /// root looks the same, as it may have dropped its watch, or kept a moved tree's under that name.
     marked: Arc<Mutex<HashSet<PathBuf>>>,
     warned: HashSet<PathBuf>,
 }
@@ -429,12 +440,17 @@ impl FolderWatches {
     /// it added a watch. A root is retried only once it is replaced or a root is marked, since
     /// adding a recursive watch lists folders, and that wakes the worker again.
     fn sync(&mut self, (roots, link_dirs): &WatchPaths) -> bool {
-        let marked: Vec<PathBuf> = lock(&self.marked).drain().collect();
-        let any_marked = !marked.is_empty();
-        for root in marked {
-            // notify still files the watches of a tree moved away under the name it had
-            let _ = self.roots.watcher().unwatch(&root);
-            self.tried.remove(&(root, Role::Root));
+        let any_marked = !std::mem::take(&mut *lock(&self.marked)).is_empty();
+        // notify files stale and moved-away watches under a root's names, and its unwatch stops
+        // at the first stale one, so only a fresh inotify instance forgets them all
+        if any_marked {
+            match watch_roots(Arc::clone(&self.state)) {
+                Ok(fresh) => {
+                    self.roots = fresh;
+                    self.tried.retain(|(_, role), _| *role == Role::Parent);
+                }
+                Err(e) => eprintln!("birta: warning: restarting the folder watcher failed: {e}"),
+            }
         }
         // A single watch opens nothing, so a failed one can be retried without waking anything
         for key in &self.failed {
