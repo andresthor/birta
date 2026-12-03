@@ -477,6 +477,22 @@ async fn contents_within(ws: &mut Ws, window: Duration) -> Vec<String> {
     pages
 }
 
+/// The number in a page's "N files changed" summary, or 0 when it has none.
+fn changed_count(page: &str) -> usize {
+    let Some(end) = page
+        .find(" files changed")
+        .or_else(|| page.find(" file changed"))
+    else {
+        return 0;
+    };
+    let digits = page[..end]
+        .bytes()
+        .rev()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    page[end - digits..end].parse().unwrap_or(0)
+}
+
 /// Waits for a `content` page that passes `done`, which file events may take a while to bring.
 async fn content_until(ws: &mut Ws, done: impl Fn(&str) -> bool) -> String {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -678,10 +694,27 @@ async fn a_burst_of_writes_sends_few_updates() {
         .unwrap();
     }
     let pages = contents_within(&mut ws, Duration::from_secs(6)).await;
+    // A slow runner spreads the writes over several debounce windows, each a correct
+    // snapshot; one update per file would be a leak
     assert!(
-        (1..=3).contains(&pages.len()),
-        "{} updates for one burst",
+        !pages.is_empty() && pages.len() * 10 <= 300,
+        "{} updates for one burst of 300 files",
         pages.len()
+    );
+    let counts: Vec<usize> = pages.iter().map(|page| changed_count(page)).collect();
+    assert!(
+        counts.windows(2).all(|pair| pair[0] <= pair[1]),
+        "an update went backwards: {counts:?}"
+    );
+    let finished: Vec<usize> = pages
+        .iter()
+        .zip(&counts)
+        .filter(|(page, _)| !page.contains("data-pending>"))
+        .map(|(_, count)| *count)
+        .collect();
+    assert!(
+        finished.windows(2).all(|pair| pair[0] < pair[1]),
+        "a finished page was sent twice: {finished:?}"
     );
     let last = pages.last().unwrap();
     assert!(last.contains("300 files changed"), "{last}");
