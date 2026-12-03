@@ -477,6 +477,47 @@ async fn contents_within(ws: &mut Ws, window: Duration) -> Vec<String> {
     pages
 }
 
+/// The number in a page's "N files changed" summary, or 0 when it has none.
+fn changed_count(page: &str) -> usize {
+    let Some(end) = page
+        .find(" files changed")
+        .or_else(|| page.find(" file changed"))
+    else {
+        return 0;
+    };
+    let digits = page[..end]
+        .bytes()
+        .rev()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    page[end - digits..end].parse().unwrap_or(0)
+}
+
+/// Every `content` page up to and including the first that passes `done`.
+async fn contents_until(ws: &mut Ws, done: impl Fn(&str) -> bool) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut pages = Vec::new();
+    loop {
+        let msg = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .unwrap_or_else(|_| panic!("no finished page after {} pages", pages.len()))
+            .expect("stream ended")
+            .expect("ws error");
+        let Message::Text(text) = msg else {
+            continue;
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        if parsed["type"] == "content" {
+            let page = parsed["html"].as_str().unwrap().to_string();
+            let finished = done(&page);
+            pages.push(page);
+            if finished {
+                return pages;
+            }
+        }
+    }
+}
+
 /// Waits for a `content` page that passes `done`, which file events may take a while to bring.
 async fn content_until(ws: &mut Ws, done: impl Fn(&str) -> bool) -> String {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -670,18 +711,47 @@ async fn a_burst_of_writes_sends_few_updates() {
     let (mut ws, greeting) = folder_ws(port).await;
     assert!(greeting.contains("No differences"), "{greeting}");
 
-    for i in 0..300 {
-        std::fs::write(
-            new.join(format!("note{i:03}.md")),
-            format!("# Note {i}\n\nedited\n"),
-        )
-        .unwrap();
-    }
-    let pages = contents_within(&mut ws, Duration::from_secs(6)).await;
+    let started = std::time::Instant::now();
+    // Off the runtime thread, which also runs the server and must keep draining pages
+    let writes = tokio::task::spawn_blocking({
+        let new = new.clone();
+        move || {
+            for i in 0..300 {
+                std::fs::write(
+                    new.join(format!("note{i:03}.md")),
+                    format!("# Note {i}\n\nedited\n"),
+                )
+                .unwrap();
+            }
+        }
+    });
+    let pages = contents_until(&mut ws, |page| {
+        page.contains("300 files changed") && !page.contains("data-pending")
+    })
+    .await;
+    let took = started.elapsed();
+    writes.await.unwrap();
+    // Pages follow the debounce windows and render seconds a burst spans, never its files
+    let allowed = took.as_millis() as usize / 50 + 5;
     assert!(
-        (1..=3).contains(&pages.len()),
-        "{} updates for one burst",
+        pages.len() <= allowed,
+        "{} updates in the {took:?} a burst took; at most {allowed} expected",
         pages.len()
+    );
+    let counts: Vec<usize> = pages.iter().map(|page| changed_count(page)).collect();
+    assert!(
+        counts.windows(2).all(|pair| pair[0] <= pair[1]),
+        "an update went backwards: {counts:?}"
+    );
+    let finished: Vec<usize> = pages
+        .iter()
+        .zip(&counts)
+        .filter(|(page, _)| !page.contains("data-pending"))
+        .map(|(_, count)| *count)
+        .collect();
+    assert!(
+        finished.windows(2).all(|pair| pair[0] < pair[1]),
+        "a finished page was sent twice: {finished:?}"
     );
     let last = pages.last().unwrap();
     assert!(last.contains("300 files changed"), "{last}");
