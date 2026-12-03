@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0](https://github.com/hugvit/birta/compare/v0.14.0...v0.15.0) - 2026-12-03
+
+### Added
+
+- reload folder diffs live
+- match GitHub's file header in folder diffs
+- serve folder diffs and patch them per file in the viewer
+- render folder diffs as file cards in a background worker
+- accept folders as --diff inputs and walk them
+
+### Fixed
+
+- rebuild the root watcher when a root is replaced
+- drop stale watches when a root is re-watched
+- re-watch a root that is replaced or renamed back
+- keep folder watches in step with the disk
+- close folder-diff races and read links only to markdown
+
+### Other
+
+- write the folder burst off the runtime and bound pages by time
+- bound the folder burst test on snapshots, not runner speed
+- *(e2e)* keep reader state across folder-diff live updates
+- document folder diffs and git difftool -d
+- *(e2e)* cover the folder diff page
+
 ## [0.14.0](https://github.com/hugvit/birta/compare/v0.12.0...v0.14.0) - 2026-12-01
 
 ### Added
