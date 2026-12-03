@@ -66,7 +66,9 @@ impl DiffSide {
         let path = match input {
             DiffInput::Path(path) => path,
             DiffInput::Revision { text, .. } => return Ok(DiffSide::Fixed(text.clone())),
-            DiffInput::Folder { .. } | DiffInput::EmptyFolder => {
+            DiffInput::Folder { .. }
+            | DiffInput::EmptyFolder
+            | DiffInput::RevisionFolder { .. } => {
                 anyhow::bail!("{}", mixed_kinds(&input.name(), &other.name()))
             }
         };
@@ -1650,6 +1652,53 @@ mod tests {
         assert!(scans - last.0 <= 2, "{} walks", scans - last.0);
         assert_eq!(diffs, last.1, "a read re-rendered a card");
         assert!(updates.try_recv().is_err(), "a read sent an update");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_at_a_revision_is_not_watched_and_reads_wake_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        nested_tree(&docs, "old");
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "one"]);
+        nested_tree(&docs, "new");
+        let old = std::path::PathBuf::from(format!("HEAD:{}", docs.display()));
+        let (state, _watcher, last) = settled_folder_diff(&old, &docs).await;
+        assert_eq!(last.1, 50, "one diff per file");
+        let (roots, links) = folder(&state).watch_paths();
+        let roots: Vec<_> = roots.into_iter().map(|(root, _)| root).collect();
+        assert_eq!(roots, [docs.canonicalize().unwrap()]);
+        assert!(links.is_empty());
+
+        let mut updates = state.tx.subscribe();
+        read_everything(&docs);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (scans, diffs, _) = folder(&state).counts();
+        assert!(scans - last.0 <= 2, "{} walks", scans - last.0);
+        assert_eq!(diffs, last.1, "a read re-rendered a card");
+        assert!(updates.try_recv().is_err(), "a read sent an update");
+
+        std::fs::write(docs.join("level0/note0.md"), "# Edited\n").unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while folder(&state).counts().1 == diffs {
+            assert!(std::time::Instant::now() < until, "an edit was not seen");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(folder(&state).counts().1, diffs + 1, "one edit, one diff");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -825,3 +825,105 @@ async fn un_ignoring_a_folder_shows_its_files() {
     })
     .await;
 }
+
+/// Runs git in `dir` with no user or system config.
+fn git_in(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// A repo whose `docs/guide.md` changed in its last commit; `docs/same.md` did not.
+fn docs_repo() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = dir.path().join("docs");
+    tree(
+        &docs,
+        &[
+            ("guide.md", "# Guide\n\nstep one\n"),
+            ("same.md", "# Same\n"),
+            ("sub/deep.md", "# Deep\n"),
+        ],
+    );
+    git_in(dir.path(), &["init", "-q"]);
+    git_in(dir.path(), &["add", "."]);
+    git_in(dir.path(), &["commit", "-qm", "one"]);
+    std::fs::write(docs.join("guide.md"), "# Guide\n\nstep two\n").unwrap();
+    git_in(dir.path(), &["commit", "-qam", "two"]);
+    (dir, docs)
+}
+
+async fn start_spec_server(args: &[PathBuf]) -> u16 {
+    let spec = birta::diff_input::DiffSpec::from_args(args).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        birta::server::start_diff(spec, birta_core::diff::Layout::Auto, listener, options())
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    port
+}
+
+#[tokio::test]
+async fn a_folder_at_a_revision_stays_fixed_while_the_folder_reloads() {
+    let (_repo, docs) = docs_repo();
+    let old = PathBuf::from(format!("HEAD~1:{}", docs.display()));
+    let port = start_spec_server(&[old, docs.clone()]).await;
+
+    let page = get(port, "/").await;
+    assert!(page.contains("var FOLDER_DIFF = true;"));
+    let label = format!("HEAD~1:{}", docs.display());
+    assert!(page.contains(&format!("<title>{label} \u{2194} docs — birta</title>")));
+    let (mut ws, greeting) = folder_ws(port).await;
+    assert_eq!(cards(&greeting).len(), 1, "{greeting}");
+    assert_eq!(status_of(&greeting, "guide.md").as_deref(), Some("changed"));
+    assert!(
+        greeting.contains("one") && greeting.contains("two"),
+        "{greeting}"
+    );
+
+    std::fs::write(docs.join("sub/deep.md"), "# Deeper\n").unwrap();
+    let page = content_until(&mut ws, |page| {
+        status_of(page, "sub/deep.md").as_deref() == Some("changed")
+            && !page.contains("data-pending")
+    })
+    .await;
+    assert_eq!(cards(&page)["guide.md"], cards(&greeting)["guide.md"]);
+
+    std::fs::write(docs.join("sub/deep.md"), "# Deep\n").unwrap();
+    content_until(&mut ws, |page| status_of(page, "sub/deep.md").is_none()).await;
+}
+
+#[tokio::test]
+async fn one_folder_against_head_shows_untracked_files_and_leaves_ignored_ones_out() {
+    let (repo, docs) = docs_repo();
+    git_in(repo.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+    tree(
+        &docs,
+        &[
+            (".gitignore", "same.md\nscratch.md\n"),
+            ("scratch.md", "# Scratch\n"),
+            ("new.md", "# New\n"),
+        ],
+    );
+    let port = start_spec_server(std::slice::from_ref(&docs)).await;
+
+    let page = rendered_page(port).await;
+    let cards = cards(&page);
+    assert_eq!(
+        cards.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["new.md"],
+        "{page}"
+    );
+    assert_eq!(status_of(&page, "new.md").as_deref(), Some("added"));
+    assert!(page.contains(&format!("HEAD:{}", docs.display())), "{page}");
+}
