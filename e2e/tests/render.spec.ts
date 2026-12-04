@@ -1,4 +1,13 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, Page } from "@playwright/test";
+import * as fs from "fs";
+import * as path from "path";
+
+// The toggle only sends while the websocket is open, so a click before then is dropped
+async function waitForLiveConnection(page: Page): Promise<void> {
+  await page.waitForFunction(
+    () => (window as any).currentWs?.readyState === WebSocket.OPEN
+  );
+}
 
 test("page loads with correct title", async ({ page }) => {
   await page.goto("/");
@@ -43,24 +52,25 @@ test("renders blockquote", async ({ page }) => {
 
 test("shows filename in header", async ({ page }) => {
   await page.goto("/");
-  await expect(page.locator("#filename")).toHaveText("test.md");
+  await expect(page.locator(".file-header-name")).toHaveText("test.md");
 });
 
 test("theme toggle switches between light and dark", async ({ page }) => {
   await page.goto("/");
+  await waitForLiveConnection(page);
   const html = page.locator("html");
   const toggleBtn = page.locator("#theme-toggle");
 
-  // Click to set an explicit theme
-  await toggleBtn.click();
-  const firstTheme = await html.getAttribute("data-theme");
-  expect(firstTheme).toBeTruthy();
+  const initial = await html.getAttribute("data-theme");
+  expect(initial === "light" || initial === "dark").toBeTruthy();
+  const other = initial === "dark" ? "light" : "dark";
 
-  // Click again to switch
+  // The variant changes only after the server's theme_update round trip
   await toggleBtn.click();
-  const secondTheme = await html.getAttribute("data-theme");
-  expect(secondTheme).toBeTruthy();
-  expect(secondTheme).not.toBe(firstTheme);
+  await expect(html).toHaveAttribute("data-theme", other);
+
+  await toggleBtn.click();
+  await expect(html).toHaveAttribute("data-theme", initial!);
 });
 
 test("health endpoint returns ok", async ({ request }) => {
@@ -76,6 +86,18 @@ test("markdown body has correct class", async ({ page }) => {
 });
 
 test.describe("visual regression", () => {
+  // Font rendering differs per OS, so each platform needs its own committed baselines
+  test.beforeEach(({}, testInfo) => {
+    const baseline = testInfo.snapshotPath("markdown-body-light.png", {
+      kind: "screenshot",
+    });
+    const updating = ["all", "changed"].includes(testInfo.config.updateSnapshots);
+    test.skip(
+      !updating && !fs.existsSync(baseline),
+      `no ${process.platform} baseline committed (${path.basename(baseline)})`
+    );
+  });
+
   test("light theme rendering", async ({ page }) => {
     await page.goto("/");
     await page.evaluate(() => {

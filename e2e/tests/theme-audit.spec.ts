@@ -12,8 +12,6 @@ function hexToRgb(hex: string): string {
   return `rgb(${r}, ${g}, ${b})`;
 }
 
-const TRANSPARENT = "rgba(0, 0, 0, 0)";
-
 async function getStyle(
   page: import("@playwright/test").Page,
   selector: string,
@@ -200,16 +198,17 @@ test.describe.serial("css audit: github dark", () => {
   });
 });
 
-// --- Catppuccin Mocha ---
+// --- Catppuccin (dark variant) ---
 
-test.describe.serial("css audit: catppuccin-mocha", () => {
+test.describe.serial("css audit: catppuccin dark", () => {
   let server: ChildProcess;
   const BASE = "http://127.0.0.1:3458";
 
   test.beforeAll(async () => {
     server = await startBirta(3458, "fixtures/theme-test.md", [
       "--theme",
-      "../assets/themes/catppuccin-mocha",
+      "catppuccin",
+      "--dark",
     ]);
   });
 
@@ -229,16 +228,16 @@ test.describe.serial("css audit: catppuccin-mocha", () => {
     expect(bg).toBe(hexToRgb("#181825"));
   });
 
-  test("header border is transparent", async ({ page }) => {
+  test("header border", async ({ page }) => {
     await page.goto(BASE);
     const border = await getStyle(page, ".header", "border-bottom-color");
-    expect(border).toBe(TRANSPARENT);
+    expect(border).toBe(hexToRgb("#45475a"));
   });
 
-  test("container border is transparent", async ({ page }) => {
+  test("container border", async ({ page }) => {
     await page.goto(BASE);
     const border = await getStyle(page, ".container", "border-top-color");
-    expect(border).toBe(TRANSPARENT);
+    expect(border).toBe(hexToRgb("#45475a"));
   });
 
   test("body text color", async ({ page }) => {
@@ -316,14 +315,14 @@ test.describe.serial("css audit: catppuccin-mocha", () => {
     expect(border).toBe(hexToRgb("#f38ba8"));
   });
 
-  test("alert border radius is 0px", async ({ page }) => {
+  test("alert border radius is 6px", async ({ page }) => {
     await page.goto(BASE);
     const radius = await getStyle(
       page,
       ".markdown-alert-note",
       "border-radius"
     );
-    expect(radius).toBe("0px");
+    expect(radius).toBe("6px");
   });
 
   test("data-birta-theme attribute is set", async ({ page }) => {
@@ -331,12 +330,18 @@ test.describe.serial("css audit: catppuccin-mocha", () => {
     const attr = await page
       .locator("html")
       .getAttribute("data-birta-theme");
-    expect(attr).toBe("catppuccin-mocha");
+    expect(attr).toBe("catppuccin");
   });
 
-  test("theme toggle is hidden", async ({ page }) => {
+  test("variant is dark", async ({ page }) => {
+    await page.goto(BASE);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  });
+
+  test("theme toggle is enabled", async ({ page }) => {
     await page.goto(BASE);
     const toggle = page.locator("#theme-toggle");
-    await expect(toggle).toBeHidden();
+    await expect(toggle).toBeVisible();
+    await expect(toggle).not.toHaveClass(/disabled/);
   });
 });

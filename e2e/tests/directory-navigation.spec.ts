@@ -53,27 +53,51 @@ async function getSyntaxColor(
   });
 }
 
-async function waitForThemeUpdate(
+// The page re-renders the content after the theme attributes change, so poll for it
+function hasInlineSyntaxStyle(): boolean {
+  const span = document.querySelector("pre code span");
+  return span ? span.hasAttribute("style") : false;
+}
+
+// Theme controls only send while the websocket is open, so a click before then is dropped
+async function waitForLiveConnection(
   page: import("@playwright/test").Page
 ): Promise<void> {
-  // Wait for the theme_update WS message to be processed.
-  // The theme_update replaces mdBody.innerHTML, so wait for a fresh render.
-  await page.waitForTimeout(1000);
+  await page.waitForFunction(
+    () => (window as any).currentWs?.readyState === WebSocket.OPEN
+  );
 }
 
 async function switchTheme(
   page: import("@playwright/test").Page,
   themeName: string
 ): Promise<void> {
-  await page.locator("#theme-select").selectOption(themeName);
-  await waitForThemeUpdate(page);
+  await waitForLiveConnection(page);
+  await page.locator("#theme-dropdown-btn").click();
+  await page
+    .locator(`#theme-dropdown-menu .theme-dropdown-item[data-theme="${themeName}"]`)
+    .click();
+  // The server's theme_update sets the active item; github is the native theme, with no attribute
+  await expect(page.locator("#theme-dropdown-label")).toHaveText(themeName);
+  const html = page.locator("html");
+  if (themeName === "github") {
+    await expect(html).not.toHaveAttribute("data-birta-theme");
+  } else {
+    await expect(html).toHaveAttribute("data-birta-theme", themeName);
+  }
 }
 
 async function toggleVariant(
   page: import("@playwright/test").Page
 ): Promise<void> {
+  await waitForLiveConnection(page);
+  const html = page.locator("html");
+  const before = await html.getAttribute("data-theme");
   await page.locator("#theme-toggle").click();
-  await waitForThemeUpdate(page);
+  await expect(html).toHaveAttribute(
+    "data-theme",
+    before === "dark" ? "light" : "dark"
+  );
 }
 
 async function navigateToLink(
@@ -151,8 +175,7 @@ test.describe.serial("directory navigation", () => {
     await toggleVariant(page);
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
 
-    const colorAfter = await getSyntaxColor(page);
-    expect(colorAfter).not.toBe(colorBefore);
+    await expect.poll(() => getSyntaxColor(page)).not.toBe(colorBefore);
   });
 
   // --- Group 3: External theme — persistence & current-page re-render ---
@@ -215,8 +238,7 @@ test.describe.serial("directory navigation", () => {
     const colorBefore = await getSyntaxColor(page);
     await toggleVariant(page);
 
-    const colorAfter = await getSyntaxColor(page);
-    expect(colorAfter).not.toBe(colorBefore);
+    await expect.poll(() => getSyntaxColor(page)).not.toBe(colorBefore);
     await expect(page.locator("h1")).toHaveText("Page One");
   });
 
@@ -239,11 +261,9 @@ test.describe.serial("directory navigation", () => {
     await expect(page.locator("h1")).toHaveText("Page One");
 
     // External themes use inline styles on syntax spans
-    const hasInlineStyle = await page.evaluate(() => {
-      const span = document.querySelector("pre code span");
-      return span ? span.hasAttribute("style") : false;
-    });
-    expect(hasInlineStyle).toBe(true);
+    await expect
+      .poll(() => page.evaluate(hasInlineSyntaxStyle))
+      .toBe(true);
   });
 
   test("external to native stays on current page", async ({ page }) => {
@@ -258,10 +278,8 @@ test.describe.serial("directory navigation", () => {
     await expect(page.locator("h1")).toHaveText("Page One");
 
     // Native theme uses CSS classes, no inline styles on syntax spans
-    const hasInlineStyle = await page.evaluate(() => {
-      const span = document.querySelector("pre code span");
-      return span ? span.hasAttribute("style") : false;
-    });
-    expect(hasInlineStyle).toBe(false);
+    await expect
+      .poll(() => page.evaluate(hasInlineSyntaxStyle))
+      .toBe(false);
   });
 });
