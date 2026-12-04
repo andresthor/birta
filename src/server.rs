@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -645,6 +645,7 @@ fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
         .route("/ws", get(ws_handler))
         .route("/scroll/{line}", post(scroll_handler))
+        // Guards only the routes above; add routes a foreign page could abuse there
         .route_layer(middleware::from_fn(reject_cross_origin))
         .route("/", get(index_handler))
         .route("/health", get(|| async { "ok" }))
@@ -664,10 +665,20 @@ fn router(state: Arc<AppState>) -> Router {
 /// send `Origin` on websocket upgrades and POSTs; other clients may omit it.
 async fn reject_cross_origin(request: Request, next: Next) -> Response {
     if same_origin(request.headers()) {
-        next.run(request).await
-    } else {
-        StatusCode::FORBIDDEN.into_response()
+        return next.run(request).await;
     }
+    // Once only: a hostile page could otherwise flood the log
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        let value = |name| request.headers().get(name).and_then(|v| v.to_str().ok());
+        eprintln!(
+            "birta: refused {} from Origin {:?} for Host {:?}; a proxy must pass Host through",
+            request.uri().path(),
+            value(header::ORIGIN),
+            value(header::HOST),
+        );
+    }
+    StatusCode::FORBIDDEN.into_response()
 }
 
 /// Whether `Origin`, when present, names the host the request was sent to.
