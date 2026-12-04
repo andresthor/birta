@@ -3,6 +3,7 @@ import { spawn, ChildProcess } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { birtaEnv } from "../birta-env";
 
 const PORT = 3471;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -15,7 +16,7 @@ async function startBirta(port: number, old: string, neu: string): Promise<Child
   const child = spawn(
     "cargo",
     ["run", "--", "--no-open", "--keep-alive", "--port", String(port), "--diff", old, neu],
-    { cwd, stdio: "pipe" }
+    { cwd, stdio: "pipe", env: birtaEnv() }
   );
   for (let i = 0; i < 240; i++) {
     try {

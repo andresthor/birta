@@ -3,6 +3,7 @@ import { execFileSync } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { birtaEnv } from "../birta-env";
 
 const FIXTURES = path.join(__dirname, "..", "fixtures");
 const COPY_FIXTURE = path.join(FIXTURES, "copy.md");
@@ -191,7 +192,7 @@ test.describe("copy markdown button", () => {
       execFileSync(
         "cargo",
         ["run", "-q", "--", "--static", "--no-open", "--out", out, COPY_FIXTURE],
-        { cwd: path.join(__dirname, ".."), stdio: "pipe" }
+        { cwd: path.join(__dirname, ".."), stdio: "pipe", env: birtaEnv() }
       );
       await captureClipboard(page);
       await page.goto("file://" + path.join(out, "copy.html"));

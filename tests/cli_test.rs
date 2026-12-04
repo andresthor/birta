@@ -1,10 +1,17 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
 
+/// `birta` with HOME at `home`, so the developer's own config and themes stay out
+fn birta(home: &std::path::Path) -> Command {
+    let mut cmd = Command::cargo_bin("birta").unwrap();
+    cmd.env("HOME", home);
+    cmd
+}
+
 #[test]
 fn nonexistent_file_exits_with_error() {
-    Command::cargo_bin("birta")
-        .unwrap()
+    let home = tempfile::tempdir().unwrap();
+    birta(home.path())
         .arg("nonexistent.md")
         .assert()
         .failure()
@@ -13,17 +20,14 @@ fn nonexistent_file_exits_with_error() {
 
 #[test]
 fn help_flag_exits_successfully() {
-    Command::cargo_bin("birta")
-        .unwrap()
-        .arg("--help")
-        .assert()
-        .success();
+    let home = tempfile::tempdir().unwrap();
+    birta(home.path()).arg("--help").assert().success();
 }
 
 #[test]
 fn version_flag_shows_version() {
-    Command::cargo_bin("birta")
-        .unwrap()
+    let home = tempfile::tempdir().unwrap();
+    birta(home.path())
         .arg("--version")
         .assert()
         .success()
@@ -32,8 +36,8 @@ fn version_flag_shows_version() {
 
 #[test]
 fn diff_needs_a_file() {
-    Command::cargo_bin("birta")
-        .unwrap()
+    let home = tempfile::tempdir().unwrap();
+    birta(home.path())
         .args(["--diff"])
         .assert()
         .failure()
@@ -45,8 +49,7 @@ fn diff_reports_a_missing_file() {
     let dir = tempfile::tempdir().unwrap();
     let new = dir.path().join("b.md");
     std::fs::write(&new, "# B\n").unwrap();
-    Command::cargo_bin("birta")
-        .unwrap()
+    birta(dir.path())
         .arg("--diff")
         .arg(dir.path().join("missing.md"))
         .arg(&new)
@@ -57,8 +60,8 @@ fn diff_reports_a_missing_file() {
 
 #[test]
 fn diff_rejects_a_third_file() {
-    Command::cargo_bin("birta")
-        .unwrap()
+    let home = tempfile::tempdir().unwrap();
+    birta(home.path())
         .args(["--diff", "a.md", "b.md", "file.md"])
         .assert()
         .failure()
@@ -67,8 +70,8 @@ fn diff_rejects_a_third_file() {
 
 #[test]
 fn diff_layout_requires_diff() {
-    Command::cargo_bin("birta")
-        .unwrap()
+    let home = tempfile::tempdir().unwrap();
+    birta(home.path())
         .args(["--diff-layout", "split", "file.md"])
         .assert()
         .failure()
@@ -77,8 +80,8 @@ fn diff_layout_requires_diff() {
 
 #[test]
 fn diff_rejects_a_second_diff_flag() {
-    Command::cargo_bin("birta")
-        .unwrap()
+    let home = tempfile::tempdir().unwrap();
+    birta(home.path())
         .args(["--diff", "a.md", "b.md", "--diff", "c.md", "d.md"])
         .assert()
         .failure()
@@ -91,8 +94,7 @@ fn diff_reports_an_unreadable_side_by_name() {
     let (bad, good) = (dir.path().join("bad.md"), dir.path().join("good.md"));
     std::fs::write(&bad, b"\xff\xfe not utf-8").unwrap();
     std::fs::write(&good, "# Good\n").unwrap();
-    Command::cargo_bin("birta")
-        .unwrap()
+    birta(dir.path())
         .args(["--no-open", "--diff"])
         .arg(&bad)
         .arg(&good)
@@ -134,12 +136,9 @@ fn git_repo() -> tempfile::TempDir {
 }
 
 /// Run `birta --no-open --diff ARGS` in `dir`, stopping it once it serves.
-/// HOME points at `dir` so a developer's own config can't change the port.
 fn diff_in(dir: &std::path::Path, args: &[&str]) -> assert_cmd::assert::Assert {
-    Command::cargo_bin("birta")
-        .unwrap()
+    birta(dir)
         .current_dir(dir)
-        .env("HOME", dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(["--no-open", "--port", "0", "--diff"])
         .args(args)
