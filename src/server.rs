@@ -1414,7 +1414,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_only_page_keeps_checkboxes_disabled() {
+    async fn page_sets_read_only_flag() {
         for (read_only, expected) in [
             (true, "var READ_ONLY = true;"),
             (false, "var READ_ONLY = false;"),

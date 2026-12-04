@@ -4,7 +4,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 
-const PORT = 3471;
+const PORT = 3473;
 const BASE = `http://127.0.0.1:${PORT}`;
 
 let proc: ChildProcess;
