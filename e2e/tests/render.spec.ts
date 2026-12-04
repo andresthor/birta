@@ -87,40 +87,29 @@ test("markdown body has correct class", async ({ page }) => {
 
 test.describe("visual regression", () => {
   // Font rendering differs per OS, so each platform needs its own committed baselines
-  test.beforeEach(({}, testInfo) => {
-    const baseline = testInfo.snapshotPath("markdown-body-light.png", {
-      kind: "screenshot",
-    });
+  function skipWithoutBaseline(name: string): void {
+    const testInfo = test.info();
+    const baseline = testInfo.snapshotPath(name, { kind: "screenshot" });
     const updating = ["all", "changed"].includes(testInfo.config.updateSnapshots);
     test.skip(
       !updating && !fs.existsSync(baseline),
       `no ${process.platform} baseline committed (${path.basename(baseline)})`
     );
-  });
+  }
 
-  test("light theme rendering", async ({ page }) => {
-    await page.goto("/");
-    await page.evaluate(() => {
-      document.documentElement.setAttribute("data-theme", "light");
-      document.getElementById("content")!.setAttribute("data-theme", "light");
-      document.querySelector<HTMLElement>(".header")!.style.display = "none";
+  for (const variant of ["light", "dark"] as const) {
+    test(`${variant} theme rendering`, async ({ page }) => {
+      const baseline = `markdown-body-${variant}.png`;
+      skipWithoutBaseline(baseline);
+      await page.goto("/");
+      await page.evaluate((v) => {
+        document.documentElement.setAttribute("data-theme", v);
+        document.getElementById("content")!.setAttribute("data-theme", v);
+        document.querySelector<HTMLElement>(".header")!.style.display = "none";
+      }, variant);
+      await expect(page.locator(".markdown-body")).toHaveScreenshot(baseline, {
+        maxDiffPixelRatio: 0.01,
+      });
     });
-    await expect(page.locator(".markdown-body")).toHaveScreenshot(
-      "markdown-body-light.png",
-      { maxDiffPixelRatio: 0.01 }
-    );
-  });
-
-  test("dark theme rendering", async ({ page }) => {
-    await page.goto("/");
-    await page.evaluate(() => {
-      document.documentElement.setAttribute("data-theme", "dark");
-      document.getElementById("content")!.setAttribute("data-theme", "dark");
-      document.querySelector<HTMLElement>(".header")!.style.display = "none";
-    });
-    await expect(page.locator(".markdown-body")).toHaveScreenshot(
-      "markdown-body-dark.png",
-      { maxDiffPixelRatio: 0.01 }
-    );
-  });
+  }
 });

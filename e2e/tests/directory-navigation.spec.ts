@@ -72,13 +72,16 @@ async function switchTheme(
   page: import("@playwright/test").Page,
   themeName: string
 ): Promise<void> {
+  // Re-selecting the active theme would leave its theme_update in flight past these waits
+  const label = page.locator("#theme-dropdown-label");
+  if ((await label.textContent()) === themeName) return;
   await waitForLiveConnection(page);
   await page.locator("#theme-dropdown-btn").click();
   await page
     .locator(`#theme-dropdown-menu .theme-dropdown-item[data-theme="${themeName}"]`)
     .click();
   // The server's theme_update sets the active item; github is the native theme, with no attribute
-  await expect(page.locator("#theme-dropdown-label")).toHaveText(themeName);
+  await expect(label).toHaveText(themeName);
   const html = page.locator("html");
   if (themeName === "github") {
     await expect(html).not.toHaveAttribute("data-birta-theme");
