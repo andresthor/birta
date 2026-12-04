@@ -31,6 +31,8 @@ pub struct PageOptions<'a> {
     /// the OS `prefers-color-scheme` preference.
     pub variant_explicit: bool,
     pub static_mode: bool,
+    /// Checkboxes stay disabled, as the server refuses toggles.
+    pub read_only: bool,
     pub keybindings_json: &'a str,
     pub current_path: Option<&'a str>,
     /// Set when `content_html` is a diff page rather than rendered markdown.
@@ -177,6 +179,7 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
                 "STATIC_MODE",
                 if opts.static_mode { "true" } else { "false" },
             ),
+            ("READ_ONLY", if opts.read_only { "true" } else { "false" }),
             ("KEYBINDINGS_JSON", opts.keybindings_json),
             (
                 "INITIAL_VIEW",
@@ -267,6 +270,7 @@ mod tests {
             theme_names: &["github"],
             variant_explicit: false,
             static_mode: false,
+            read_only: false,
             keybindings_json: "{}",
             current_path: None,
             diff: None,
@@ -332,6 +336,7 @@ mod tests {
             theme_names,
             variant_explicit: false,
             static_mode,
+            read_only: false,
             keybindings_json: "{}",
             current_path: None,
             diff: None,
@@ -462,6 +467,7 @@ mod tests {
             theme_names: &["github"],
             variant_explicit,
             static_mode: false,
+            read_only: false,
             keybindings_json: "{}",
             current_path: None,
             diff: None,
@@ -544,6 +550,7 @@ mod tests {
             theme_names: &["github"],
             variant_explicit: false,
             static_mode: false,
+            read_only: false,
             keybindings_json: "{}",
             current_path: None,
             diff: None,
@@ -639,6 +646,7 @@ mod tests {
             theme_names: &[],
             variant_explicit: false,
             static_mode: false,
+            read_only: false,
             keybindings_json: "{}",
             current_path: None,
             diff: None,

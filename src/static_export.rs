@@ -158,6 +158,7 @@ pub fn export_bundle(
             theme_names: &[],
             variant_explicit: opts.variant_explicit,
             static_mode: true,
+            read_only: false,
             keybindings_json: opts.keybindings_json,
             current_path: None,
             diff: None,

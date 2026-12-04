@@ -102,6 +102,7 @@
   <script>
     // --- State ---
     var STATIC_MODE = {{STATIC_MODE}};
+    var READ_ONLY = {{READ_ONLY}};
     var THEME_MODE = '{{THEME_MODE}}';
     var activeVariant = '{{ACTIVE_VARIANT}}';
     var VARIANT_EXPLICIT = {{VARIANT_EXPLICIT}};
@@ -464,6 +465,7 @@
 
     // --- Checkbox write-back ---
     function enableCheckboxes() {
+      if (READ_ONLY) return;
       mdBody.querySelectorAll('input[type="checkbox"][disabled]').forEach(function(cb) {
         cb.disabled = false;
         cb.addEventListener('change', function(e) {

@@ -57,6 +57,10 @@ struct Cli {
     #[arg(long, help_heading = "Server")]
     no_open: bool,
 
+    /// Never write to served files: checkboxes can't be toggled
+    #[arg(long, help_heading = "Server")]
+    read_only: bool,
+
     /// Keep serving after the last tab closes, until Ctrl-C or SIGTERM
     #[arg(long, conflicts_with = "static_mode", help_heading = "Server")]
     keep_alive: bool,
@@ -211,6 +215,7 @@ async fn main() -> anyhow::Result<()> {
         font_mono: cli.font_mono,
         reading_mode: cli.reading_mode,
         raw_mode: cli.raw,
+        read_only: cli.read_only,
         no_header: cli.no_header,
         no_theme_swap: cli.no_theme_swap,
         no_toggle: cli.no_toggle,
@@ -273,6 +278,7 @@ async fn main() -> anyhow::Result<()> {
             keybindings_json,
             variant_explicit,
             keep_alive: cli.keep_alive,
+            read_only: merged.read_only,
         };
         let Some(spec) = diff_spec else {
             anyhow::bail!("missing required argument: FILE");
@@ -299,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
             keybindings_json,
             variant_explicit,
             keep_alive: cli.keep_alive,
+            read_only: merged.read_only,
         };
         return birta::server::run_stdin(&markdown, opts).await;
     }
@@ -351,6 +358,7 @@ async fn main() -> anyhow::Result<()> {
         keybindings_json,
         variant_explicit,
         keep_alive: cli.keep_alive,
+        read_only: merged.read_only,
     };
     birta::server::run(file, opts).await
 }
