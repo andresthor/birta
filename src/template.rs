@@ -77,11 +77,20 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
 
     // data-birta-theme gates alert color overrides — skip for github
     // so the vendored github-markdown.css alert rules apply untouched.
-    let theme_attr = if is_github {
+    let mut theme_attr = if is_github {
         String::new()
     } else {
-        format!("data-birta-theme=\"{}\"", theme.name)
+        format!(" data-birta-theme=\"{}\"", theme.name)
     };
+
+    // A variant the OS can't override is painted from the first frame, before any script runs
+    let pinned_variant = opts.variant_explicit || !theme.has_toggle();
+    let content_theme_attr = if pinned_variant {
+        format!(" data-theme=\"{}\"", theme.active_variant.as_str())
+    } else {
+        String::new()
+    };
+    theme_attr.push_str(&content_theme_attr);
 
     // Theme mode for the browser JS
     let theme_mode = if theme.has_toggle() {
@@ -168,6 +177,7 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
             ),
             ("THEME_MODE", theme_mode),
             ("THEME_ATTR", &theme_attr),
+            ("CONTENT_THEME_ATTR", &content_theme_attr),
             ("ACTIVE_VARIANT", active_variant),
             ("VARIANT_EXPLICIT", variant_explicit),
             ("ACTIVE_THEME", &theme.name),
@@ -493,6 +503,43 @@ mod tests {
             page.contains("var VARIANT_EXPLICIT = false;"),
             "without an explicit variant the browser should fall back to OS preference"
         );
+    }
+
+    #[test]
+    fn explicit_variant_is_rendered_on_html_and_body() {
+        let theme = github_theme();
+        let page = render_with_explicit(true, &theme);
+        assert!(page.contains("<html lang=\"en\" data-theme=\"dark\">"));
+        assert!(
+            page.contains("<article class=\"markdown-body\" id=\"content\" data-theme=\"dark\">")
+        );
+    }
+
+    #[test]
+    fn implicit_variant_is_left_to_the_os() {
+        let theme = github_theme();
+        let page = render_with_explicit(false, &theme);
+        assert!(page.contains("<html lang=\"en\">"));
+        assert!(page.contains("<article class=\"markdown-body\" id=\"content\">"));
+    }
+
+    #[test]
+    fn single_variant_theme_is_rendered_with_its_variant() {
+        let theme = ResolvedTheme {
+            name: "custom-light".to_string(),
+            variants: ThemeVariants::Single(Box::new(VariantData {
+                css_vars: String::new(),
+                syntax: None,
+            })),
+            active_variant: Variant::Light,
+        };
+        let page = render_with_explicit(false, &theme);
+        assert!(
+            page.contains(
+                "<html lang=\"en\" data-birta-theme=\"custom-light\" data-theme=\"light\">"
+            )
+        );
+        assert!(page.contains("id=\"content\" data-theme=\"light\">"));
     }
 
     #[test]
