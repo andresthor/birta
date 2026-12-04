@@ -218,7 +218,7 @@ Keep birta running when no tab is open, for example to read from a phone that dr
 birta --keep-alive --port 8080 notes.md
 ```
 
-birta then stops only on Ctrl-C or SIGTERM. An open page reconnects by itself and shows any changes it missed. birta listens on `127.0.0.1` only, so put a proxy such as Tailscale Serve in front of it to reach it from another device.
+birta then stops only on Ctrl-C or SIGTERM. An open page reconnects by itself and shows any changes it missed. birta listens on `127.0.0.1` only, so put a proxy such as Tailscale Serve in front of it to reach it from another device. The proxy must pass the original `Host` header through: birta refuses live updates to a page whose origin doesn't match it.
 
 List all available themes:
 

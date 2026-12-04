@@ -1,13 +1,14 @@
 use std::net::SocketAddr;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use tokio::net::TcpListener;
@@ -642,10 +643,12 @@ async fn auto_shutdown_loop(state: Arc<AppState>) {
 
 fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
-        .route("/", get(index_handler))
-        .route("/health", get(|| async { "ok" }))
         .route("/ws", get(ws_handler))
         .route("/scroll/{line}", post(scroll_handler))
+        // Guards only the routes above; add routes a foreign page could abuse there
+        .route_layer(middleware::from_fn(reject_cross_origin))
+        .route("/", get(index_handler))
+        .route("/health", get(|| async { "ok" }))
         .route("/favicon.png", get(favicon_handler))
         .route("/favicon.ico", get(favicon_handler));
     // A diff page links to no files, and a /dev/null side must not expose /dev
@@ -656,6 +659,45 @@ fn router(state: Arc<AppState>) -> Router {
             .route("/local/{*path}", get(local_file_handler));
     }
     router.with_state(state)
+}
+
+/// Refuses requests a browser sent from another site's page. Browsers always
+/// send `Origin` on websocket upgrades and POSTs; other clients may omit it.
+async fn reject_cross_origin(request: Request, next: Next) -> Response {
+    if same_origin(request.headers()) {
+        return next.run(request).await;
+    }
+    // Once only: a hostile page could otherwise flood the log
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        let value = |name| request.headers().get(name).and_then(|v| v.to_str().ok());
+        eprintln!(
+            "birta: refused {} from Origin {:?} for Host {:?}; a proxy must pass Host through",
+            request.uri().path(),
+            value(header::ORIGIN),
+            value(header::HOST),
+        );
+    }
+    StatusCode::FORBIDDEN.into_response()
+}
+
+/// Whether `Origin`, when present, names the host the request was sent to.
+/// Comparing with `Host` rather than a fixed list keeps proxies such as
+/// Tailscale Serve working, as they pass the public host through.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let origin_host = origin
+        .to_str()
+        .ok()
+        .and_then(|o| o.split_once("://"))
+        .map(|(_, authority)| authority);
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    match (origin_host, host) {
+        (Some(origin_host), Some(host)) => origin_host.eq_ignore_ascii_case(host),
+        _ => false,
+    }
 }
 
 async fn favicon_handler() -> Response {
@@ -1227,6 +1269,97 @@ mod tests {
             html.contains("<p>hello</p>"),
             "response should contain rendered content"
         );
+    }
+
+    fn origin_headers(origin: Option<&str>, host: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(origin) = origin {
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+        }
+        if let Some(host) = host {
+            headers.insert(header::HOST, host.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn same_origin_accepts_matching_hosts() {
+        let cases = [
+            ("http://127.0.0.1:4200", "127.0.0.1:4200"),
+            ("http://localhost:4200", "localhost:4200"),
+            (
+                "https://urdur.narwhal-halfbeak.ts.net:8445",
+                "urdur.narwhal-halfbeak.ts.net:8445",
+            ),
+            ("https://Host.Example", "host.example"),
+        ];
+        for (origin, host) in cases {
+            assert!(
+                same_origin(&origin_headers(Some(origin), Some(host))),
+                "{origin} should match {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_origin_accepts_requests_without_origin() {
+        assert!(same_origin(&origin_headers(None, Some("127.0.0.1:4200"))));
+        assert!(same_origin(&origin_headers(None, None)));
+    }
+
+    #[test]
+    fn same_origin_rejects_other_hosts() {
+        let cases = [
+            ("https://evil.example", Some("127.0.0.1:4200")),
+            ("http://127.0.0.1:4201", Some("127.0.0.1:4200")),
+            ("http://localhost:4200", Some("127.0.0.1:4200")),
+            (
+                "https://urdur.narwhal-halfbeak.ts.net",
+                Some("urdur.narwhal-halfbeak.ts.net:8445"),
+            ),
+            ("null", Some("127.0.0.1:4200")),
+            ("http://127.0.0.1:4200", None),
+        ];
+        for (origin, host) in cases {
+            assert!(
+                !same_origin(&origin_headers(Some(origin), host)),
+                "{origin} should not match {host:?}"
+            );
+        }
+    }
+
+    async fn post_scroll(origin: Option<&str>, host: &str) -> StatusCode {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/scroll/12")
+            .header(header::HOST, host);
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        test_router()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn scroll_rejects_cross_origin_post() {
+        let status = post_scroll(Some("https://evil.example"), "127.0.0.1:4200").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn scroll_accepts_same_origin_and_originless_posts() {
+        let ts = "urdur.narwhal-halfbeak.ts.net:8445";
+        let cases = [
+            (Some("http://localhost:4200"), "localhost:4200"),
+            (Some("https://urdur.narwhal-halfbeak.ts.net:8445"), ts),
+            (None, "127.0.0.1:4200"),
+        ];
+        for (origin, host) in cases {
+            assert_eq!(post_scroll(origin, host).await, StatusCode::NO_CONTENT);
+        }
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use tempfile::NamedTempFile;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 async fn start_server(tmpfile: &NamedTempFile) -> u16 {
     let path = tmpfile.path().to_path_buf();
@@ -200,4 +201,53 @@ async fn replacing_with_an_older_file_sends_an_update() {
 
     let count = count_content(&mut ws, Duration::from_secs(3)).await;
     assert_eq!(count, 1, "{count} updates for one replace");
+}
+
+async fn connect_with(port: u16, origin: Option<&str>, host: Option<&str>) -> Result<(), String> {
+    let mut request = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .unwrap();
+    if let Some(origin) = origin {
+        request
+            .headers_mut()
+            .insert("origin", origin.parse().unwrap());
+    }
+    if let Some(host) = host {
+        request.headers_mut().insert("host", host.parse().unwrap());
+    }
+    match connect_async(request).await {
+        Ok(_) => Ok(()),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(format!("HTTP {}", response.status().as_u16()))
+        }
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+#[tokio::test]
+async fn ws_accepts_same_origin_and_originless_upgrades() {
+    let tmpfile = TempBuilder::new().suffix(".md").tempfile().unwrap();
+    let port = start_server(&tmpfile).await;
+    let local = format!("127.0.0.1:{port}");
+    let tailnet = "urdur.narwhal-halfbeak.ts.net:8445";
+
+    connect_with(port, None, None).await.expect("no Origin");
+    connect_with(port, Some(&format!("http://{local}")), None)
+        .await
+        .expect("localhost origin");
+    // Tailscale Serve forwards the public Host with the page's Origin
+    connect_with(port, Some(&format!("https://{tailnet}")), Some(tailnet))
+        .await
+        .expect("tailnet origin");
+}
+
+#[tokio::test]
+async fn ws_rejects_cross_origin_upgrades() {
+    let tmpfile = TempBuilder::new().suffix(".md").tempfile().unwrap();
+    let port = start_server(&tmpfile).await;
+
+    let err = connect_with(port, Some("https://evil.example"), None)
+        .await
+        .expect_err("foreign origin must be refused");
+    assert_eq!(err, "HTTP 403");
 }
