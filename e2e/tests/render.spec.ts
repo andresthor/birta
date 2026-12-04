@@ -1,4 +1,13 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, Page } from "@playwright/test";
+import * as fs from "fs";
+import * as path from "path";
+
+// The toggle only sends while the websocket is open, so a click before then is dropped
+async function waitForLiveConnection(page: Page): Promise<void> {
+  await page.waitForFunction(
+    () => (window as any).currentWs?.readyState === WebSocket.OPEN
+  );
+}
 
 test("page loads with correct title", async ({ page }) => {
   await page.goto("/");
@@ -43,24 +52,25 @@ test("renders blockquote", async ({ page }) => {
 
 test("shows filename in header", async ({ page }) => {
   await page.goto("/");
-  await expect(page.locator("#filename")).toHaveText("test.md");
+  await expect(page.locator(".file-header-name")).toHaveText("test.md");
 });
 
 test("theme toggle switches between light and dark", async ({ page }) => {
   await page.goto("/");
+  await waitForLiveConnection(page);
   const html = page.locator("html");
   const toggleBtn = page.locator("#theme-toggle");
 
-  // Click to set an explicit theme
-  await toggleBtn.click();
-  const firstTheme = await html.getAttribute("data-theme");
-  expect(firstTheme).toBeTruthy();
+  const initial = await html.getAttribute("data-theme");
+  expect(initial === "light" || initial === "dark").toBeTruthy();
+  const other = initial === "dark" ? "light" : "dark";
 
-  // Click again to switch
+  // The variant changes only after the server's theme_update round trip
   await toggleBtn.click();
-  const secondTheme = await html.getAttribute("data-theme");
-  expect(secondTheme).toBeTruthy();
-  expect(secondTheme).not.toBe(firstTheme);
+  await expect(html).toHaveAttribute("data-theme", other);
+
+  await toggleBtn.click();
+  await expect(html).toHaveAttribute("data-theme", initial!);
 });
 
 test("health endpoint returns ok", async ({ request }) => {
@@ -76,29 +86,30 @@ test("markdown body has correct class", async ({ page }) => {
 });
 
 test.describe("visual regression", () => {
-  test("light theme rendering", async ({ page }) => {
-    await page.goto("/");
-    await page.evaluate(() => {
-      document.documentElement.setAttribute("data-theme", "light");
-      document.getElementById("content")!.setAttribute("data-theme", "light");
-      document.querySelector<HTMLElement>(".header")!.style.display = "none";
-    });
-    await expect(page.locator(".markdown-body")).toHaveScreenshot(
-      "markdown-body-light.png",
-      { maxDiffPixelRatio: 0.01 }
+  // Font rendering differs per OS, so each platform needs its own committed baselines
+  function skipWithoutBaseline(name: string): void {
+    const testInfo = test.info();
+    const baseline = testInfo.snapshotPath(name, { kind: "screenshot" });
+    const updating = ["all", "changed"].includes(testInfo.config.updateSnapshots);
+    test.skip(
+      !updating && !fs.existsSync(baseline),
+      `no ${process.platform} baseline committed (${path.basename(baseline)})`
     );
-  });
+  }
 
-  test("dark theme rendering", async ({ page }) => {
-    await page.goto("/");
-    await page.evaluate(() => {
-      document.documentElement.setAttribute("data-theme", "dark");
-      document.getElementById("content")!.setAttribute("data-theme", "dark");
-      document.querySelector<HTMLElement>(".header")!.style.display = "none";
+  for (const variant of ["light", "dark"] as const) {
+    test(`${variant} theme rendering`, async ({ page }) => {
+      const baseline = `markdown-body-${variant}.png`;
+      skipWithoutBaseline(baseline);
+      await page.goto("/");
+      await page.evaluate((v) => {
+        document.documentElement.setAttribute("data-theme", v);
+        document.getElementById("content")!.setAttribute("data-theme", v);
+        document.querySelector<HTMLElement>(".header")!.style.display = "none";
+      }, variant);
+      await expect(page.locator(".markdown-body")).toHaveScreenshot(baseline, {
+        maxDiffPixelRatio: 0.01,
+      });
     });
-    await expect(page.locator(".markdown-body")).toHaveScreenshot(
-      "markdown-body-dark.png",
-      { maxDiffPixelRatio: 0.01 }
-    );
-  });
+  }
 });

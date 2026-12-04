@@ -506,11 +506,10 @@ fn assert_spans_survive_replacement(markdown: &str) {
     }
     replaced.push_str(&markdown[at..]);
     let links = render(&replaced, &all_on(None)).wikilinks;
-    for n in 0..e.wikilink_spans.len() {
+    for (n, span) in e.wikilink_spans.iter().enumerate() {
         assert!(
             links.contains(&format!("ZZQ{n}")),
-            "{markdown:?}: span {n} {:?} is not a link",
-            e.wikilink_spans[n]
+            "{markdown:?}: span {n} {span:?} is not a link"
         );
     }
     let rendered = render(markdown, &all_on(None));
