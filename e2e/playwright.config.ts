@@ -1,4 +1,5 @@
 import { defineConfig } from "@playwright/test";
+import { birtaEnv } from "./birta-env";
 
 export default defineConfig({
   testDir: "./tests",
@@ -14,6 +15,7 @@ export default defineConfig({
     reuseExistingServer: !process.env.CI,
     timeout: 120_000,
     cwd: __dirname,
+    env: birtaEnv() as Record<string, string>,
   },
   projects: [
     {

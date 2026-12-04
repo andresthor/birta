@@ -3,6 +3,7 @@ import { spawn, ChildProcess } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { birtaEnv } from "../birta-env";
 
 const PORT = 3473;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -18,7 +19,7 @@ test.beforeAll(async () => {
   proc = spawn(
     "cargo",
     ["run", "--", "--no-open", "--read-only", "--light", "--port", String(PORT), path.join(dir, "todo.md")],
-    { cwd, stdio: "pipe" }
+    { cwd, stdio: "pipe", env: birtaEnv() }
   );
   for (let i = 0; i < 240; i++) {
     try {

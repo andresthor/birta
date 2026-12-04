@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { spawn, ChildProcess } from "child_process";
 import * as path from "path";
+import { birtaEnv } from "../birta-env";
 
 // --- Helpers ---
 
@@ -22,7 +23,7 @@ async function startBirta(
     ...extraArgs,
     fixture,
   ];
-  const proc = spawn("cargo", args, { cwd, stdio: "pipe" });
+  const proc = spawn("cargo", args, { cwd, stdio: "pipe", env: birtaEnv() });
 
   const url = `http://127.0.0.1:${port}/health`;
   for (let i = 0; i < 240; i++) {
