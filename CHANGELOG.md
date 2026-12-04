@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0](https://github.com/hugvit/birta/compare/v0.16.0...v0.17.0) - 2026-12-04
+
+### Added
+
+- add --read-only to serve files without checkbox toggling
+
+### Fixed
+
+- give the read-only e2e spec a free port and document shared display state
+- say which routes the origin guard covers and log the first refusal
+- reject cross-origin websocket upgrades and scroll posts
+
 ## [0.16.0](https://github.com/hugvit/birta/compare/v0.15.0...v0.16.0) - 2026-12-03
 
 ### Added
