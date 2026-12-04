@@ -1,9 +1,38 @@
 <!DOCTYPE html>
-<html lang="en" {{THEME_ATTR}}>
+<html lang="en"{{THEME_ATTR}}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{FILENAME}} — birta</title>
+  <script>
+    // Picks the variant before the first paint, so the page never flashes the other one
+    var VARIANT_EXPLICIT = {{VARIANT_EXPLICIT}};
+    var INITIAL_VARIANT = (function() {
+      var variant = '{{ACTIVE_VARIANT}}';
+      // A single-variant theme ignores a variant left in the session by another theme
+      if ('{{THEME_MODE}}' === 'toggle') {
+        var stored = null;
+        try { stored = sessionStorage.getItem('birta-variant'); } catch(e) {}
+        if (stored === 'dark' || stored === 'light') {
+          variant = stored;
+        } else if (!VARIANT_EXPLICIT && window.matchMedia) {
+          // An explicit --light/--dark (or config theme.variant) wins over the OS preference
+          variant = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        }
+      }
+      var root = document.documentElement;
+      root.setAttribute('data-theme', variant);
+      // The markdown body keys its colours on its own data-theme, so set it as soon as it is parsed
+      var observer = new MutationObserver(function() {
+        var body = document.getElementById('content');
+        if (!body) return;
+        body.setAttribute('data-theme', variant);
+        observer.disconnect();
+      });
+      observer.observe(root, { childList: true, subtree: true });
+      return variant;
+    })();
+  </script>
   <link rel="icon" type="image/png" href="/favicon.png">
   <style>{{GITHUB_CSS}}</style>
   <style>{{THEME_OVERRIDES}}</style>
@@ -83,7 +112,7 @@
         </div>
       </div>
     </div>
-    <article class="markdown-body" id="content">{{CONTENT}}</article>
+    <article class="markdown-body" id="content"{{CONTENT_THEME_ATTR}}>{{CONTENT}}</article>
     <div class="source-container" id="source-view" style="display:none">{{SOURCE_HTML}}</div>
   </main>
 
@@ -105,7 +134,6 @@
     var READ_ONLY = {{READ_ONLY}};
     var THEME_MODE = '{{THEME_MODE}}';
     var activeVariant = '{{ACTIVE_VARIANT}}';
-    var VARIANT_EXPLICIT = {{VARIANT_EXPLICIT}};
     var variants = {{VARIANTS_JSON}};
     var KEYBINDINGS = {{KEYBINDINGS_JSON}};
     var CURRENT_PATH = '{{CURRENT_PATH}}';
@@ -346,19 +374,8 @@
         themeDropdown.style.display = 'none';
       }
 
-      // Restore variant from session (persists across navigation), fall back
-      // to OS preference for dual-variant themes, then to server-rendered value.
-      // An explicit --light/--dark (or config theme.variant) wins over the OS
-      // preference, so skip the matchMedia fallback when VARIANT_EXPLICIT is set.
-      var storedVariant = null;
-      try { storedVariant = sessionStorage.getItem('birta-variant'); } catch(e) {}
-      if (storedVariant === 'dark' || storedVariant === 'light') {
-        activeVariant = storedVariant;
-      } else if (!VARIANT_EXPLICIT && THEME_MODE === 'toggle' && window.matchMedia) {
-        var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-        activeVariant = prefersDark ? 'dark' : 'light';
-      }
-
+      // Session first (persists across navigation), then the OS for an implicit variant
+      activeVariant = INITIAL_VARIANT;
       applyVariant(activeVariant);
       updateToggleVisibility();
 
