@@ -9,6 +9,7 @@ pub struct Config {
     pub css: Option<PathBuf>,
     pub reading_mode: Option<bool>,
     pub raw_mode: Option<bool>,
+    pub read_only: Option<bool>,
     pub front_matter: Option<bool>,
     pub embeds: Option<bool>,
     pub tags: Option<bool>,
@@ -289,6 +290,12 @@ name = "github"
     fn parse_reading_mode() {
         let config: Config = toml::from_str("reading_mode = true").unwrap();
         assert_eq!(config.reading_mode, Some(true));
+    }
+
+    #[test]
+    fn parse_read_only() {
+        let config: Config = toml::from_str("read_only = true").unwrap();
+        assert_eq!(config.read_only, Some(true));
     }
 
     #[test]

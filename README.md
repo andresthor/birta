@@ -52,7 +52,7 @@
 - **Single binary** — no runtime dependencies, no Node.js, no Python
 - **Directory navigation** — relative markdown links are clickable, letting you browse across files in a project
 - **Static export** — render a self-contained, portable HTML bundle of a file and everything it links to, with assets copied in — no server required
-- **Interactive checkboxes** — click task list items in the browser to toggle them in the source file
+- **Interactive checkboxes** — click task list items in the browser to toggle them in the source file (off with `--read-only`)
 - **Obsidian syntax** — `![[image.png]]` embeds (with `|300` sizing) render as images; `#tags` render as tags with `--tags`
 - **Stdin support** — pipe markdown from any source: `cat notes.md | birta -`
 
@@ -220,6 +220,14 @@ birta --keep-alive --port 8080 notes.md
 
 birta then stops only on Ctrl-C or SIGTERM. An open page reconnects by itself and shows any changes it missed. birta listens on `127.0.0.1` only, so put a proxy such as Tailscale Serve in front of it to reach it from another device. The proxy must pass the original `Host` header through: birta refuses live updates to a page whose origin doesn't match it.
 
+Serve files that readers must not change:
+
+```bash
+birta --read-only --keep-alive notes.md
+```
+
+Checkboxes then show but can't be clicked, and birta refuses toggle requests, its only way of writing to a file. Set `read_only = true` in the config to make it the default.
+
 List all available themes:
 
 ```bash
@@ -266,6 +274,7 @@ port = 3000
 front_matter = false       # show YAML front matter as plain markdown
 embeds = false             # leave ![[image]] embeds as text (--no-embeds)
 tags = true                # render #tags as tags (--tags)
+read_only = true           # never write to served files (--read-only)
 
 [theme]
 name = "catppuccin"

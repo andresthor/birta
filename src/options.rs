@@ -17,6 +17,7 @@ pub struct CliOptions {
     pub font_mono: Option<String>,
     pub reading_mode: bool,
     pub raw_mode: bool,
+    pub read_only: bool,
     pub no_header: bool,
     pub no_theme_swap: bool,
     pub no_toggle: bool,
@@ -38,6 +39,7 @@ pub struct MergedOptions {
     pub font_mono: Option<String>,
     pub reading_mode: bool,
     pub raw_mode: bool,
+    pub read_only: bool,
     pub enable_swap: bool,
     pub enable_toggle: bool,
     pub show_header: bool,
@@ -55,7 +57,7 @@ pub struct MergedOptions {
 /// `--no-front-matter`/`--no-embeds` or `= false` in config turns them off.
 /// `tags` is off unless `--tags` or `tags = true` turns it on.
 ///
-/// `no_open` and `reading_mode` use OR logic: either source being true
+/// `no_open`, `reading_mode` and `read_only` use OR logic: either source being true
 /// enables the behavior.
 ///
 /// Variant preference: CLI `--light`/`--dark` flags take priority over
@@ -84,6 +86,7 @@ pub fn merge(cli: CliOptions, config: &Config) -> MergedOptions {
 
     let reading_mode = cli.reading_mode || config.reading_mode.unwrap_or(false);
     let raw_mode = cli.raw_mode || config.raw_mode.unwrap_or(false);
+    let read_only = cli.read_only || config.read_only.unwrap_or(false);
 
     // CLI --light/--dark override config variant preference
     let (light, dark) = if cli.light || cli.dark {
@@ -114,6 +117,7 @@ pub fn merge(cli: CliOptions, config: &Config) -> MergedOptions {
         font_mono,
         reading_mode,
         raw_mode,
+        read_only,
         enable_swap,
         enable_toggle,
         show_header,
@@ -188,6 +192,21 @@ mod tests {
     fn merge_no_open_both_false() {
         let merged = merge(CliOptions::default(), &default_config());
         assert!(!merged.no_open);
+    }
+
+    #[test]
+    fn merge_read_only_from_cli_or_config() {
+        let cli = CliOptions {
+            read_only: true,
+            ..Default::default()
+        };
+        assert!(merge(cli, &default_config()).read_only);
+        let config = Config {
+            read_only: Some(true),
+            ..Default::default()
+        };
+        assert!(merge(CliOptions::default(), &config).read_only);
+        assert!(!merge(CliOptions::default(), &default_config()).read_only);
     }
 
     #[test]

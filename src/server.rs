@@ -53,6 +53,8 @@ pub struct ServerOptions {
     pub variant_explicit: bool,
     /// Keep serving after the last tab closes, until a signal stops the process.
     pub keep_alive: bool,
+    /// Refuse checkbox toggles, the only request that writes to a served file.
+    pub read_only: bool,
 }
 
 /// One side of a diff. Pipes and devices (`<(git show ...)`, `/dev/null`) are
@@ -266,6 +268,7 @@ pub(crate) struct AppState {
     /// Epoch seconds of the last HTTP request (prevents premature auto-shutdown).
     pub(crate) last_request: AtomicU64,
     pub(crate) keep_alive: bool,
+    pub(crate) read_only: bool,
 }
 
 pub async fn run(file: PathBuf, opts: ServerOptions) -> anyhow::Result<()> {
@@ -345,6 +348,7 @@ pub async fn run_stdin(markdown: &str, opts: ServerOptions) -> anyhow::Result<()
         variant_explicit: opts.variant_explicit,
         keybindings_json: opts.keybindings_json,
         keep_alive: opts.keep_alive,
+        read_only: opts.read_only,
         last_request: AtomicU64::new(now_secs()),
     });
 
@@ -431,6 +435,7 @@ pub async fn start(
         variant_explicit: opts.variant_explicit,
         keybindings_json: opts.keybindings_json,
         keep_alive: opts.keep_alive,
+        read_only: opts.read_only,
         last_request: AtomicU64::new(now_secs),
     });
 
@@ -547,6 +552,7 @@ fn diff_state(
         variant_explicit: opts.variant_explicit,
         keybindings_json: opts.keybindings_json,
         keep_alive: opts.keep_alive,
+        read_only: opts.read_only,
         last_request: AtomicU64::new(now_secs()),
     });
 
@@ -730,6 +736,7 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
         theme_names: &theme_names,
         variant_explicit: state.variant_explicit,
         static_mode: false,
+        read_only: state.read_only,
         keybindings_json: &state.keybindings_json,
         current_path: None,
         diff: state.diff.as_ref().map(DiffSource::page_kind),
@@ -815,6 +822,7 @@ async fn view_handler(Path(path): Path<String>, State(state): State<Arc<AppState
         theme_names: &theme_names,
         variant_explicit: state.variant_explicit,
         static_mode: false,
+        read_only: state.read_only,
         keybindings_json: &state.keybindings_json,
         current_path: Some(&path),
         diff: None,
@@ -1012,6 +1020,9 @@ fn toggle_checkbox(
     checked: bool,
     relpath: &str,
 ) -> anyhow::Result<()> {
+    if state.read_only {
+        anyhow::bail!("serving read-only");
+    }
     if state.diff.is_some() {
         anyhow::bail!("a diff has no checkboxes to toggle");
     }
@@ -1204,14 +1215,22 @@ mod tests {
     }
 
     fn test_state() -> Arc<AppState> {
+        state_for(PathBuf::from("."), None, false)
+    }
+
+    fn state_for(
+        base_dir: PathBuf,
+        source_file: Option<PathBuf>,
+        read_only: bool,
+    ) -> Arc<AppState> {
         let theme = github_theme();
         let registry = ThemeRegistry::new(theme);
         let (tx, _rx) = broadcast::channel::<ContentUpdate>(16);
         let (theme_tx, _) = broadcast::channel(16);
         let (scroll_tx, _) = broadcast::channel(16);
         Arc::new(AppState {
-            base_dir: PathBuf::from("."),
-            source_file: None,
+            base_dir,
+            source_file,
             filename: "test.md".to_string(),
             initial_relpath: None,
             diff: None,
@@ -1235,6 +1254,7 @@ mod tests {
             keybindings_json: "{}".to_string(),
             last_request: AtomicU64::new(0),
             keep_alive: false,
+            read_only,
         })
     }
 
@@ -1362,6 +1382,58 @@ mod tests {
         }
     }
 
+    fn checklist(read_only: bool) -> (tempfile::TempDir, PathBuf, Arc<AppState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let file = base.join("todo.md");
+        std::fs::write(&file, "- [ ] one\n- [ ] two\n").unwrap();
+        let state = state_for(base, Some(file.clone()), read_only);
+        (dir, file, state)
+    }
+
+    #[test]
+    fn toggle_checkbox_writes_the_source_line() {
+        let (_dir, file, state) = checklist(false);
+        toggle_checkbox(&state, 2, true, "todo.md").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "- [ ] one\n- [x] two\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_refuses_checkbox_messages() {
+        let (_dir, file, state) = checklist(true);
+        let msg = r#"{"type":"checkbox","line":1,"checked":true,"path":"todo.md"}"#;
+        handle_ws_message(msg, &state).await;
+        assert!(toggle_checkbox(&state, 1, true, "").is_err());
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "- [ ] one\n- [ ] two\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_page_keeps_checkboxes_disabled() {
+        for (read_only, expected) in [
+            (true, "var READ_ONLY = true;"),
+            (false, "var READ_ONLY = false;"),
+        ] {
+            let state = state_for(PathBuf::from("."), None, read_only);
+            let response = router(state)
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(String::from_utf8(body.to_vec()).unwrap().contains(expected));
+        }
+    }
+
     #[tokio::test]
     async fn health_returns_200() {
         let app = test_router();
@@ -1411,6 +1483,7 @@ mod tests {
             keybindings_json: "{}".to_string(),
             last_request: AtomicU64::new(0),
             keep_alive: false,
+            read_only: false,
         });
         router(state)
     }
@@ -1574,6 +1647,7 @@ mod tests {
             keybindings_json: "{}".to_string(),
             last_request: AtomicU64::new(0),
             keep_alive: false,
+            read_only: false,
         });
         let app = router(state);
 
@@ -1698,6 +1772,7 @@ mod tests {
             keybindings_json: "{}".to_string(),
             variant_explicit: false,
             keep_alive: false,
+            read_only: false,
         }
     }
 

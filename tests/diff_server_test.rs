@@ -36,6 +36,7 @@ fn options() -> birta::server::ServerOptions {
         keybindings_json: "{}".to_string(),
         variant_explicit: false,
         keep_alive: false,
+        read_only: false,
     }
 }
 
