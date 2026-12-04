@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.1](https://github.com/hugvit/birta/compare/v0.17.0...v0.17.1) - 2026-12-04
+
+### Fixed
+
+- keep a single-variant theme's variant over one left in the session
+- paint the chosen theme variant from the first frame
+
+### Other
+
+- run e2e and CLI tests with an isolated HOME
+
 ## [0.17.0](https://github.com/hugvit/birta/compare/v0.16.0...v0.17.0) - 2026-12-04
 
 ### Added
