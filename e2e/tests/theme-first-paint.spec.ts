@@ -34,16 +34,18 @@ let explicit: string;
 let fileDiff: string;
 let folderDiff: string;
 let implicit: string;
+let fixed: string;
 
 test.beforeAll(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "birta-first-paint-"));
   fs.writeFileSync(path.join(dir, "index.md"), "# Index\n\n[Page](page.md)\n");
   fs.writeFileSync(path.join(dir, "page.md"), "# Page\n");
-  [explicit, fileDiff, folderDiff, implicit] = await Promise.all([
+  [explicit, fileDiff, folderDiff, implicit, fixed] = await Promise.all([
     startBirta(3480, ["--light", path.join(dir, "index.md")]),
     startBirta(3481, ["--light", "--diff", "fixtures/folder-diff/old/README.md", "fixtures/folder-diff/new/README.md"]),
     startBirta(3482, ["--light", "--diff", "fixtures/folder-diff/old", "fixtures/folder-diff/new"]),
     startBirta(3483, [path.join(dir, "page.md")]),
+    startBirta(3484, ["--theme", "dracula", path.join(dir, "page.md")]),
   ]);
 });
 
@@ -74,6 +76,29 @@ test("an explicit variant is in the static export", () => {
   expectLightMarkup(fs.readFileSync(path.join(out, page), "utf8"));
 });
 
+// The earliest frame that could paint the body follows the microtasks queued when it is parsed
+async function firstFrame(page: Page, url: string) {
+  await page.addInitScript(() => {
+    const w = window as unknown as { firstFrame?: object };
+    const observer = new MutationObserver(() => {
+      const body = document.getElementById("content");
+      if (!body) return;
+      observer.disconnect();
+      queueMicrotask(() => {
+        w.firstFrame = {
+          root: document.documentElement.getAttribute("data-theme"),
+          theme: body.getAttribute("data-theme"),
+          bg: getComputedStyle(body).backgroundColor,
+        };
+      });
+    });
+    observer.observe(document, { childList: true, subtree: true });
+  });
+  await page.goto(url);
+  await page.waitForFunction(() => "firstFrame" in window);
+  return page.evaluate(() => (window as unknown as { firstFrame: object }).firstFrame);
+}
+
 test.describe("on a dark OS", () => {
   test.use({ colorScheme: "dark" });
 
@@ -87,37 +112,31 @@ test.describe("on a dark OS", () => {
     await context.close();
   });
 
-  // The earliest frame that could paint the body follows the microtasks queued when it is parsed
-  async function firstFrame(page: Page, url: string) {
-    await page.addInitScript(() => {
-      const w = window as unknown as { firstFrame?: { theme: string | null; bg: string } };
-      const observer = new MutationObserver(() => {
-        const body = document.getElementById("content");
-        if (!body) return;
-        observer.disconnect();
-        queueMicrotask(() => {
-          w.firstFrame = { theme: body.getAttribute("data-theme"), bg: getComputedStyle(body).backgroundColor };
-        });
-      });
-      observer.observe(document, { childList: true, subtree: true });
-    });
-    await page.goto(url);
-    await page.waitForFunction(() => "firstFrame" in window);
-    return page.evaluate(() => (window as unknown as { firstFrame: { theme: string; bg: string } }).firstFrame);
-  }
-
   test("an explicit light page shows no dark frame", async ({ page }) => {
-    expect(await firstFrame(page, explicit)).toEqual({ theme: "light", bg: LIGHT_BG });
+    expect(await firstFrame(page, explicit)).toEqual({ root: "light", theme: "light", bg: LIGHT_BG });
   });
 
   test("a light variant kept from this session shows no dark frame", async ({ page }) => {
     await page.addInitScript(() => sessionStorage.setItem("birta-variant", "light"));
-    expect(await firstFrame(page, implicit)).toEqual({ theme: "light", bg: LIGHT_BG });
+    expect(await firstFrame(page, implicit)).toEqual({ root: "light", theme: "light", bg: LIGHT_BG });
+  });
+
+  test("a dark variant kept from this session beats an explicit light page", async ({ page }) => {
+    // Keep the page's variant_change from flipping the shared server for later tests
+    await page.routeWebSocket(/\/ws$/, () => {});
+    await page.addInitScript(() => sessionStorage.setItem("birta-variant", "dark"));
+    expect(await firstFrame(page, explicit)).toEqual({ root: "dark", theme: "dark", bg: DARK_BG });
   });
 
   test("an implicit variant still follows the OS", async ({ page }) => {
-    expect(await firstFrame(page, implicit)).toEqual({ theme: "dark", bg: DARK_BG });
+    expect(await firstFrame(page, implicit)).toEqual({ root: "dark", theme: "dark", bg: DARK_BG });
   });
+});
+
+test("a dark-only theme ignores a light variant kept from this session", async ({ page }) => {
+  await page.addInitScript(() => sessionStorage.setItem("birta-variant", "light"));
+  const frame = (await firstFrame(page, fixed)) as { root: string; theme: string };
+  expect([frame.root, frame.theme]).toEqual(["dark", "dark"]);
 });
 
 test("the variant survives a live reload and still toggles", async ({ page }) => {

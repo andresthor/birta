@@ -85,12 +85,12 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
 
     // A variant the OS can't override is painted from the first frame, before any script runs
     let pinned_variant = opts.variant_explicit || !theme.has_toggle();
-    let content_theme_attr = if pinned_variant {
+    let variant_attr = if pinned_variant {
         format!(" data-theme=\"{}\"", theme.active_variant.as_str())
     } else {
         String::new()
     };
-    theme_attr.push_str(&content_theme_attr);
+    theme_attr.push_str(&variant_attr);
 
     // Theme mode for the browser JS
     let theme_mode = if theme.has_toggle() {
@@ -177,7 +177,7 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
             ),
             ("THEME_MODE", theme_mode),
             ("THEME_ATTR", &theme_attr),
-            ("CONTENT_THEME_ATTR", &content_theme_attr),
+            ("CONTENT_THEME_ATTR", &variant_attr),
             ("ACTIVE_VARIANT", active_variant),
             ("VARIANT_EXPLICIT", variant_explicit),
             ("ACTIVE_THEME", &theme.name),

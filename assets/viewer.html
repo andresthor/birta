@@ -8,12 +8,15 @@
     // Picks the variant before the first paint, so the page never flashes the other one
     var VARIANT_EXPLICIT = {{VARIANT_EXPLICIT}};
     var INITIAL_VARIANT = (function() {
-      var variant = null;
-      try { variant = sessionStorage.getItem('birta-variant'); } catch(e) {}
-      if (variant !== 'dark' && variant !== 'light') {
-        variant = '{{ACTIVE_VARIANT}}';
-        // An explicit --light/--dark (or config theme.variant) wins over the OS preference
-        if (!VARIANT_EXPLICIT && '{{THEME_MODE}}' === 'toggle' && window.matchMedia) {
+      var variant = '{{ACTIVE_VARIANT}}';
+      // A single-variant theme ignores a variant left in the session by another theme
+      if ('{{THEME_MODE}}' === 'toggle') {
+        var stored = null;
+        try { stored = sessionStorage.getItem('birta-variant'); } catch(e) {}
+        if (stored === 'dark' || stored === 'light') {
+          variant = stored;
+        } else if (!VARIANT_EXPLICIT && window.matchMedia) {
+          // An explicit --light/--dark (or config theme.variant) wins over the OS preference
           variant = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
         }
       }
