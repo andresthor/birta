@@ -386,6 +386,17 @@ fn resolve_object(
     })
 }
 
+/// The text of `file` at git revision `rev`.
+pub fn text_at_revision(rev: &str, file: &Path) -> anyhow::Result<String> {
+    let path = utf8(file)?;
+    let label = format!("{rev}:{path}");
+    let object = resolve_object(rev, path, &label, "")?;
+    match object.kind {
+        Kind::Blob => read_blob(&object, &label),
+        Kind::Tree => bail!("cannot read {label}: it is a folder"),
+    }
+}
+
 /// A file's text at a revision.
 fn read_blob(object: &Object, label: &str) -> anyhow::Result<String> {
     // `--filters` applies checkout conversions (line endings, LFS), as on disk

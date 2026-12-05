@@ -130,7 +130,7 @@ fn nearest(
 
 /// Byte offsets of the matches of `needle` in `source`, in linear time; overlapping repeats
 /// count once.
-fn find_all<'a>(source: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub(super) fn find_all<'a>(source: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
     (!needle.is_empty())
         .then(|| source.match_indices(needle).map(|(at, _)| at))
         .into_iter()

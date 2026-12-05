@@ -115,6 +115,7 @@ fn json_lists_each_annotation_with_its_anchor() {
             "prefix",
             "quote",
             "range",
+            "removed",
             "rendered_quote",
             "status",
             "suffix",
@@ -351,4 +352,265 @@ fn without_xdg_state_home_state_goes_under_home() {
         .assert()
         .success()
         .stdout(predicate::str::starts_with("#1 [comment] L3"));
+}
+
+const EDITED: &str = "# Title\n\nThe quick red fox jumps over the lazy dog.\n\nA new paragraph.\n";
+
+#[test]
+fn note_changes_marks_each_changed_range_since_the_snapshot() {
+    let env = Env::new();
+    let note = env.note.to_str().unwrap();
+    env.birta()
+        .args(["--annotations", note, "--note-changes"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--snapshot before editing"));
+    env.birta()
+        .args(["--annotations", note, "--snapshot"])
+        .assert()
+        .success()
+        .stdout("");
+    std::fs::write(&env.note, EDITED).unwrap();
+
+    let made = env.json(&["--annotations", note, "--note-changes", "--json"]);
+    let notes = made["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0]["kind"], "note");
+    assert_eq!(notes[0]["quote"], "red");
+    assert_eq!(notes[0]["rendered_quote"], "");
+    assert_eq!(notes[0]["approximate"], serde_json::Value::Null);
+    assert_eq!(notes[0]["status"], "anchored");
+    let at = EDITED.find("red").unwrap();
+    assert_eq!(
+        notes[0]["range"],
+        serde_json::json!({ "start": at, "end": at + 3 })
+    );
+    assert_eq!(
+        notes[0]["lines"],
+        serde_json::json!({ "start": 3, "end": 3 })
+    );
+    assert_eq!(notes[0]["comment"], "");
+    assert_eq!(notes[1]["quote"], "A new paragraph.");
+    assert_eq!(made["unplaced"], serde_json::json!([]));
+
+    // A rerun finds the same ranges already marked
+    env.birta()
+        .args(["--annotations", note, "--note-changes"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("no new changes"));
+
+    let listed = env.json(&["--annotations", note, "--json"]);
+    assert_eq!(listed["annotations"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["annotations"][1]["kind"], "note");
+}
+
+#[test]
+fn note_changes_prints_ids_quotes_and_lines_and_keeps_deleted_text() {
+    let env = Env::new();
+    let note = env.note.to_str().unwrap();
+    env.birta()
+        .args(["--annotations", note, "--snapshot"])
+        .assert()
+        .success();
+    std::fs::write(
+        &env.note,
+        "# Title\n\nThe brown fox jumps over the lazy cat.\n",
+    )
+    .unwrap();
+    env.birta()
+        .args(["--annotations", note, "--note-changes"])
+        .assert()
+        .success()
+        .stdout(
+            "#1 [note] L3 \"brown\" (after deleting \"quick\")\n\
+             #2 [note] L3 \"cat\"\n",
+        );
+    let listed = env.json(&["--annotations", note, "--json"]);
+    assert_eq!(listed["annotations"][0]["removed"], "quick");
+    assert_eq!(listed["annotations"][1]["removed"], serde_json::Value::Null);
+}
+
+#[test]
+fn note_changes_since_a_git_revision() {
+    let env = Env::new();
+    let dir = env.note.parent().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "note.md"]);
+    git(&["commit", "-q", "-m", "first"]);
+    std::fs::write(&env.note, EDITED).unwrap();
+    let made = env.json(&[
+        "--annotations",
+        "note.md",
+        "--note-changes",
+        "--since",
+        "HEAD",
+        "--json",
+    ]);
+    assert_eq!(made["notes"].as_array().unwrap().len(), 2);
+    env.birta()
+        .args([
+            "--annotations",
+            "note.md",
+            "--note-changes",
+            "--since",
+            "nope",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a known revision"));
+}
+
+#[test]
+fn note_comment_by_id_or_as_a_json_list() {
+    let env = Env::new();
+    let note = env.note.to_str().unwrap();
+    env.birta()
+        .args(["--annotations", note, "--snapshot"])
+        .assert()
+        .success();
+    std::fs::write(&env.note, EDITED).unwrap();
+    env.birta()
+        .args(["--annotations", note, "--note-changes"])
+        .assert()
+        .success();
+    let comment = env.annotate(Kind::Comment, "lazy dog", "why");
+
+    env.birta()
+        .args(["--annotations", note, "--note-comment", "1", "made it red"])
+        .assert()
+        .success()
+        .stdout("#1 [note] L3 \"red\" → \"made it red\"\n");
+    env.birta()
+        .args(["--annotations", note, "--note-comment", "-"])
+        .write_stdin(r#"[{"id": 1, "comment": "redder"}, {"id": 2, "comment": "new"}]"#)
+        .assert()
+        .success();
+    let listed = env.json(&["--annotations", note, "--json"]);
+    assert_eq!(listed["annotations"][0]["comment"], "redder");
+    assert_eq!(listed["annotations"][1]["comment"], "new");
+
+    let id = comment.to_string();
+    env.birta()
+        .args(["--annotations", note, "--note-comment", &id, "x"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not a note"));
+    env.birta()
+        .args(["--annotations", note, "--note-comment", "-"])
+        .write_stdin(r#"[{"id": 1, "comment": "lost"}, {"id": 99, "comment": "x"}]"#)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no annotation #99"));
+    let listed = env.json(&["--annotations", note, "--json"]);
+    assert_eq!(
+        listed["annotations"][0]["comment"], "redder",
+        "nothing changed"
+    );
+    env.birta()
+        .args(["--annotations", note, "--note-comment", "-"])
+        .write_stdin("not json")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("expected a JSON list"));
+}
+
+#[test]
+fn note_on_a_quote_a_range_or_lines() {
+    let env = Env::new();
+    let note = env.note.to_str().unwrap();
+    let made = env.json(&[
+        "--annotations",
+        note,
+        "--note",
+        "--quote",
+        "brown fox",
+        "--comment",
+        "why",
+        "--json",
+    ]);
+    let a = &made["notes"][0];
+    assert_eq!(a["quote"], "brown fox");
+    assert_eq!(a["rendered_quote"], "");
+    assert_eq!(a["comment"], "why");
+    assert_eq!(a["lines"], serde_json::json!({ "start": 3, "end": 3 }));
+
+    let made = env.json(&[
+        "--annotations",
+        note,
+        "--note",
+        "--quote",
+        "o",
+        "--occurrence",
+        "2",
+        "--json",
+    ]);
+    let second_o = NOTE.match_indices('o').nth(1).unwrap().0;
+    assert_eq!(
+        made["notes"][0]["range"],
+        serde_json::json!({ "start": second_o, "end": second_o + 1 })
+    );
+    let made = env.json(&["--annotations", note, "--note", "--range", "2-7", "--json"]);
+    assert_eq!(made["notes"][0]["quote"], "Title");
+    let made = env.json(&["--annotations", note, "--note", "--lines", "1-3", "--json"]);
+    assert_eq!(made["notes"][0]["quote"], NOTE.trim_end());
+    assert_eq!(made["notes"][0]["approximate"], "lines");
+
+    for (args, error) in [
+        (&["--quote", "cat"][..], "not in"),
+        (&["--quote", "o"], "--occurrence N"),
+        (&["--quote", "o", "--occurrence", "99"], "appears"),
+        (&["--range", "0-999"], "not whole characters"),
+        (&["--range", "7-9"], "no text to mark"),
+        (&["--lines", "4"], "the file has 3 lines"),
+        (&["--lines", "3-1"], "expected A-B"),
+        (&[], "required arguments"),
+    ] {
+        env.birta()
+            .args(["--annotations", note, "--note"])
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(error));
+    }
+}
+
+#[test]
+fn note_flags_need_a_file_and_each_other() {
+    let env = Env::new();
+    env.birta()
+        .args(["--annotations", "--snapshot"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("needs a FILE"));
+    for args in [
+        &["--annotations", "note.md", "--snapshot", "--note-changes"][..],
+        &[
+            "--annotations",
+            "note.md",
+            "--note",
+            "--quote",
+            "x",
+            "--range",
+            "1-2",
+        ],
+        &["--annotations", "note.md", "--occurrence", "2"],
+        &["--since", "HEAD"],
+    ] {
+        env.birta().args(args).assert().failure();
+    }
 }

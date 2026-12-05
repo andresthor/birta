@@ -71,9 +71,9 @@ fn add_stores_the_source_quote_with_its_context() {
     assert_eq!(a.rendered_quote, "brown fox");
     assert_eq!(a.approximate, None);
 
-    let note = store.note(&path).unwrap().unwrap();
-    assert_eq!(note.path, path);
-    assert_eq!(note.annotations, vec![a]);
+    let state = store.state(&path).unwrap().unwrap();
+    assert_eq!(state.path, path);
+    assert_eq!(state.annotations, vec![a]);
 }
 
 #[test]
@@ -279,7 +279,7 @@ fn clear_by_id_reports_unknown_ids() {
     assert_eq!(done.cleared, vec![1, 3]);
     assert_eq!(done.missing, vec![7]);
     assert_eq!(done.remaining, 1);
-    let left = store.note(&path).unwrap().unwrap().annotations;
+    let left = store.state(&path).unwrap().unwrap().annotations;
     assert_eq!(left.iter().map(|a| a.id).collect::<Vec<_>>(), vec![2]);
 }
 
@@ -305,7 +305,7 @@ fn a_corrupt_state_file_is_refused_and_left_alone() {
         store.clear(&path, None),
         Err(Error::Corrupt { .. })
     ));
-    assert!(matches!(store.note(&path), Err(Error::Corrupt { .. })));
+    assert!(matches!(store.state(&path), Err(Error::Corrupt { .. })));
     assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json");
 }
 
@@ -315,7 +315,7 @@ fn a_state_file_for_another_path_is_refused() {
     let other = path.with_file_name("other.md");
     add(&store, &other, SOURCE, 3..=3, "fox").unwrap();
     fs::rename(store.state_file(&other), store.state_file(&path)).unwrap();
-    assert!(matches!(store.note(&path), Err(Error::Corrupt { .. })));
+    assert!(matches!(store.state(&path), Err(Error::Corrupt { .. })));
     assert!(matches!(
         add(&store, &path, SOURCE, 3..=3, "fox"),
         Err(Error::Corrupt { .. })
@@ -337,11 +337,11 @@ fn concurrent_adds_lose_nothing() {
             });
         }
     });
-    let note = store.note(&path).unwrap().unwrap();
-    let mut ids: Vec<u64> = note.annotations.iter().map(|a| a.id).collect();
+    let state = store.state(&path).unwrap().unwrap();
+    let mut ids: Vec<u64> = state.annotations.iter().map(|a| a.id).collect();
     ids.sort();
     assert_eq!(ids, (1..=100).collect::<Vec<_>>());
-    assert_eq!(note.next_id, 101);
+    assert_eq!(state.next_id, 101);
     // No temp file left behind
     assert_eq!(fs::read_dir(store.dir()).unwrap().count(), 2);
 }
@@ -362,9 +362,9 @@ fn concurrent_clear_and_add_keep_the_add() {
             store.clear(&path, Some(&[1])).unwrap();
         }
     });
-    let note = store.note(&path).unwrap().unwrap();
-    assert_eq!(note.annotations.len(), 20);
-    assert!(note.annotations.iter().all(|a| a.id != 1));
+    let state = store.state(&path).unwrap().unwrap();
+    assert_eq!(state.annotations.len(), 20);
+    assert!(state.annotations.iter().all(|a| a.id != 1));
 }
 
 #[test]
@@ -496,7 +496,7 @@ fn notes_lists_files_with_open_annotations() {
     add(&store, &other, SOURCE, 3..=3, "dog").unwrap();
     store.clear(&other, None).unwrap();
     fs::write(store.dir().join(format!("{:064x}.json", 0)), "junk").unwrap();
-    let (notes, unreadable) = store.notes().unwrap();
+    let (notes, unreadable) = store.files().unwrap();
     assert_eq!(notes, vec![Summary { path, count: 2 }]);
     assert_eq!(unreadable.len(), 1);
 }
@@ -521,7 +521,10 @@ fn escaped_text_cannot_push_a_state_file_past_its_cap() {
     assert!(added > 0 && added < MAX_PER_FILE);
     assert!(fs::metadata(store.state_file(&path)).unwrap().len() <= MAX_STATE_FILE);
     // Still readable and clearable
-    assert_eq!(store.note(&path).unwrap().unwrap().annotations.len(), added);
+    assert_eq!(
+        store.state(&path).unwrap().unwrap().annotations.len(),
+        added
+    );
     assert_eq!(store.clear(&path, None).unwrap().cleared.len(), added);
 }
 
@@ -568,9 +571,9 @@ fn reads_a_v1_state_file() {
     let (_tmp, store, path) = setup();
     fs::create_dir_all(store.dir()).unwrap();
     fs::write(store.state_file(&path), v1_state(&path)).unwrap();
-    let note = store.note(&path).unwrap().unwrap();
-    assert_eq!(note.next_id, 3);
-    let a = &note.annotations[0];
+    let state = store.state(&path).unwrap().unwrap();
+    assert_eq!(state.next_id, 3);
+    let a = &state.annotations[0];
     assert_eq!((a.id, a.kind), (2, Kind::Delete));
     assert_eq!(a.range, Some(Span { start: 19, end: 28 }));
     assert_eq!(&SOURCE[19..28], a.quote);
@@ -616,4 +619,205 @@ fn reanchor_by_context_measures_from_the_quote_line() {
     // Quotes on lines 5 and 10; the second copy's prefix starts on line 6, nearer the hint (5)
     let edited = format!("{block}{block}");
     assert_eq!(at(&edited, &a).lines, Some(Span { start: 5, end: 5 }));
+}
+
+fn new_note(range: std::ops::Range<usize>) -> NewNote {
+    NewNote {
+        range,
+        comment: String::new(),
+        whole_lines: false,
+        removed: None,
+    }
+}
+
+#[test]
+fn notes_are_added_together_and_anchor_like_any_annotation() {
+    let (_tmp, store, path) = setup();
+    let fox = SOURCE.find("The quick").unwrap();
+    let made = store
+        .add_notes(
+            &path,
+            SOURCE,
+            &[new_note(0..7), new_note(fox..SOURCE.len() - 1)],
+        )
+        .unwrap();
+    assert_eq!(made.iter().map(|a| a.id).collect::<Vec<_>>(), [1, 2]);
+    assert!(
+        made.iter()
+            .all(|a| a.kind == Kind::Note && a.comment.is_empty())
+    );
+    assert_eq!(made[0].quote, "# Title");
+    assert_eq!(made[0].rendered_quote, "", "whole lines are not page text");
+    assert_eq!(made[1].lines, Some(Span { start: 3, end: 3 }));
+    assert_eq!(at(SOURCE, &made[1]).status, Status::Anchored);
+    let moved = format!("Intro\n{SOURCE}");
+    assert_eq!(at(&moved, &made[1]).status, Status::Moved);
+    assert_eq!(store.state(&path).unwrap().unwrap().annotations, made);
+}
+
+#[test]
+fn a_batch_of_notes_is_all_or_nothing() {
+    let (_tmp, store, path) = setup();
+    for _ in 0..MAX_PER_FILE - 1 {
+        add(&store, &path, SOURCE, 3..=3, "fox").unwrap();
+    }
+    let two = [new_note(0..7), new_note(0..7)];
+    assert!(matches!(
+        store.add_notes(&path, SOURCE, &two),
+        Err(Error::FileFull)
+    ));
+    assert_eq!(
+        store.state(&path).unwrap().unwrap().annotations.len(),
+        MAX_PER_FILE - 1
+    );
+    assert!(
+        matches!(
+            store.add_notes(&path, SOURCE, &[new_note(7..9)]),
+            Err(Error::BadSelection)
+        ),
+        "blank text is no note"
+    );
+}
+
+#[test]
+fn the_page_cannot_add_a_note() {
+    let (_tmp, store, path) = setup();
+    let mut note = request(SOURCE, 3..=3, "fox");
+    note.kind = Kind::Note;
+    assert!(matches!(
+        store.add(&path, SOURCE, &RenderOptions::default(), &note),
+        Err(Error::NoteFromPage)
+    ));
+    assert!(!store.state_file(&path).exists());
+}
+
+#[test]
+fn only_notes_take_a_comment_and_a_bad_id_changes_nothing() {
+    let (_tmp, store, path) = setup();
+    let comment = add(&store, &path, SOURCE, 3..=3, "fox").unwrap();
+    let notes = store
+        .add_notes(&path, SOURCE, &[new_note(0..7), new_note(0..7)])
+        .unwrap();
+    let done = store
+        .comment_notes(
+            &path,
+            &[
+                (notes[0].id, "why".into()),
+                (notes[1].id, "and this".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(done[0].comment, "why");
+    assert_eq!(done[1].comment, "and this");
+
+    let bad = [(notes[0].id, "changed".into()), (comment.id, "x".into())];
+    assert!(
+        matches!(store.comment_notes(&path, &bad), Err(Error::NotANote(id)) if id == comment.id)
+    );
+    let bad = [(notes[0].id, "changed".into()), (99, "x".into())];
+    assert!(matches!(
+        store.comment_notes(&path, &bad),
+        Err(Error::NoSuchId(99))
+    ));
+    let stored = store.state(&path).unwrap().unwrap();
+    assert_eq!(stored.annotations[1].comment, "why");
+    assert_eq!(stored.annotations[0].comment, "say why");
+
+    let long = [(notes[0].id, "x".repeat(MAX_COMMENT + 1))];
+    assert!(matches!(
+        store.comment_notes(&path, &long),
+        Err(Error::TooLarge { .. })
+    ));
+}
+
+#[test]
+fn a_snapshot_is_replaced_kept_through_a_clear_and_pruned_with_its_file() {
+    let (_tmp, store, path) = setup();
+    assert!(matches!(store.read_snapshot(&path), Err(Error::NoSnapshot)));
+    store.snapshot(&path, "first").unwrap();
+    store.snapshot(&path, SOURCE).unwrap();
+    assert_eq!(store.read_snapshot(&path).unwrap(), SOURCE);
+    let snap = store.state_file(&path).with_extension("snap");
+    assert_eq!(
+        fs::metadata(&snap).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        store.files().unwrap().0,
+        [],
+        "a snapshot alone is no annotation"
+    );
+
+    add(&store, &path, SOURCE, 3..=3, "fox").unwrap();
+    store.clear(&path, None).unwrap();
+    assert_eq!(store.read_snapshot(&path).unwrap(), SOURCE);
+
+    let old = SystemTime::now() - PRUNE_AFTER - Duration::from_secs(60);
+    let state = fs::File::options()
+        .write(true)
+        .open(store.state_file(&path))
+        .unwrap();
+    state.set_modified(old).unwrap();
+    store.prune_locked(SystemTime::now()).unwrap();
+    assert!(!store.state_file(&path).exists());
+    assert!(!snap.exists());
+}
+
+#[test]
+fn a_snapshot_that_does_not_match_its_record_is_not_used() {
+    let (_tmp, store, path) = setup();
+    store.snapshot(&path, SOURCE).unwrap();
+    fs::write(store.state_file(&path).with_extension("snap"), "tampered").unwrap();
+    assert!(matches!(store.read_snapshot(&path), Err(Error::NoSnapshot)));
+}
+
+#[test]
+fn snapshots_count_toward_the_store_size() {
+    let (_tmp, store, path) = setup();
+    let big = "x".repeat(MAX_SNAPSHOT as usize);
+    assert!(matches!(
+        store.snapshot(&path, &format!("{big}x")),
+        Err(Error::TooLarge { .. })
+    ));
+    fake_state_file(&store, 1, MAX_TOTAL_BYTES - MAX_SNAPSHOT);
+    assert!(matches!(store.snapshot(&path, &big), Err(Error::Full)));
+    store.snapshot(&path, "small").unwrap();
+    // The snapshot's bytes leave too little room for a comment that fits otherwise
+    fs::OpenOptions::new()
+        .write(true)
+        .open(store.dir().join(format!("{:064x}.json", 1)))
+        .unwrap()
+        .set_len(MAX_TOTAL_BYTES - file_len(&store.state_file(&path)) - 5)
+        .unwrap();
+    assert!(matches!(
+        add(&store, &path, SOURCE, 3..=3, "fox"),
+        Err(Error::Full)
+    ));
+}
+
+#[test]
+fn a_snapshot_without_its_state_file_is_pruned() {
+    let (_tmp, store, path) = setup();
+    store.snapshot(&path, SOURCE).unwrap();
+    fs::remove_file(store.state_file(&path)).unwrap();
+    store.prune().unwrap();
+    assert!(!store.state_file(&path).with_extension("snap").exists());
+}
+
+#[test]
+fn an_old_snapshot_is_deleted_with_a_state_file_that_held_only_it() {
+    let (_tmp, store, path) = setup();
+    let other = path.with_file_name("other.md");
+    store.snapshot(&path, SOURCE).unwrap();
+    store.snapshot(&other, SOURCE).unwrap();
+    add(&store, &other, SOURCE, 3..=3, "fox").unwrap();
+    let later = SystemTime::now() + SNAPSHOT_AFTER + Duration::from_secs(60);
+    store.prune_locked(later).unwrap();
+    assert!(!store.state_file(&path).exists());
+    assert!(!store.state_file(&path).with_extension("snap").exists());
+    assert!(matches!(
+        store.read_snapshot(&other),
+        Err(Error::NoSnapshot)
+    ));
+    assert_eq!(store.state(&other).unwrap().unwrap().annotations.len(), 1);
 }
