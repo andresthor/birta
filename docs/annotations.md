@@ -8,7 +8,7 @@ Start birta with `--annotate`, or set `annotate = true` in the config, to annota
 
 - Select text in the page or in the raw view. A **Comment** and a **Delete** button show below it. **Delete** asks for the text to be deleted at once. **Comment** opens a box for your note.
 - The comment button in the file header shows how many annotations the file has. It opens the list, where an annotation can be removed. An annotation whose text is no longer in the file is listed as **Outdated**.
-- Annotated text is highlighted: comments in yellow, delete requests struck through. Click highlighted text to find it in the list. Browsers without the CSS Custom Highlight API (Firefox before 140, Safari before 17.2) show the list only.
+- Annotated text is highlighted: comments in yellow, delete requests struck through. Click highlighted text to find it in the list; click anywhere else, or press Esc, to deselect it. Browsers without the CSS Custom Highlight API (Firefox before 140, Safari before 17.2) show the list only.
 - Every open tab, on any device, shows the same annotations, including after a `--clear`.
 - If the file changed since you selected text, the annotation is refused. Your comment stays in the box: select the text again.
 - Text inside an embedded note can't be annotated here; annotate the note itself.
