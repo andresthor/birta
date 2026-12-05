@@ -587,3 +587,36 @@ async fn the_page_cannot_make_a_note() {
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert!(files_in(&f.store_dir).is_empty());
 }
+
+#[tokio::test]
+async fn notes_are_listed_with_their_kind_and_deleted_text() {
+    let f = fixture(true, false);
+    let file = f.base.join("notes.md");
+    let store = Store::new(&f.store_dir);
+    let at = NOTE.find("quick").unwrap();
+    store
+        .add_notes(
+            &file,
+            NOTE,
+            &[crate::annotations::NewNote {
+                range: at..at + 5,
+                comment: "why".into(),
+                whole_lines: false,
+                removed: Some("very".into()),
+            }],
+        )
+        .unwrap();
+    let listed = json_of(send(&f.state, request(Method::GET, "notes.md", None)).await).await;
+    let note = &listed["annotations"][0];
+    assert_eq!(note["kind"], "note");
+    assert_eq!(note["quote"], "quick");
+    assert_eq!(note["removed"], "very");
+    assert_eq!(note["utf16"], json!({ "start": at, "end": at + 5 }));
+
+    // The page dismisses a note as it removes any annotation
+    let id = note["id"].as_u64().unwrap();
+    let body = json!({ "ids": [id] });
+    let dismissed = send(&f.state, request(Method::DELETE, "notes.md", Some(&body))).await;
+    assert_eq!(dismissed.status(), StatusCode::OK);
+    assert_eq!(json_of(dismissed).await["annotations"], json!([]));
+}

@@ -266,6 +266,7 @@ fn listing(store: &Store, file: &StdPath) -> Result<Response, Error> {
                 "rendered_quote": a.rendered_quote,
                 "approximate": a.approximate,
                 "created": a.created,
+                "removed": a.removed,
             })
         })
         .collect();
