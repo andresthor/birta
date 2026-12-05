@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/hugvit/birta/compare/birta-core-v0.4.1...birta-core-v0.4.2) - 2026-12-05
+
+### Added
+
+- *(birta-core)* add locate() to map a rendered selection to source bytes
+
+### Fixed
+
+- *(birta-core)* harden locate() against inverted ranges, link titles and long inputs
+
 ## [0.4.1](https://github.com/hugvit/birta/compare/birta-core-v0.4.0...birta-core-v0.4.1) - 2026-12-05
 
 ### Fixed
