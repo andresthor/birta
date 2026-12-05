@@ -5,14 +5,17 @@ import * as os from "os";
 import * as path from "path";
 import { birtaEnv } from "../birta-env";
 
-// A note can carry any id, through a heading or raw HTML, and any raw HTML GFM allows.
-// None of it may stand in for the page's own elements or act on the page.
+// A note can carry any id, through a heading or raw HTML, and any raw HTML GFM allows. Its ids
+// take the "user-content-" prefix, as on GitHub. None of it may stand in for the page's own
+// elements, cover them or act on them.
 
 const LIVE = 3495;
 const READ_ONLY = 3496;
 const cwd = path.resolve(__dirname, "..");
 
 const procs: ChildProcess[] = [];
+// One home for the servers and the CLI, so both see the same annotations
+const env = birtaEnv();
 let dir: string;
 // Every id the page's own elements carry, read from a page with all its controls
 let chromeIds: string[] = [];
@@ -28,11 +31,38 @@ const REFRESH =
   "<title>Retitled</title>\n\n" +
   "[A link](notes.md)\n";
 
+const OVERLAY =
+  "# Overlay\n\nA line an agent noted.\n\n" +
+  '<a href="https://example.com/elsewhere" style="position:fixed;inset:0;z-index:2147483647;display:block;background:#fff">This page moved.</a>\n';
+
+const INVOKERS =
+  "# Invokers\n\n" +
+  '<div popover id="pop" style="inset:0;width:100vw;height:100vh;max-width:none;max-height:none;margin:0">COVER</div>\n\n' +
+  '<button id="open" popovertarget="pop">open</button> ' +
+  '<label for="edit-btn">edit</label> <label for="annotations-btn">annotations</label> ' +
+  '<button id="modal" commandfor="edit-dialog" command="show-modal">dialog</button>\n\n' +
+  '<svg width="10" height="10"><set href=" #icon-sun" attributeName="width" to="300"/>' +
+  '<set href="&#35;icon-moon" attributeName="width" to="300"/></svg>\n\n' +
+  "## Edit dialog title\n\n" +
+  "```\n- [ ] in a fence\n```\n\n" +
+  '<ul><li data-sourcepos="12:1-12:16"><input id="forged" type="checkbox" disabled></li></ul>\n\n' +
+  '- [ ] a task <input id="inner" type="checkbox" disabled>\n';
+
+const ANCHORS =
+  "# Anchors\n\n[To status](#status) [To named](#named)\n\n" +
+  "Filler.\n\n".repeat(150) +
+  "## Status\n\n" +
+  "Filler.\n\n".repeat(150) +
+  "## Content\n\n" +
+  "Filler.\n\n".repeat(150) +
+  '<a name="named"></a>Named.\n\n' +
+  "Filler.\n\n".repeat(150);
+
 async function serve(port: number, args: string[]) {
   const proc = spawn("cargo", ["run", "--", "--no-open", "--keep-alive", "--light", "--port", String(port), ...args], {
     cwd,
     stdio: "pipe",
-    env: birtaEnv(),
+    env,
   });
   procs.push(proc);
   for (let i = 0; i < 240; i++) {
@@ -59,6 +89,9 @@ test.beforeAll(async () => {
   dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "birta-chrome-")));
   fs.writeFileSync(path.join(dir, "notes.md"), "# Notes\n\nPlain.\n");
   fs.writeFileSync(path.join(dir, "refresh.md"), REFRESH);
+  fs.writeFileSync(path.join(dir, "overlay.md"), OVERLAY);
+  fs.writeFileSync(path.join(dir, "invokers.md"), INVOKERS);
+  fs.writeFileSync(path.join(dir, "anchors.md"), ANCHORS);
   await serve(LIVE, ["--annotate", path.join(dir, "notes.md")]);
 
   const browser = (await import("@playwright/test")).chromium;
@@ -96,12 +129,13 @@ async function touchedNoteIds(page: Page, ids: string[]): Promise<string[]> {
   return page.evaluate((ids) => {
     const content = document.getElementById("content")!;
     return ids.filter((id) => {
-      const copies = Array.from(content.querySelectorAll(`[id="${id}"]`));
+      const copies = Array.from(content.querySelectorAll(`[id="user-content-${id}"]`));
       const span = copies.find((el) => el.tagName === "SPAN");
       return (
         copies.length !== 2 ||
         !span ||
         span.textContent !== id ||
+        content.contains(document.getElementById(id)) ||
         copies.some((el) => el.hasAttribute("style") || el.hasAttribute("hidden") || el.className.includes("visible"))
       );
     });
@@ -140,7 +174,7 @@ test("a live note reusing the page's ids leaves its controls working", async ({ 
   await expect(page.locator("body > #annotate-toolbar")).toBeHidden();
 
   // A note's button with the view toggle's class is not one of its buttons
-  const noteButton = page.locator("#content #view-toggle .view-btn");
+  const noteButton = page.locator("#content #user-content-view-toggle .view-btn");
   await noteButton.dispatchEvent("click");
   await expect(page.locator("main > #source-view")).toBeHidden();
 
@@ -228,4 +262,117 @@ test("a live note's page tags don't refresh, restyle or rebase the page", async 
 
 test("a static note's page tags don't refresh, restyle or rebase the page", async ({ page }) => {
   await expectInert(page, exportStatic("refresh.md"));
+});
+
+/** Controls, among `selectors`, whose middle is covered by the note. */
+async function coveredControls(page: Page, selectors: string[]): Promise<string[]> {
+  return page.evaluate((selectors) => {
+    const content = document.getElementById("content")!;
+    return selectors.filter((selector) => {
+      const box = document.querySelector(selector)!.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      return !hit || content.contains(hit);
+    });
+  }, selectors);
+}
+
+test("a fixed note element stays inside the article", async ({ page }) => {
+  const errors = catchErrors(page);
+  await page.goto(`http://127.0.0.1:${LIVE}/view/overlay.md`);
+  await expect(page.locator("#content h1")).toHaveText("Overlay");
+  const header = ["body > header #theme-toggle", "body > header #reading-toggle", "body > header #theme-dropdown-btn"];
+  const fileHeader = ["main > .file-header #copy-md-btn", "main > .file-header #annotations-btn"];
+  expect(await coveredControls(page, [...header, ...fileHeader])).toEqual([]);
+
+  // The side list, with an agent's note in it
+  const file = path.join(dir, "overlay.md");
+  const cli = (args: string[]) => execFileSync("cargo", ["run", "-q", "--", "--annotations", file, ...args], { cwd, env });
+  cli(["--note", "--quote", "A line an agent noted."]);
+  try {
+    await page.reload();
+    await page.locator("main > .file-header #annotations-btn").click();
+    await expect(page.locator("body > #annotations-panel #notes-section")).toBeVisible();
+    const panel = ["#annotations-close", "#notes-dismiss-all", "#notes-list > li"].map((s) => `body > #annotations-panel ${s}`);
+    expect(await coveredControls(page, panel)).toEqual([]);
+    await page.locator("body > #annotations-panel #annotations-close").click();
+  } finally {
+    cli(["--clear"]);
+  }
+
+  await page.locator('main > .file-header #view-toggle [data-view="raw"]').click();
+  await expect(page.locator("main > .file-header #edit-btn")).toBeVisible();
+  expect(await coveredControls(page, ["main > .file-header #edit-btn", ...header])).toEqual([]);
+  await page.locator("main > .file-header #edit-btn").click();
+  await expect(page.locator("main > #edit-view #edit-text")).toBeVisible();
+  expect(await coveredControls(page, ["main > .file-header #edit-save", "main > .file-header #edit-cancel"])).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("a note can't open a popover or reach the page's controls by id", async ({ page }) => {
+  const errors = catchErrors(page);
+  await page.goto(`http://127.0.0.1:${LIVE}/view/invokers.md`);
+  await expect(page.locator("#content h1")).toHaveText("Invokers");
+
+  await page.locator("#content #user-content-open").click();
+  expect(await page.evaluate(() => document.querySelectorAll(":popover-open, [popover]").length)).toBe(0);
+  for (const label of await page.locator("#content label").all()) {
+    expect(await label.evaluate((l: HTMLLabelElement) => l.control)).toBeNull();
+    await label.click();
+  }
+  await page.locator("#content #user-content-modal").click();
+  // A note's own checkbox is no task toggle
+  for (const id of ["forged", "inner"]) {
+    await page.locator(`#content #user-content-${id}`).click();
+  }
+  await page.waitForTimeout(500);
+  expect(fs.readFileSync(path.join(dir, "invokers.md"), "utf8")).toBe(INVOKERS);
+  // An SVG animation can't reach the page's icons
+  for (const icon of ["#icon-sun", "#icon-moon"]) {
+    expect(await page.locator(`body > header ${icon}`).evaluate((svg: SVGSVGElement) => svg.width.animVal.value)).toBe(16);
+  }
+
+  await expect(page.locator("main > #edit-view")).toBeHidden();
+  await expect(page.locator("body > #annotations-panel")).toBeHidden();
+  expect(await page.locator("body > dialog#edit-dialog").evaluate((d: HTMLDialogElement) => d.open)).toBe(false);
+  // The dialog's name is its own title, not the note's heading of the same name
+  const title = await page.evaluate(() => {
+    const id = document.querySelector("body > dialog#edit-dialog")!.getAttribute("aria-labelledby")!;
+    return document.getElementById(id)!.closest("dialog") !== null;
+  });
+  expect(title).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+async function expectAnchors(page: Page, url: string) {
+  // On load, a hash naming one of the page's own ids still lands on the note's heading
+  await page.goto(`${url}#status`);
+  await expect(page.locator("#content #user-content-status")).toBeInViewport();
+  // The article's own id is "content": the browser's scroll there must not win
+  await page.goto(`${url}#content`);
+  await expect(page.locator("#content #user-content-content")).toBeInViewport();
+  await page.goto(url);
+  await expect(page.locator("#content #user-content-status")).not.toBeInViewport();
+  await page.locator("#content a", { hasText: "To status" }).click();
+  await expect(page.locator("#content #user-content-status")).toBeInViewport();
+  // Back at the top, the same link again: no hashchange, still a jump
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.locator("#content a", { hasText: "To status" }).click();
+  await expect(page.locator("#content #user-content-status")).toBeInViewport();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.locator("#content a", { hasText: "To named" }).click();
+  await expect(page.locator('#content [name="user-content-named"]')).toBeInViewport();
+}
+
+test("links to a live note's headings and anchors land on them", async ({ page }) => {
+  const errors = catchErrors(page);
+  await page.setViewportSize({ width: 1000, height: 600 });
+  await expectAnchors(page, `http://127.0.0.1:${LIVE}/view/anchors.md`);
+  expect(errors).toEqual([]);
+});
+
+test("links to a static note's headings and anchors land on them", async ({ page }) => {
+  const errors = catchErrors(page);
+  await page.setViewportSize({ width: 1000, height: 600 });
+  await expectAnchors(page, exportStatic("anchors.md"));
+  expect(errors).toEqual([]);
 });

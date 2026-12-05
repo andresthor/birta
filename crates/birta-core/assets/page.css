@@ -189,6 +189,8 @@ header.header.header-hidden {
 
 :where(main).container .markdown-body {
   padding: 40px;
+  /* The note's raw HTML may position itself, but never outside its article or above the page */
+  contain: paint;
 }
 
 /* File header bar — GitHub-style */

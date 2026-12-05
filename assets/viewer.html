@@ -512,8 +512,8 @@
 
     var html = document.documentElement;
     var mdBody = document.getElementById('content');
-    // The page's own element with this id. A note can reuse any id (a heading, raw HTML), and a
-    // live page keeps the note inside mdBody, so only matches outside it are the page's
+    // The page's own element with this id. A note's ids carry "user-content-"; should one still
+    // match, a live page keeps the note inside mdBody, so only matches outside it are the page's
     function chrome(id) {
       var nodes = document.querySelectorAll('[id="' + id + '"]');
       for (var i = 0; i < nodes.length; i++) {
@@ -521,6 +521,36 @@
       }
       return null;
     }
+
+    // A note's ids carry "user-content-", as on GitHub, so a link to #name lands on the note's own
+    // element; birta's ids never carry it
+    function noteTarget(hash) {
+      if (hash.length < 2) return null;
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (e) {}
+      var id = 'user-content-' + name;
+      return document.getElementById(id) || document.querySelector('a[name="' + CSS.escape(id) + '"]');
+    }
+    function scrollToNoteTarget() {
+      var target = noteTarget(location.hash);
+      if (target) target.scrollIntoView();
+    }
+    window.addEventListener('hashchange', scrollToNoteTarget);
+    // A link to the hash already in the address changes nothing, so fires no hashchange
+    mdBody.addEventListener('click', function(e) {
+      var link = e.target.closest ? e.target.closest('a[href^="#"]') : null;
+      if (link && link.hash === location.hash && noteTarget(link.hash)) {
+        e.preventDefault();
+        scrollToNoteTarget();
+      }
+    });
+    scrollToNoteTarget();
+    // The browser's own scroll to a page element of the same id can come after this script
+    window.addEventListener('load', function() {
+      var name = location.hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (e) {}
+      if (name && document.getElementById(name)) scrollToNoteTarget();
+    });
     var toggleBtn = chrome('theme-toggle');
     var iconSun = chrome('icon-sun');
     var iconMoon = chrome('icon-moon');
@@ -1697,7 +1727,7 @@
       // Answers after which no edit of this page can work
       var CLOSED = ['edits_off', 'remote', 'not_writable', 'not_served', 'gone'];
 
-      // Found by place, never by id alone: rendered headings carry ids such as "edit-text"
+      // Found by place as well as id, so no element of the note can stand in for one
       var header = document.querySelector('main > .file-header');
       var button = header.querySelector('#edit-btn');
       var actions = header.querySelector('#edit-actions');
