@@ -58,8 +58,11 @@ pub struct ServerOptions {
     pub variant_explicit: bool,
     /// Keep serving after the last tab closes, until a signal stops the process.
     pub keep_alive: bool,
-    /// Refuse checkbox toggles, the only request that writes to a served file.
+    /// Refuse every request that writes to a served file: checkbox toggles and edits.
     pub read_only: bool,
+    /// Take edits from any client that passes the Host and Origin checks, not only from
+    /// loopback without a proxy in between.
+    pub remote_edits: bool,
     /// Serve hidden paths below the served folder; secrets stay refused.
     pub allow_hidden: bool,
     /// Host names to answer to besides addresses, `localhost` and `*.ts.net`,
@@ -284,6 +287,8 @@ pub(crate) struct AppState {
     pub(crate) last_request: AtomicU64,
     pub(crate) keep_alive: bool,
     pub(crate) read_only: bool,
+    /// Edits are taken from clients beyond loopback, as through a proxy.
+    pub(crate) remote_edits: bool,
     /// Serve hidden paths below the served folder; secrets stay refused.
     pub(crate) allow_hidden: bool,
     /// Host names to answer to besides addresses, `localhost` and `*.ts.net`.
@@ -385,15 +390,19 @@ pub async fn run_stdin(markdown: &str, opts: ServerOptions) -> anyhow::Result<()
         allow_hidden: opts.allow_hidden,
         allowed_hosts: opts.allowed_hosts.clone(),
         watched_text: Default::default(),
+        remote_edits: opts.remote_edits,
         annotations: None,
         annotations_tx: broadcast::channel(16).0,
         last_request: AtomicU64::new(now_secs()),
     });
 
     let app = router(state.clone());
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(state))
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(state))
+    .await?;
 
     Ok(())
 }
@@ -483,6 +492,7 @@ pub async fn start(
         allowed_hosts: opts.allowed_hosts.clone(),
         watched_text: Default::default(),
         last_request: AtomicU64::new(now_secs),
+        remote_edits: opts.remote_edits,
         annotations: opts.annotations,
         annotations_tx: broadcast::channel(16).0,
     });
@@ -513,9 +523,12 @@ pub async fn start(
     };
 
     let app = router(state.clone());
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(state))
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(state))
+    .await?;
 
     Ok(())
 }
@@ -556,9 +569,12 @@ async fn serve_diff(
 ) -> anyhow::Result<()> {
     let (state, _debouncer) = diff_state(source, opts)?;
     let app = router(state.clone());
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(state))
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(state))
+    .await?;
 
     Ok(())
 }
@@ -615,6 +631,7 @@ fn diff_state(
         allow_hidden: opts.allow_hidden,
         allowed_hosts: opts.allowed_hosts.clone(),
         watched_text: Default::default(),
+        remote_edits: opts.remote_edits,
         annotations: None,
         annotations_tx: broadcast::channel(16).0,
         last_request: AtomicU64::new(now_secs()),
@@ -722,6 +739,10 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
                 .post(crate::annotate::add)
                 .delete(crate::annotate::remove),
         )
+        .route(
+            "/api/source/{*path}",
+            get(crate::edit::source).put(crate::edit::save),
+        )
         // Guards only the routes above; add routes a foreign page could abuse there
         .route_layer(middleware::from_fn(reject_cross_origin))
         .route("/", get(index_handler))
@@ -777,7 +798,7 @@ async fn reject_foreign_host(
 
 /// The name in a Host header, lowercased and without port or trailing dot;
 /// `None` when it isn't a well-formed host.
-fn host_name(host: &str) -> Option<String> {
+pub(crate) fn host_name(host: &str) -> Option<String> {
     let name = if let Some(rest) = host.strip_prefix('[') {
         let (ip, after) = rest.split_once(']')?;
         let port_ok = after.is_empty()
@@ -919,6 +940,7 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
         static_mode: false,
         read_only: state.read_only,
         annotate: false,
+        edit: false,
         keybindings_json: &state.keybindings_json,
         current_path: None,
         rev: "",
@@ -1088,6 +1110,7 @@ async fn view_handler(Path(path): Path<String>, State(state): State<Arc<AppState
         static_mode: false,
         read_only: state.read_only,
         annotate: state.annotations.is_some() && !file.text,
+        edit: crate::edit::edits_on(&state) && !file.text,
         keybindings_json: &state.keybindings_json,
         current_path: Some(&path),
         rev: &file.rev,
@@ -1673,6 +1696,7 @@ pub(crate) mod tests {
             allow_hidden: false,
             allowed_hosts: Vec::new(),
             watched_text: Default::default(),
+            remote_edits: false,
             annotations: None,
             annotations_tx: broadcast::channel(16).0,
         })
@@ -2163,6 +2187,7 @@ pub(crate) mod tests {
             allow_hidden,
             allowed_hosts: Vec::new(),
             watched_text: Default::default(),
+            remote_edits: false,
             annotations: None,
             annotations_tx: broadcast::channel(16).0,
         });
@@ -2328,6 +2353,7 @@ pub(crate) mod tests {
             allow_hidden: false,
             allowed_hosts: Vec::new(),
             watched_text: Default::default(),
+            remote_edits: false,
             annotations: None,
             annotations_tx: broadcast::channel(16).0,
         });
@@ -2458,6 +2484,7 @@ pub(crate) mod tests {
             read_only: false,
             allow_hidden: false,
             allowed_hosts: Vec::new(),
+            remote_edits: false,
             annotations: None,
         }
     }

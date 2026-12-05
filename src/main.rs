@@ -87,7 +87,7 @@ struct Cli {
     #[arg(long, help_heading = "Server")]
     no_open: bool,
 
-    /// Never write to served files: checkboxes can't be toggled
+    /// Never write to served files: checkboxes can't be toggled and edits are refused
     #[arg(long, help_heading = "Server")]
     read_only: bool,
 
@@ -354,6 +354,7 @@ async fn main() -> anyhow::Result<()> {
             read_only: merged.read_only,
             allow_hidden: cli.allow_hidden,
             allowed_hosts: cli.allow_hosts.clone(),
+            remote_edits: merged.remote_edits,
             annotations: None,
         };
         let Some(spec) = diff_spec else {
@@ -384,6 +385,7 @@ async fn main() -> anyhow::Result<()> {
             read_only: merged.read_only,
             allow_hidden: cli.allow_hidden,
             allowed_hosts: cli.allow_hosts.clone(),
+            remote_edits: merged.remote_edits,
             annotations: None,
         };
         return birta::server::run_stdin(&markdown, opts).await;
@@ -446,6 +448,7 @@ async fn main() -> anyhow::Result<()> {
         read_only: merged.read_only,
         allow_hidden: cli.allow_hidden,
         allowed_hosts: cli.allow_hosts.clone(),
+        remote_edits: merged.remote_edits,
         annotations: merged
             .annotate
             .then(birta::annotations::Store::open_default)

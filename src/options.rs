@@ -43,6 +43,8 @@ pub struct MergedOptions {
     pub read_only: bool,
     /// Readers may leave annotations, kept in birta's state directory.
     pub annotate: bool,
+    /// Edits are taken from beyond loopback; a config key only.
+    pub remote_edits: bool,
     pub enable_swap: bool,
     pub enable_toggle: bool,
     pub show_header: bool,
@@ -123,6 +125,7 @@ pub fn merge(cli: CliOptions, config: &Config) -> MergedOptions {
         raw_mode,
         read_only,
         annotate,
+        remote_edits: config.remote_edits.unwrap_or(false),
         enable_swap,
         enable_toggle,
         show_header,
@@ -212,6 +215,16 @@ mod tests {
         };
         assert!(merge(CliOptions::default(), &config).annotate);
         assert!(!merge(CliOptions::default(), &default_config()).annotate);
+    }
+
+    #[test]
+    fn merge_remote_edits_from_config_only() {
+        let config = Config {
+            remote_edits: Some(true),
+            ..default_config()
+        };
+        assert!(merge(CliOptions::default(), &config).remote_edits);
+        assert!(!merge(CliOptions::default(), &default_config()).remote_edits);
     }
 
     #[test]
