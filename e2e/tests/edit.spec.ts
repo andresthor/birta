@@ -439,6 +439,14 @@ test("annotation controls hide while the editor is open", async ({ page }) => {
   await expect(editText).toBeVisible();
   await editText.press("Escape");
   await expect(editText).toBeHidden();
+  // The selection survives the edit, and the rendered view has its highlights back
+  await expect(page.locator(".annotation-item.active")).toHaveCount(1);
+  await page.keyboard.press("u");
+  await expect(page.locator("#content")).toBeVisible();
+  expect(await page.evaluate(() => {
+    const h = CSS.highlights.get("birta-comment");
+    return h ? Array.from(h).filter((r) => !r.collapsed && document.querySelector("#content")!.contains(r.startContainer)).length : 0;
+  })).toBe(1);
 });
 
 test("a link to a heading still scrolls there on load", async ({ page }) => {

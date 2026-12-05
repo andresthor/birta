@@ -1381,6 +1381,7 @@
       }
 
       document.addEventListener('click', function(e) {
+        if (editor && editor.isOpen()) return;
         var id = hitAt(e);
         if (id !== null) { focus(id, 'page'); return; }
         if (activeId === null) return;
@@ -1893,6 +1894,8 @@
         showButton();
         mdBody.appendChild(stash);
         stash = null;
+        // Taking the page out collapsed the annotation ranges in it
+        if (annotator) annotator.contentChanged();
         if (held) {
           var page = held;
           held = null;
