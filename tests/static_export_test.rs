@@ -459,3 +459,52 @@ fn bundle_stops_when_a_text_page_and_a_markdown_page_collide() {
     let err = export_bundle(&base.join("index.md"), base, out.path(), &opts(&theme)).unwrap_err();
     assert!(err.to_string().contains("output path collision"), "{err}");
 }
+
+#[test]
+fn bundle_never_holds_a_raw_file_that_could_run_script() {
+    let src = tempdir().unwrap();
+    let base = src.path();
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script><rect width=\"1\" height=\"1\"/></svg>";
+    write(
+        &base.join("index.md"),
+        "![logo](img/logo.svg)\n\n<img src=\"img/raw.svg\">\n\n[source](img/logo.svg)\n\n![page](page.html) ![feed](feed.xml) ![big](big.svg)\n",
+    );
+    write(&base.join("img/logo.svg"), svg);
+    write(&base.join("img/raw.svg"), svg);
+    write(&base.join("page.html"), "<script>alert(1)</script>");
+    write(&base.join("feed.xml"), "<?xml version=\"1.0\"?><feed/>");
+    write(
+        &base.join("big.svg"),
+        &format!("<svg>{}</svg>", " ".repeat(1024 * 1024)),
+    );
+
+    let out = tempdir().unwrap();
+    let theme = test_theme();
+    export_bundle(&base.join("index.md"), base, out.path(), &opts(&theme)).unwrap();
+
+    let index = fs::read_to_string(out.path().join("index.html")).unwrap();
+    // Embedded SVGs are inlined, where an <img> never runs their script
+    assert_eq!(
+        index.matches("src=\"data:image/svg+xml,").count(),
+        2,
+        "{index}"
+    );
+    assert!(only_birta_scripts(&index));
+    // A link to an SVG shows its source
+    assert!(index.contains("href=\"img/logo.svg.html\""));
+    let source = fs::read_to_string(out.path().join("img/logo.svg.html")).unwrap();
+    let text: String = source
+        .split('<')
+        .map(|part| part.split_once('>').map_or(part, |(_, after)| after))
+        .collect();
+    assert!(only_birta_scripts(&source) && text.contains("&lt;script&gt;alert(1)"));
+    for raw in [
+        "img/logo.svg",
+        "img/raw.svg",
+        "page.html",
+        "feed.xml",
+        "big.svg",
+    ] {
+        assert!(!out.path().join(raw).exists(), "{raw} was copied raw");
+    }
+}

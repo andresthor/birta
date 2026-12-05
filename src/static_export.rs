@@ -75,16 +75,68 @@ fn is_text_link(base_dir: &Path, page_dir: &Path, link: &str, allow_hidden: bool
         && render::is_showable(&canonical).unwrap_or(false)
 }
 
-/// Images stay assets, even an SVG that is technically text.
-fn is_image(path: &Path) -> bool {
+fn extension(path: &Path) -> String {
     path.extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .is_some_and(|ext| {
-            matches!(
-                ext.as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" | "avif" | "bmp"
-            )
-        })
+        .unwrap_or_default()
+}
+
+/// Raster images stay assets; an SVG is text, so a link to one shows its source.
+fn is_image(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "avif" | "bmp"
+    )
+}
+
+/// Types a browser runs script in when the file is opened on its own. The
+/// bundle never holds one as a raw file: there is no server to sandbox it.
+fn is_active(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "html"
+            | "htm"
+            | "xhtml"
+            | "xht"
+            | "shtml"
+            | "svg"
+            | "svgz"
+            | "xml"
+            | "xsl"
+            | "xslt"
+            | "mht"
+            | "mhtml"
+    )
+}
+
+/// SVGs embedded in a page this large or smaller are inlined.
+const INLINE_SVG_LIMIT: u64 = 1024 * 1024;
+
+/// `src`, an image relative to a page in `page_dir`, as a `data:` URL when it
+/// is an SVG inside the base that birta serves. An `<img>` never runs an
+/// SVG's script, and the bundle then needs no raw copy.
+fn svg_data_url(base_dir: &Path, page_dir: &Path, src: &str, allow_hidden: bool) -> Option<String> {
+    if extension(Path::new(src)) != "svg" || src.contains("://") || src.starts_with('/') {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(page_dir.join(src)).ok()?;
+    let inside = canonical.strip_prefix(base_dir).ok()?;
+    if crate::safety::is_refused(inside, allow_hidden)
+        || crate::safety::is_refused(Path::new(src), allow_hidden)
+        || std::fs::metadata(&canonical).ok()?.len() > INLINE_SVG_LIMIT
+    {
+        return None;
+    }
+    let svg = std::fs::read(&canonical).ok()?;
+    let mut url = String::from("data:image/svg+xml,");
+    for byte in svg {
+        if byte.is_ascii_alphanumeric() || b"-._~=:/;,".contains(&byte) {
+            url.push(byte as char);
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Some(url)
 }
 
 /// Export `entry` and every reachable relative `.md` or text-file link into `out_dir`.
@@ -223,7 +275,13 @@ pub fn export_bundle(
                     .entry(target)
                     .or_insert_with(|| is_text_link(&base_dir, &page_dir, link, opts.allow_hidden))
             };
-            let (html, references) = render::render_bundle_with(&markdown, style, &is_text);
+            let inline_image =
+                |src: &str| svg_data_url(&base_dir, &page_dir, src, opts.allow_hidden);
+            let links = render::BundleLinks {
+                is_text: &is_text,
+                inline_image: &inline_image,
+            };
+            let (html, references) = render::render_bundle_with(&markdown, style, links);
             let source = render::render_source(&markdown, syntax);
             (
                 html,
@@ -315,6 +373,13 @@ pub fn export_bundle(
         // `[x](docs/)`) is not a copyable asset and must not abort the export.
         if !canonical.is_file() {
             eprintln!("birta: warning: skipping non-file asset: {}", rel.display());
+            continue;
+        }
+        if is_active(&canonical) || is_active(&rel) {
+            eprintln!(
+                "birta: warning: not copying {}: opened on its own, it could run script",
+                rel.display()
+            );
             continue;
         }
         let safe_rel = safe_rel.to_path_buf();
