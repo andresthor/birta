@@ -1731,9 +1731,10 @@
         cancelBtn.textContent = isDirty ? 'Cancel changes' : 'Close';
       }
 
-      // The server's text in the textarea, which folds CRLF to LF; a save puts the CRLF and BOM back
+      // The server's text in the textarea, which folds CRLF to LF; a save puts the CRLF and BOM back.
+      // The server re-adds a BOM only to text without one, so a second BOM stays in the text
       function setText(text, rev) {
-        textarea.value = String(text).replace(/^\uFEFF/, '');
+        textarea.value = String(text).replace(/^\uFEFF(?!\uFEFF)/, '');
         baseline = textarea.value;
         baseRev = rev;
         ownRevs = [rev];
