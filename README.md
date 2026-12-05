@@ -151,7 +151,7 @@ birta --static README.md                 # writes a temp birta-README/ folder an
 birta --static --out ./site README.md    # writes the bundle to ./site
 ```
 
-The bundle mirrors your source tree as `.html` files with relative links, so it works offline and can be zipped or moved. A linked text file becomes a code page beside it (`LICENSE` as `LICENSE.html`, `app.toml` as `app.toml.html`), and a text file can be the entry too. Links inside a text file are not followed. A text file and a markdown file that would land on the same page, such as `LICENSE` and `LICENSE.md`, stop the export with a collision error. An embedded SVG up to 1 MiB is inlined into its page as an image, and a link to one shows its source. Only inert files are copied into the bundle: images, fonts, audio, video, PDFs and archives. A browser could run script in anything else opened on its own (`.html`, `.svg`, `.xml`, extensionless files), so those are left out with a warning. Re-exporting an older bundle changes some URLs: a text entry is now `notes.txt.html`, not `notes.html`, and linked text files are pages rather than raw copies; export into an empty folder to drop the old files.
+The bundle mirrors your source tree as `.html` files with relative links, so it works offline and can be zipped or moved. A linked text file becomes a code page beside it (`LICENSE` as `LICENSE.html`, `app.toml` as `app.toml.html`), and a text file can be the entry too. Links inside a text file are not followed. A text file and a markdown file that would land on the same page, such as `LICENSE` and `LICENSE.md`, stop the export with a collision error. An embedded SVG up to 1 MiB is inlined into its page as an image, and a link to one shows its source. Only inert files are copied into the bundle: images, fonts, audio, video, PDFs, office documents and archives, and only when their first bytes are binary. A browser could run script in anything else opened on its own (`.html`, `.svg`, `.xml`, extensionless files, or a text file behind an image's extension), so those are left out with a warning. Re-exporting an older bundle changes some URLs: a text entry is now `notes.txt.html`, not `notes.html`, and linked text files are pages rather than raw copies; export into an empty folder to drop the old files.
 
 Diff two files, live: the view updates when either file changes:
 
@@ -230,7 +230,7 @@ birta --keep-alive --port 8080 notes.md
 
 birta then stops only on Ctrl-C or SIGTERM. An open page reconnects by itself and shows any changes it missed. birta listens on `127.0.0.1` only, so put a proxy such as Tailscale Serve in front of it to reach it from another device. The proxy must pass the original `Host` header through: birta refuses live updates to a page whose origin doesn't match it.
 
-birta answers only requests addressed to an IP address, `localhost` (or a `*.localhost` name) or a Tailscale name (`*.ts.net`). This stops a web page from reaching it by pointing its own domain at `127.0.0.1` (DNS rebinding). `*.ts.net` is trusted because only Tailscale publishes those names, at its own addresses. Behind a proxy with another name, allow that name; a leading dot allows every name below it:
+birta answers only requests addressed to an IP address, `localhost` (or a `*.localhost` name) or a Tailscale name (`*.ts.net`). This stops a web page from reaching it by pointing its own domain at `127.0.0.1` (DNS rebinding). `*.ts.net` is trusted because only Tailscale publishes those names, at its own addresses; that also trusts the admins of any tailnet this machine is in, so pin yours with `--allow-host .tailXXXX.ts.net` to narrow it. Behind a proxy with another name, allow that name; a leading dot allows every name below it:
 
 ```bash
 birta --allow-host notes.example.org --keep-alive notes.md
@@ -255,7 +255,7 @@ birta --allow-hidden README.md   # README links to .github/workflows/ci.yml
 
 Secret-shaped paths are refused even then, and birta won't start on one: `.env*`, `.git` (folder or file), `.git-credentials`, `.ssh`, `.gnupg`, `.aws`, `.docker`, `.kube`, `.config/gh`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.vault-token`, `.htpasswd`, `credentials` (`.json`, `.toml`), ssh keys (`id_*` with no extension or `.pub`), and `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.pfx`, `*.ppk`, `*.jks`, `*.keystore`, `*.kdbx`. The same rules apply to `--static`, which neither follows nor copies refused paths, to live reload, and to checkbox toggles, which only write to markdown files birta serves.
 
-No file shown through birta can run code. Script in a markdown file (`<script>`, `onerror=`, `javascript:` links) is blocked by a Content Security Policy that lets only birta's own scripts run. Files opened directly (an SVG under `/local/`) are sandboxed.
+No file shown through birta can run code. Script in a markdown file (`<script>`, `onerror=`, `javascript:` links) is blocked by a Content Security Policy that lets only birta's own scripts run. Files opened directly (an SVG under `/local/`) are sandboxed. Pages frame only `https:` content, so an `<iframe>` of an `http:` address or a local file stays empty.
 
 List all available themes:
 

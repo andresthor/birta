@@ -57,7 +57,8 @@ pub struct ServerOptions {
     pub read_only: bool,
     /// Serve hidden paths below the served folder; secrets stay refused.
     pub allow_hidden: bool,
-    /// Host names to answer to besides addresses, `localhost` and `*.ts.net`.
+    /// Host names to answer to besides addresses, `localhost` and `*.ts.net`,
+    /// each as [`parse_allowed_host`] returns it.
     pub allowed_hosts: Vec<String>,
 }
 
@@ -724,12 +725,13 @@ async fn reject_foreign_host(
     if !LOGGED.swap(true, Ordering::Relaxed) {
         eprintln!("birta: refused a request for Host {host:?}; allow it with --allow-host");
     }
-    let name = host_name(host).unwrap_or_default();
-    (
-        StatusCode::FORBIDDEN,
-        format!("birta doesn't answer to the host name {name:?}. If you reached it through a proxy, start birta with --allow-host {name}\n"),
-    )
-        .into_response()
+    let hint = match host_name(host) {
+        Some(name) => format!(
+            "birta doesn't answer to the host name {name:?}. If you reached it through a proxy, start birta with --allow-host {name}\n"
+        ),
+        None => "birta doesn't answer to this Host header\n".to_string(),
+    };
+    (StatusCode::FORBIDDEN, hint).into_response()
 }
 
 /// The name in a Host header, lowercased and without port or trailing dot;
@@ -795,6 +797,12 @@ pub fn parse_allowed_host(value: &str) -> Result<String, String> {
         None => (false, value),
     };
     let name = host_name(rest).ok_or_else(|| format!("not a host name: {value:?}"))?;
+    // A suffix as short as `.com` would let a whole TLD rebind
+    if suffix && !name.contains('.') {
+        return Err(format!(
+            "a suffix needs at least two labels, as .example.org: {value:?}"
+        ));
+    }
     Ok(if suffix { format!(".{name}") } else { name })
 }
 
@@ -3079,6 +3087,7 @@ mod tests {
             assert_eq!(parse_allowed_host(value).as_deref(), Ok(parsed), "{value}");
         }
         assert!(parse_allowed_host("not a host").is_err());
+        assert!(parse_allowed_host(".com").is_err() && parse_allowed_host("*.org").is_err());
     }
 
     #[tokio::test]

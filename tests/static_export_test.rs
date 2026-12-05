@@ -34,6 +34,9 @@ fn opts<'a>(theme: &'a ResolvedTheme) -> BundleOptions<'a> {
     }
 }
 
+/// The first bytes of a real PNG: the bundle copies only files that start binary.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
 fn write(path: &Path, contents: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
@@ -51,7 +54,8 @@ fn bundle_nested_backlink_and_image() {
         &base.join("docs/a.md"),
         "# A\n\n[back](../index.md)\n\n![pic](../img/x.png)\n",
     );
-    write(&base.join("img/x.png"), "PNGDATA");
+    fs::create_dir_all(base.join("img")).unwrap();
+    fs::write(base.join("img/x.png"), PNG).unwrap();
 
     let out = tempdir().unwrap();
     let theme = test_theme();
@@ -65,8 +69,8 @@ fn bundle_nested_backlink_and_image() {
     assert!(out.path().join("docs/a.html").is_file());
     assert!(out.path().join("img/x.png").is_file());
     assert_eq!(
-        fs::read_to_string(out.path().join("img/x.png")).unwrap(),
-        "PNGDATA",
+        fs::read(out.path().join("img/x.png")).unwrap(),
+        PNG,
         "asset copied verbatim"
     );
 
@@ -204,7 +208,7 @@ fn bundle_dedupes_shared_asset() {
     let base = src.path();
     write(&base.join("index.md"), "[p](page.md)\n\n![l](logo.png)\n");
     write(&base.join("page.md"), "![l](logo.png)\n");
-    write(&base.join("logo.png"), "LOGO");
+    fs::write(base.join("logo.png"), PNG).unwrap();
 
     let out = tempdir().unwrap();
     let theme = test_theme();
@@ -226,7 +230,8 @@ fn bundle_resolves_downward_and_nested_raw_html_image() {
         &base.join("docs/a.md"),
         "# A\n\n<img src=\"img/pic.png\">\n",
     );
-    write(&base.join("docs/img/pic.png"), "PIC");
+    fs::create_dir_all(base.join("docs/img")).unwrap();
+    fs::write(base.join("docs/img/pic.png"), PNG).unwrap();
 
     let out = tempdir().unwrap();
     let theme = test_theme();
@@ -564,4 +569,26 @@ fn bundle_does_not_hang_on_a_fifo_named_like_an_svg() {
     let theme = test_theme();
     let result = export_bundle(&base.join("index.md"), base, out.path(), &opts(&theme)).unwrap();
     assert_eq!((result.pages, result.assets), (1, 0));
+}
+
+#[test]
+fn bundle_does_not_copy_text_behind_an_inert_extension() {
+    let src = tempdir().unwrap();
+    let base = src.path();
+    write(
+        &base.join("index.md"),
+        "![a](font.woff2) ![b](clip.mov) ![c](bom.png) ![d](real.png)\n",
+    );
+    write(
+        &base.join("font.woff2"),
+        "<html><script>alert(1)</script></html>",
+    );
+    write(&base.join("clip.mov"), "  \n<svg onload=alert(1)>");
+    write(&base.join("bom.png"), "\u{feff}<script>alert(1)</script>");
+    fs::write(base.join("real.png"), PNG).unwrap();
+    let out = tempdir().unwrap();
+    let theme = test_theme();
+    let result = export_bundle(&base.join("index.md"), base, out.path(), &opts(&theme)).unwrap();
+    assert_eq!(result.assets, 1);
+    assert!(out.path().join("real.png").is_file());
 }

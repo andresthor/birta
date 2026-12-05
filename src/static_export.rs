@@ -105,36 +105,36 @@ fn is_image(path: &Path) -> bool {
 /// the only ones the bundle copies raw, as no server sandboxes them there. A
 /// browser may sniff anything else, extensionless files included, as HTML.
 fn is_inert(path: &Path) -> bool {
-    is_image(path)
-        || matches!(
-            extension(path).as_str(),
-            "woff"
-                | "woff2"
-                | "ttf"
-                | "otf"
-                | "mp3"
-                | "ogg"
-                | "oga"
-                | "wav"
-                | "flac"
-                | "m4a"
-                | "aac"
-                | "opus"
-                | "mp4"
-                | "m4v"
-                | "webm"
-                | "mov"
-                | "ogv"
-                | "pdf"
-                | "zip"
-                | "gz"
-                | "tgz"
-                | "tar"
-                | "7z"
-                | "xz"
-                | "bz2"
-                | "zst"
-        )
+    is_image(path) || INERT_EXTENSIONS.contains(&extension(path).as_str())
+}
+
+/// Fonts, media, documents and archives: types browsers download or play.
+const INERT_EXTENSIONS: &[&str] = &[
+    "woff", "woff2", "ttf", "otf", "mp3", "ogg", "oga", "wav", "flac", "m4a", "aac", "opus", "mp4",
+    "m4v", "webm", "mov", "ogv", "pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "zip",
+    "gz", "tgz", "tar", "7z", "xz", "bz2", "zst", "rar",
+];
+
+/// Whether a browser could sniff `path` as a page whatever its extension
+/// says: its head reads as text, or starts with markup. Real images, fonts,
+/// media and archives are binary from their first bytes.
+fn could_be_sniffed_as_page(path: &Path) -> bool {
+    use std::io::Read;
+
+    let mut head = Vec::with_capacity(birta_core::text::SNIFF_LEN);
+    let read = std::fs::File::open(path).and_then(|file| {
+        file.take(birta_core::text::SNIFF_LEN as u64)
+            .read_to_end(&mut head)
+    });
+    if read.is_err() {
+        return true;
+    }
+    let body = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&head);
+    let markup = body
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'<');
+    markup || birta_core::text::looks_like_text(&head)
 }
 
 /// SVGs embedded in a page this large or smaller are inlined.
@@ -145,11 +145,6 @@ const INLINE_SVG_LIMIT: u64 = 1024 * 1024;
 /// page CSP keeps a `data:` frame from loading, so the bundle needs no raw copy.
 fn svg_data_url(canonical: &Path) -> Option<String> {
     if std::fs::metadata(canonical).ok()?.len() > INLINE_SVG_LIMIT {
-        eprintln!(
-            "birta: warning: not inlining {}: over {} KiB, so the image won't show",
-            canonical.display(),
-            INLINE_SVG_LIMIT / 1024
-        );
         return None;
     }
     let svg = std::fs::read(canonical).ok()?;
@@ -415,9 +410,17 @@ pub fn export_bundle(
             eprintln!("birta: warning: skipping non-file asset: {}", rel.display());
             continue;
         }
-        if !is_inert(&canonical) || !is_inert(&rel) {
+        if extension(&canonical) == "svg" {
             eprintln!(
-                "birta: warning: not copying {}: only images, fonts, media, PDFs and archives are copied, as a browser could run script in anything else",
+                "birta: warning: not copying {}: SVGs are inlined up to {} KiB, so this image won't show",
+                rel.display(),
+                INLINE_SVG_LIMIT / 1024
+            );
+            continue;
+        }
+        if !is_inert(&canonical) || !is_inert(&rel) || could_be_sniffed_as_page(&canonical) {
+            eprintln!(
+                "birta: warning: not copying {}: only images, fonts, media, documents and archives are copied, as a browser could run script in anything else",
                 rel.display()
             );
             continue;
