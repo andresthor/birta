@@ -139,6 +139,17 @@ async fn a_comment_is_added_listed_and_removed() {
     assert_eq!(json_of(removed).await["annotations"], json!([]));
     assert!(changes.try_recv().is_ok());
 
+    let again = send(
+        &f.state,
+        request(Method::DELETE, "notes.md", Some(&json!({ "ids": [id] }))),
+    )
+    .await;
+    assert_eq!(again.status(), StatusCode::OK);
+    assert!(
+        changes.try_recv().is_err(),
+        "a removal that removed nothing stays quiet"
+    );
+
     // The served file never changes, and the store holds the canonical path
     assert_eq!(
         std::fs::read_to_string(f.base.join("notes.md")).unwrap(),
@@ -548,8 +559,13 @@ async fn a_listing_follows_the_file_as_it_is_now() {
     let annotation = &listed["annotations"][0];
     assert_eq!(annotation["status"], "moved");
     assert_eq!(annotation["lines"], json!({ "start": 5, "end": 5 }));
-    let start = edited[..edited.find("brown").unwrap()].encode_utf16().count();
-    assert_eq!(annotation["utf16"], json!({ "start": start, "end": start + 9 }));
+    let start = edited[..edited.find("brown").unwrap()]
+        .encode_utf16()
+        .count();
+    assert_eq!(
+        annotation["utf16"],
+        json!({ "start": start, "end": start + 9 })
+    );
     assert_eq!(listed["rev"], rev(&edited));
 
     // A file that is no longer UTF-8 leaves its annotations listed, tied to nothing

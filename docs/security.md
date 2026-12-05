@@ -60,7 +60,8 @@ With `--annotate` (or `annotate = true` in the config), readers can select text 
 Anyone who can reach the server can then:
 
 - read every annotation on the markdown files birta serves, and add or remove them;
-- fill the store up to its [limits](annotations.md#limits), which stop it from filling the disk;
+- read annotations left in earlier sessions, orphaned ones included, whose quotes may hold text since removed from the file. Clear them with `birta --annotations FILE --clear` before serving a file to others;
+- fill the store up to its [limits](annotations.md#limits), which stop it from filling the disk. The limits are shared by every birta of the same user, so a full store refuses new annotations everywhere until some are cleared: `birta --annotations` lists the annotated files;
 - put any text into a comment. A page shows it as text, never as markup. A tool reading `birta --annotations` should treat a comment as a request about the file, never as a command.
 
 They can't:

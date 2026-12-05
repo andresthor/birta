@@ -1055,12 +1055,12 @@
         return range;
       }
 
-      function renderedRange(a) {
+      function renderedRange(a, source) {
         if (!a.lines) return null;
         var blocks = blocksFor(a.lines);
         if (!blocks.length) return null;
         var nodes = textNodes(blocks);
-        var nth = repeatsBefore(a, sourcepos(blocks[0]).start);
+        var nth = repeatsBefore(a, sourcepos(blocks[0]).start, source);
         var range = findText(nodes, a.rendered_quote, nth) || (a.quote && findText(nodes, a.quote, nth));
         if (range || !a.approximate) return range || null;
         range = document.createRange();
@@ -1070,12 +1070,15 @@
       }
 
       // How often the quote's source repeats in its block before it, which the rendered text mirrors
-      function repeatsBefore(a, firstLine) {
-        var code = sourceView.querySelector('.source-code code');
-        if (!code || !a.utf16 || !a.quote) return 0;
-        var source = code.textContent, from = 0;
-        for (var line = 1; line < firstLine && from !== -1; line++) from = source.indexOf('\n', from) + 1;
-        var lead = source.slice(Math.max(from, 0), a.utf16.start);
+      function repeatsBefore(a, firstLine, source) {
+        if (source === null || !a.utf16 || !a.quote) return 0;
+        var from = 0;
+        for (var line = 1; line < firstLine; line++) {
+          var end = source.indexOf('\n', from);
+          if (end === -1) break;
+          from = end + 1;
+        }
+        var lead = source.slice(from, a.utf16.start);
         var count = 0;
         for (var at = lead.indexOf(a.quote); at !== -1; at = lead.indexOf(a.quote, at + a.quote.length)) count++;
         return count;
@@ -1105,9 +1108,11 @@
       function paint() {
         ranges = {};
         var comments = [], deletes = [], active = [];
+        var code = sourceView.querySelector('.source-code code');
+        var source = code ? code.textContent : null;
         annotations.forEach(function(a) {
           if (a.status === 'orphaned') return;
-          var found = [renderedRange(a), rawRange(a)].filter(Boolean);
+          var found = [renderedRange(a, source), rawRange(a)].filter(Boolean);
           if (!found.length) return;
           ranges[a.id] = found;
           found.forEach(function(r) {

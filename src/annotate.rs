@@ -136,12 +136,21 @@ pub(crate) async fn remove(
         let message = format!("name between 1 and {MAX_IDS} annotation ids");
         return refusal(StatusCode::BAD_REQUEST, &message);
     }
+    // A removal that matched nothing changed nothing, so the other tabs needn't hear of it
+    let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cleared = Arc::clone(&changed);
     let response = blocking(move || {
-        store.clear(&file, Some(&removal.ids))?;
+        let done = store.clear(&file, Some(&removal.ids))?;
+        cleared.store(
+            !done.cleared.is_empty(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         listing(&store, &file)
     })
     .await;
-    announce(&state, &response);
+    if changed.load(std::sync::atomic::Ordering::Relaxed) {
+        announce(&state, &response);
+    }
     response
 }
 

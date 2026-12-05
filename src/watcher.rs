@@ -8,6 +8,7 @@ use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_mini::{DebouncedEventKind, Debouncer, new_debouncer, new_debouncer_opt};
 use tokio::sync::broadcast;
 
+use crate::annotations::Store;
 use crate::diff_tree::{Job, WatchPaths};
 use crate::render;
 use crate::server::{AppState, ContentUpdate, DiffSource};
@@ -558,10 +559,9 @@ fn identity(path: &Path) -> Option<Identity> {
 /// Watches the annotation store's folder, so tabs hear of changes made by `birta --annotations
 /// --clear` or another birta. The folder is created first, as a watch needs it to exist.
 pub(crate) fn watch_annotations(
-    store: &crate::annotations::Store,
+    store: &Store,
     tx: broadcast::Sender<()>,
 ) -> anyhow::Result<Watcher> {
-    use crate::annotations::Store;
     store.ensure_dir()?;
     let mut debouncer = new_debouncer(
         Duration::from_millis(200),
