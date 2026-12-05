@@ -1724,7 +1724,7 @@ pub(crate) mod tests {
         assert_eq!(response.status(), 200);
 
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        let html = String::from_utf8(body.to_vec()).unwrap();
+        let html = crate::template::unscript(std::str::from_utf8(&body).unwrap());
         assert!(
             html.contains("markdown-body"),
             "response should contain markdown-body class"
@@ -3117,6 +3117,7 @@ pub(crate) mod tests {
             "meta must match the header"
         );
         // Every script birta wrote carries the nonce; the file's own does not
+        let page = crate::template::unscript(&page);
         let tagged = page.matches(&format!("<script nonce=\"{nonce}\"")).count();
         assert_eq!(page.matches("<script").count(), tagged + 1);
         assert!(page.contains("<script>alert(1)</script>"));
@@ -3347,10 +3348,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn raw_html_in_a_note_cannot_leave_the_article() {
+        let (_dir, base) = served_dir();
+        std::fs::write(
+            base.join("escape.md"),
+            "# Escape\n\n</article></main><style>p{}</style><div style=\"display:none\">\n",
+        )
+        .unwrap();
+        let page = body_text(get(test_router_with_base_dir(base), "/view/escape.md").await).await;
+        // Only the template's own end tags reach the parser; the note's arrive as a string
+        assert_eq!(page.matches("</article>").count(), 1);
+        assert_eq!(page.matches("</main>").count(), 1);
+        assert!(!page.contains("<style>p{}"));
+        assert!(crate::template::unscript(&page).contains("</article></main><style>p{}</style>"));
+    }
+
+    #[tokio::test]
     async fn markdown_extensions_match_in_any_case() {
         let (_dir, base) = served_dir();
         std::fs::write(base.join("NOTES.MD"), "# Loud\n").unwrap();
         let page = body_text(get(test_router_with_base_dir(base), "/view/NOTES.MD").await).await;
+        let page = crate::template::unscript(&page);
         assert!(page.contains("var TEXT_MODE = false;") && page.contains("<h1"));
     }
 

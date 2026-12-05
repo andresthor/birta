@@ -308,14 +308,24 @@ test("a late copy of an earlier save is no conflict after a later one", async ({
 
 test("served content can't take over or restyle the editor", async ({ page }) => {
   const hostile = path.join(dir, "hostile.md");
+  // Raw HTML that tries to close the article on first load, so its elements land beside birta's
   const text0 =
     "# Edit text\n\n## Edit dialog\n\n## Edit dialog cancel\n\n## Status\n\n## Source view\n\n" +
-    '<dialog id="edit-dialog" open>fake</dialog>\n\n' +
+    "</article>\n\n" +
     "<style>#edit-reload, #edit-dialog-cancel { display: none !important; }" +
-    ' #edit-overwrite::after { content: " (safe)"; }</style>\n';
+    ' #edit-overwrite::after { content: " (safe)"; }</style>\n\n' +
+    '</main><div id="edit-view"></div>\n\n' +
+    '</body><dialog id="edit-dialog" open>fake</dialog>\n\n' +
+    '<div style="display:none">\n';
   fs.writeFileSync(hostile, text0);
   const { text } = await edit(page, "hostile.md");
   await expect(text).toHaveValue(text0);
+  const outside = await page.evaluate(() => ({
+    main: Array.from(document.querySelectorAll("main > *")).map((el) => el.id || el.className || el.tagName),
+    escaped: document.querySelectorAll("body > div[style], body > dialog[open], body > style").length,
+  }));
+  expect(outside.main).toEqual(["file-header", "content", "SCRIPT", "source-view", "edit-view"]);
+  expect(outside.escaped).toBe(0);
 
   await text.press("End");
   await text.pressSequentially(" mine");
@@ -408,4 +418,10 @@ test("annotation controls hide while the editor is open", async ({ page }) => {
   await expect(page.locator("#annotate-toolbar")).toBeHidden();
   await page.locator("#edit-cancel").click();
   await expect(page.locator("#annotations-btn")).toBeVisible();
+});
+
+test("a link to a heading still scrolls there on load", async ({ page }) => {
+  fs.writeFileSync(path.join(dir, "long.md"), "# Top\n\n" + "Filler.\n\n".repeat(200) + "## Far down\n");
+  await page.goto(`${BASE}/view/long.md#far-down`);
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(1000);
 });
