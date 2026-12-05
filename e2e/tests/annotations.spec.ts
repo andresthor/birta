@@ -30,9 +30,11 @@ test.beforeAll(async () => {
   dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "birta-annotate-")));
   file = path.join(dir, "notes.md");
   fs.writeFileSync(file, NOTE);
+  // Fetches the file's real rev first, so the request would land if the script ever ran
   const post = (target: string) =>
-    `fetch('/api/annotations/${target}', {method: 'POST', headers: {'Content-Type': 'application/json'}, ` +
-    `body: JSON.stringify({kind: 'delete', comment: '', lines: {start: 1, end: 1}, quote: 'Notes', rev: ''})})`;
+    `fetch('/api/annotations/${target}').then(r => r.json()).then(d => fetch('/api/annotations/${target}', ` +
+    `{method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(` +
+    `{kind: 'delete', comment: '', lines: {start: 1, end: 1}, quote: 'Notes', rev: d.rev})}))`;
   // Served content that tries to annotate: neither may ever run
   fs.writeFileSync(
     path.join(dir, "hostile.md"),
@@ -231,20 +233,43 @@ test("selections inside embeds are refused", async ({ page }) => {
 });
 
 test("served content can't post annotations", async ({ page }) => {
+  const hostile = path.join(dir, "hostile.md");
+  const valid = async (name: string) => {
+    const listed = await (await fetch(`${BASE}/api/annotations/${name}`)).json();
+    return JSON.stringify({ kind: "delete", lines: { start: 1, end: 1 }, quote: "Notes", rev: listed.rev });
+  };
+
+  // The payload lands from birta's own page, so a refusal below is the guard, not a bad request
+  await open(page);
+  const control = await page.evaluate(
+    async (body) =>
+      (await fetch("/api/annotations/hostile.md", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body,
+      })).status,
+    await valid("hostile.md")
+  );
+  expect(control).toBe(201);
+  cli("--annotations", hostile, "--clear");
+
   await page.goto(`${BASE}/view/hostile.md`);
+  // The renderer keeps the script; the page's policy is what stops it
+  await expect(page.locator("#content script")).toHaveCount(1);
   await page.goto(`${BASE}/local/hostile.svg`);
+
   // A page on another origin, which only a preflight-free request could reach
   await page.goto(`http://localhost:${PORT}/view/notes.md`);
-  const results = await page.evaluate(async (target) => {
-    const body = JSON.stringify({ kind: "delete", lines: { start: 1, end: 1 }, quote: "Notes", rev: "" });
-    const tries = [
-      fetch(target, { method: "POST", headers: { "Content-Type": "application/json" }, body }),
-      fetch(target, { method: "POST", headers: { "Content-Type": "text/plain" }, body, mode: "no-cors" }),
-    ];
-    return Promise.all(tries.map((t) => t.then((r) => r.type, () => "blocked")));
-  }, `${BASE}/api/annotations/notes.md`);
+  const results = await page.evaluate(
+    async ([target, body]) => {
+      const tries = [
+        fetch(target, { method: "POST", headers: { "Content-Type": "application/json" }, body }),
+        fetch(target, { method: "POST", headers: { "Content-Type": "text/plain" }, body, mode: "no-cors" }),
+      ];
+      return Promise.all(tries.map((t) => t.then((r) => r.type, () => "blocked")));
+    },
+    [`${BASE}/api/annotations/notes.md`, await valid("notes.md")]
+  );
   expect(results).toEqual(["blocked", "opaque"]);
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(1000);
   expect(stored()).toEqual([]);
   expect(stored("hostile.md")).toEqual([]);
 });
