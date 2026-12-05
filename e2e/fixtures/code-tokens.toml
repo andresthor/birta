@@ -1,0 +1,7 @@
+port = 6419
+
+[theme]
+name = "github"
+
+[keybindings]
+toggle_theme = "t"
