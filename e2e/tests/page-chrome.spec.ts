@@ -49,9 +49,10 @@ async function serve(port: number, args: string[]) {
 /** A heading and a raw HTML element for each id, both of which the note keeps. */
 function clashNote(ids: string[]): string {
   const headings = ids.map((id) => `## ${id.replace(/-/g, " ")}\n`).join("\n");
-  const raw = ids.map((id) => `<span id="${id}">${id}</span>`).join("\n");
-  const button = '<button class="view-btn" data-view="raw">Note button</button>';
-  return `# Clash\n\nSome text to select.\n\n${headings}\n<div>\n${raw}\n${button}\n</div>\n`;
+  // The view toggle's copy holds a button shaped like the page's own view buttons
+  const inner = (id: string) => (id === "view-toggle" ? '<button class="view-btn" data-view="raw"></button>' : "");
+  const raw = ids.map((id) => `<span id="${id}">${id}${inner(id)}</span>`).join("\n");
+  return `# Clash\n\nSome text to select.\n\n${headings}\n<div>\n${raw}\n</div>\n`;
 }
 
 test.beforeAll(async () => {
@@ -139,8 +140,8 @@ test("a live note reusing the page's ids leaves its controls working", async ({ 
   await expect(page.locator("body > #annotate-toolbar")).toBeHidden();
 
   // A note's button with the view toggle's class is not one of its buttons
-  const noteButton = page.locator("#content .view-btn");
-  await noteButton.click();
+  const noteButton = page.locator("#content #view-toggle .view-btn");
+  await noteButton.dispatchEvent("click");
   await expect(page.locator("main > #source-view")).toBeHidden();
 
   // The editor opens on the file's text and reports a save in the page's own status
