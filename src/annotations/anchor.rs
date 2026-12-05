@@ -99,18 +99,13 @@ fn nearest(source: &str, starts: &[usize], needle: &str, hint: usize) -> Option<
     best.filter(|_| !tied).map(|(_, start)| start)
 }
 
-/// Byte offsets of every match of `needle` in `source`, overlapping ones included.
+/// Byte offsets of the matches of `needle` in `source`, in linear time; overlapping repeats
+/// count once.
 fn find_all<'a>(source: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
-    let mut from = 0;
-    std::iter::from_fn(move || {
-        if needle.is_empty() {
-            return None;
-        }
-        let at = from + source.get(from..)?.find(needle)?;
-        // Next search starts one character on, so overlapping matches count too
-        from = at + source[at..].chars().next().map_or(1, char::len_utf8);
-        Some(at)
-    })
+    (!needle.is_empty())
+        .then(|| source.match_indices(needle).map(|(at, _)| at))
+        .into_iter()
+        .flatten()
 }
 
 /// Byte offset of the start of each line.

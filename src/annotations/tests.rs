@@ -212,7 +212,7 @@ fn per_file_count_limit() {
     }
     assert!(matches!(
         add(&store, &path, SOURCE, 3..=3, "fox"),
-        Err(Error::TooMany)
+        Err(Error::FileFull)
     ));
     // Clearing one makes room
     store.clear(&path, Some(&[1])).unwrap();
@@ -494,4 +494,111 @@ fn notes_lists_files_with_open_annotations() {
     let (notes, unreadable) = store.notes().unwrap();
     assert_eq!(notes, vec![Summary { path, count: 2 }]);
     assert_eq!(unreadable.len(), 1);
+}
+
+#[test]
+fn escaped_text_cannot_push_a_state_file_past_its_cap() {
+    let (_tmp, store, path) = setup();
+    // Control characters escape to six bytes each in JSON
+    let comment = "\u{1}".repeat(MAX_COMMENT);
+    let selection = "\u{1}".repeat(MAX_QUOTE);
+    let opts = RenderOptions::default();
+    let mut req = request(SOURCE, 3..=3, &selection);
+    req.comment = &comment;
+    let mut added = 0;
+    let err = loop {
+        match store.add(&path, SOURCE, &opts, &req) {
+            Ok(_) => added += 1,
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(err, Error::FileFull), "{err}");
+    assert!(added > 0 && added < MAX_PER_FILE);
+    assert!(fs::metadata(store.state_file(&path)).unwrap().len() <= MAX_STATE_FILE);
+    // Still readable and clearable
+    assert_eq!(store.note(&path).unwrap().unwrap().annotations.len(), added);
+    assert_eq!(store.clear(&path, None).unwrap().cleared.len(), added);
+}
+
+#[test]
+fn whole_lines_too_long_to_keep_are_stored_orphaned() {
+    let (_tmp, store, path) = setup();
+    let source = format!("fox {} fox\n", "x".repeat(MAX_QUOTE));
+    let a = add(&store, &path, &source, 1..=1, "fox").unwrap();
+    assert_eq!(a.approximate, Some(Approx::Ambiguous));
+    assert_eq!(a.range, None);
+    assert_eq!(a.quote, "");
+    assert_eq!(a.lines, Some(Span { start: 1, end: 1 }));
+    assert_eq!(at(&source, &a).status, Status::Orphaned);
+}
+
+/// A state file as birta 1 writes it, plus a field from a later birta.
+fn v1_state(path: &Path) -> String {
+    serde_json::json!({
+        "version": 1,
+        "path": path,
+        "next_id": 3,
+        "later": "kept",
+        "annotations": [{
+            "id": 2,
+            "kind": "delete",
+            "comment": "",
+            "quote": "brown fox",
+            "prefix": "# Title\n\nThe quick ",
+            "suffix": " jumps over the lazy dog.\n",
+            "range": {"start": 19, "end": 28},
+            "lines": {"start": 3, "end": 3},
+            "rendered_quote": "brown fox",
+            "rev": rev_of(SOURCE.as_bytes()),
+            "approximate": null,
+            "created": 1796494777,
+            "colour": "red"
+        }]
+    })
+    .to_string()
+}
+
+#[test]
+fn reads_a_v1_state_file() {
+    let (_tmp, store, path) = setup();
+    fs::create_dir_all(store.dir()).unwrap();
+    fs::write(store.state_file(&path), v1_state(&path)).unwrap();
+    let note = store.note(&path).unwrap().unwrap();
+    assert_eq!(note.next_id, 3);
+    let a = &note.annotations[0];
+    assert_eq!((a.id, a.kind), (2, Kind::Delete));
+    assert_eq!(a.range, Some(Span { start: 19, end: 28 }));
+    assert_eq!(&SOURCE[19..28], a.quote);
+    assert_eq!(at(SOURCE, a).status, Status::Anchored);
+    // The next id carries on from the file
+    assert_eq!(add(&store, &path, SOURCE, 3..=3, "dog").unwrap().id, 3);
+}
+
+#[test]
+fn a_rewrite_keeps_fields_from_a_later_birta() {
+    let (_tmp, store, path) = setup();
+    fs::create_dir_all(store.dir()).unwrap();
+    fs::write(store.state_file(&path), v1_state(&path)).unwrap();
+    add(&store, &path, SOURCE, 3..=3, "dog").unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.state_file(&path)).unwrap()).unwrap();
+    assert_eq!(raw["later"], "kept");
+    assert_eq!(raw["annotations"][0]["colour"], "red");
+}
+
+#[test]
+fn prune_removes_temp_files_left_by_a_failed_write() {
+    let (_tmp, store, path) = setup();
+    add(&store, &path, SOURCE, 3..=3, "fox").unwrap();
+    let name = store.state_file(&path);
+    let temp = store.dir().join(format!(
+        ".{}.tmp",
+        name.file_name().unwrap().to_str().unwrap()
+    ));
+    let other = store.dir().join(".unrelated.tmp");
+    fs::write(&temp, "half").unwrap();
+    fs::write(&other, "x").unwrap();
+    store.prune().unwrap();
+    assert!(!temp.exists());
+    assert!(other.exists());
 }

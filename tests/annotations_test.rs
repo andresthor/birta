@@ -92,6 +92,34 @@ fn json_lists_each_annotation_with_its_anchor() {
     let list = json["annotations"].as_array().unwrap();
     assert_eq!(list.len(), 2);
     let first = &list[0];
+    // The documented shape, exactly: a key added or renamed is a contract change
+    let keys = |v: &serde_json::Value| {
+        let mut keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(
+        keys(&json),
+        ["annotations", "exists", "path", "rev", "version"]
+    );
+    assert_eq!(
+        keys(first),
+        [
+            "annotated_rev",
+            "approximate",
+            "comment",
+            "created",
+            "id",
+            "kind",
+            "lines",
+            "prefix",
+            "quote",
+            "range",
+            "rendered_quote",
+            "status",
+            "suffix",
+        ]
+    );
     assert_eq!(first["id"], 1);
     assert_eq!(first["kind"], "delete");
     assert_eq!(first["comment"], "");

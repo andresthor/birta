@@ -27,8 +27,10 @@ pub use anchor::{Anchor, Status, reanchor};
 
 use crate::write::rev_of;
 
-/// Version of the state file and of `--annotations --json` output.
+/// Version of the `--annotations --json` output.
 pub const VERSION: u32 = 1;
+/// Version of the state file format; a field added without breaking older readers keeps it.
+const STATE_VERSION: u32 = 1;
 /// Bytes of source kept on each side of an annotation's quote to find it again.
 pub const CONTEXT_BYTES: usize = 32;
 /// Most bytes in a comment.
@@ -41,11 +43,11 @@ pub const MAX_PER_FILE: usize = 200;
 pub const MAX_FILES: usize = 1_000;
 /// Most bytes all state files take together.
 pub const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+/// Most bytes in one file's state, as stored: JSON escaping can make text up to six times larger.
+pub const MAX_STATE_FILE: u64 = 4 * 1024 * 1024;
 /// State files with no annotations left are deleted once untouched this long.
 pub const PRUNE_AFTER: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
-/// A state file larger than any the limits allow is refused unread.
-const MAX_STATE_FILE: u64 = 4 * 1024 * 1024;
 const LOCK_FILE: &str = ".lock";
 
 /// What the reader asks for.
@@ -112,6 +114,9 @@ pub struct Annotation {
     pub approximate: Option<Approx>,
     /// Seconds since the Unix epoch.
     pub created: u64,
+    /// Fields a newer birta wrote, kept when this one rewrites the file.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The state of one annotated file.
@@ -122,6 +127,8 @@ pub struct Note {
     pub path: PathBuf,
     pub next_id: u64,
     pub annotations: Vec<Annotation>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A new annotation on a selection made on a page rendered at `rev`.
@@ -166,8 +173,8 @@ pub enum Error {
         what: &'static str,
         limit: usize,
     },
-    /// The file has [`MAX_PER_FILE`] annotations.
-    TooMany,
+    /// The file has [`MAX_PER_FILE`] annotations, or its state would pass [`MAX_STATE_FILE`].
+    FileFull,
     /// The store is at [`MAX_FILES`] or [`MAX_TOTAL_BYTES`].
     Full,
     /// A state file that doesn't parse, is too large, or belongs to another path. It is left as
@@ -188,7 +195,11 @@ impl fmt::Display for Error {
             Error::BadSelection => write!(f, "the selection's lines are not in the file"),
             Error::EmptyComment => write!(f, "a comment needs text"),
             Error::TooLarge { what, limit } => write!(f, "the {what} is over {limit} bytes"),
-            Error::TooMany => write!(f, "the file has {MAX_PER_FILE} annotations already"),
+            Error::FileFull => write!(
+                f,
+                "the file has as many annotations as it can hold ({MAX_PER_FILE}, or {} MiB)",
+                MAX_STATE_FILE / 1024 / 1024
+            ),
             Error::Full => write!(
                 f,
                 "the annotation store is full ({MAX_FILES} files or {} MiB)",
@@ -277,7 +288,10 @@ impl Store {
         }
         let located = locate(source, opts, &request.selection).ok_or(Error::BadSelection)?;
         let approximate = located.approximate.map(Approx::from);
-        let (range, quote, prefix, suffix) = if approximate == Some(Approx::Missing) {
+        // Not found, or found only as whole lines too long to keep: stored orphaned
+        let orphaned = approximate == Some(Approx::Missing)
+            || (approximate.is_some() && located.range.len() > MAX_QUOTE);
+        let (range, quote, prefix, suffix) = if orphaned {
             (None, "", "", "")
         } else {
             let r = located.range;
@@ -310,13 +324,14 @@ impl Store {
         let is_new = old.is_none();
         let old_len = if is_new { 0 } else { file_len(&file) };
         let mut note = old.unwrap_or_else(|| Note {
-            version: VERSION,
+            version: STATE_VERSION,
             path: path.to_path_buf(),
             next_id: 1,
             annotations: Vec::new(),
+            extra: Default::default(),
         });
         if note.annotations.len() >= MAX_PER_FILE {
-            return Err(Error::TooMany);
+            return Err(Error::FileFull);
         }
         let annotation = Annotation {
             id: note.next_id,
@@ -333,10 +348,14 @@ impl Store {
             created: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
+            extra: Default::default(),
         };
         note.next_id += 1;
         note.annotations.push(annotation.clone());
         let bytes = encode(&note)?;
+        if bytes.len() as u64 > MAX_STATE_FILE {
+            return Err(Error::FileFull);
+        }
 
         let (files, total) = self.usage()?;
         if (is_new && files >= MAX_FILES) || total - old_len + bytes.len() as u64 > MAX_TOTAL_BYTES
@@ -419,6 +438,7 @@ impl Store {
     }
 
     fn prune_locked(&self, now: SystemTime) -> Result<usize, Error> {
+        self.remove_temp_files()?;
         let mut pruned = 0;
         for file in self.state_files()? {
             let old = fs::metadata(&file)
@@ -430,6 +450,22 @@ impl Store {
             }
         }
         Ok(pruned)
+    }
+
+    /// Removes temp files a failed [`Store::replace`] left; the lock means none is in use.
+    fn remove_temp_files(&self) -> Result<(), Error> {
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            let name = name.as_bytes();
+            if let Some(state) = name
+                .strip_prefix(b".")
+                .and_then(|n| n.strip_suffix(b".tmp"))
+                && is_state_name(OsStr::from_bytes(state))
+            {
+                fs::remove_file(self.dir.join(OsStr::from_bytes(name)))?;
+            }
+        }
+        Ok(())
     }
 
     /// State files in the directory: only names this store makes, `<64 hex>.json`.
@@ -554,7 +590,7 @@ fn parse(file: &Path) -> Result<Note, Error> {
         return Err(corrupt(format!("over {MAX_STATE_FILE} bytes")));
     }
     let note: Note = serde_json::from_slice(&bytes).map_err(|e| corrupt(e.to_string()))?;
-    if note.version != VERSION {
+    if note.version != STATE_VERSION {
         return Err(corrupt(format!("unknown version {}", note.version)));
     }
     Ok(note)

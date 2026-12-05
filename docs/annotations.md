@@ -22,7 +22,7 @@ birta --annotations                       # every annotated file
 
 ## JSON
 
-Both shapes carry `"version": 1`. A change that breaks a reader gets a new version.
+Both shapes carry `"version": 1`. A change that breaks a reader gets a new version. This version is for the output only; the state files have their own.
 
 `birta --annotations FILE --json`:
 
@@ -66,7 +66,7 @@ Both shapes carry `"version": 1`. A change that breaks a reader gets a new versi
 | `quote` | The source text annotated, as it was in the file. Empty when the annotation was orphaned from the start. |
 | `prefix`, `suffix` | Up to 32 bytes of source on each side of `quote` when annotated. |
 | `rendered_quote` | The text as the page showed it (smart quotes, no markup). |
-| `approximate` | `null` when `quote` is exactly what was selected. Otherwise `quote` is the selection's whole lines, and this gives the reason: `ambiguous` (the selection appears more than once there), `unmapped` (it crosses table cells or text whose source can't be traced), `empty`, or `missing` (not found, so orphaned). |
+| `approximate` | `null` when `quote` is exactly what was selected. Otherwise `quote` is the selection's whole lines, and this gives the reason: `ambiguous` (the selection appears more than once there), `unmapped` (it crosses table cells or text whose source can't be traced), `empty`, or `missing` (not found, so orphaned). An approximate annotation whose lines are over 8 KiB is orphaned too. |
 | `annotated_rev` | The file's `rev` when annotated. |
 | `created` | Seconds since the Unix epoch. |
 
@@ -103,7 +103,7 @@ A tie for nearest counts as no match.
 - Annotations live in `$XDG_STATE_HOME/birta/annotations/`, else in `~/.local/state/birta/annotations/`. A relative `XDG_STATE_HOME` is ignored. birta never writes them next to the note or in a temp folder.
 - Each annotated file has one JSON file, named by the blake3 hash of the file's canonical path. The JSON holds that path. The folder is `0700`, the files `0600`.
 - Every change takes a lock on the folder, re-reads the file and replaces it with one atomic rename. The viewer and `--clear` can therefore run at the same time without losing changes.
-- A state file that doesn't parse is reported and left as it is, never overwritten.
+- A state file that doesn't parse is reported and left as it is, never overwritten. Fields a later birta adds are kept when this one rewrites the file.
 - When the last annotation on a file is cleared, its state file stays, so that ids aren't reused. Once such a file has been untouched for 90 days, the next new annotation or `--annotations` run deletes it.
 
 ## Limits
@@ -114,6 +114,6 @@ These limits stop annotations from filling the disk. The store refuses an annota
 | --- | --- |
 | Comment | 4 KiB |
 | Selected text, and the source behind it | 8 KiB each |
-| Annotations on one file | 200 |
+| Annotations on one file | 200, in at most 4 MiB of state |
 | Annotated files | 1,000 |
 | All state files together | 16 MiB |
