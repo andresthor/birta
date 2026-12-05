@@ -2,7 +2,7 @@ use comrak::plugins::syntect::{SyntectAdapter, SyntectAdapterBuilder};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, Style, ThemeSet};
+use syntect::highlighting::{FontStyle, Style, Theme, ThemeSet};
 use syntect::html::{ClassStyle, IncludeBackground, append_highlighted_html_for_styled_line};
 use syntect::parsing::{BasicScopeStackOp, ParseState, Scope, ScopeStack, SyntaxSet};
 use syntect::util::LinesWithEndings;
@@ -31,25 +31,30 @@ pub fn adapter_with_theme(syntax_theme: &SyntaxTheme) -> SyntectAdapter {
         .build()
 }
 
-/// The adapter for `syntax_theme`, built once per theme name: building one
-/// copies the whole syntax set, which every render would otherwise repeat.
+/// The adapter for `syntax_theme`, built once per theme: building one copies
+/// the whole syntax set, which every render would otherwise repeat.
+///
+/// Themes are matched by content, as two tmTheme files may share a name.
 pub(crate) fn cached_adapter(syntax_theme: Option<&SyntaxTheme>) -> Arc<SyntectAdapter> {
-    static ADAPTERS: OnceLock<Mutex<HashMap<Option<String>, Arc<SyntectAdapter>>>> =
-        OnceLock::new();
-    let key = syntax_theme.map(|st| st.theme_name.clone());
+    type Cached = (Option<Theme>, Arc<SyntectAdapter>);
+    static ADAPTERS: OnceLock<Mutex<HashMap<Option<String>, Vec<Cached>>>> = OnceLock::new();
     let mut adapters = ADAPTERS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    adapters
-        .entry(key)
-        .or_insert_with(|| {
-            Arc::new(match syntax_theme {
-                Some(st) => adapter_with_theme(st),
-                None => adapter(),
-            })
-        })
-        .clone()
+    let same_name = adapters
+        .entry(syntax_theme.map(|st| st.theme_name.clone()))
+        .or_default();
+    let theme = syntax_theme.map(|st| &st.theme);
+    if let Some((_, adapter)) = same_name.iter().find(|(t, _)| t.as_ref() == theme) {
+        return adapter.clone();
+    }
+    let adapter = Arc::new(match syntax_theme {
+        Some(st) => adapter_with_theme(st),
+        None => adapter(),
+    });
+    same_name.push((theme.cloned(), adapter.clone()));
+    adapter
 }
 
 /// Highlight a full markdown file as source code.
@@ -81,14 +86,7 @@ pub fn syntax_name_for(file_name: &str, source: &str) -> &'static str {
 }
 
 /// Extensions without a syntax of their own, mapped to the closest one there is.
-const EXTENSION_ALIASES: &[(&str, &str)] = &[
-    ("ts", "js"),
-    ("tsx", "js"),
-    ("mts", "js"),
-    ("cts", "js"),
-    ("jsonc", "json"),
-    ("json5", "json"),
-];
+const EXTENSION_ALIASES: &[(&str, &str)] = &[("jsonc", "json"), ("json5", "json")];
 
 /// Whole file names without a syntax of their own, mapped to the one they share.
 const NAME_ALIASES: &[(&str, &str)] = &[("Containerfile", "Dockerfile")];
@@ -682,5 +680,18 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn same_named_themes_keep_their_own_colours() {
+        let mut other = default_syntax_theme();
+        other.theme = ThemeSet::load_defaults().themes["base16-ocean.dark"].clone();
+        let first = cached_adapter(Some(&default_syntax_theme()));
+        let second = cached_adapter(Some(&other));
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(
+            &first,
+            &cached_adapter(Some(&default_syntax_theme()))
+        ));
     }
 }

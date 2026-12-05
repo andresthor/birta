@@ -446,3 +446,16 @@ fn bundle_does_not_export_text_outside_the_tree() {
     assert_eq!((result.pages, result.assets), (1, 0));
     assert!(!out.path().join("inside.txt.html").exists());
 }
+
+#[test]
+fn bundle_stops_when_a_text_page_and_a_markdown_page_collide() {
+    let src = tempdir().unwrap();
+    let base = src.path();
+    write(&base.join("index.md"), "[a](LICENSE) [b](LICENSE.md)\n");
+    write(&base.join("LICENSE"), "MIT\n");
+    write(&base.join("LICENSE.md"), "# MIT\n");
+    let out = tempdir().unwrap();
+    let theme = test_theme();
+    let err = export_bundle(&base.join("index.md"), base, out.path(), &opts(&theme)).unwrap_err();
+    assert!(err.to_string().contains("output path collision"), "{err}");
+}

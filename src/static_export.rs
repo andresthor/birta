@@ -1,6 +1,6 @@
 //! Multi-file static export: crawl the relative `.md` link graph from an entry
-//! file and write a self-contained bundle of `.html` pages plus copied assets,
-//! mirroring the source directory tree.
+//! file and write a self-contained bundle of `.html` pages (linked text files
+//! as code pages) plus copied assets, mirroring the source directory tree.
 //!
 //! Path safety: every source path is validated with `canonicalize` +
 //! `starts_with(base_dir)` (the same model as `server::resolve_safe_path`), so
@@ -45,9 +45,6 @@ pub struct BundleResult {
     pub assets: usize,
 }
 
-/// Export `entry` and every reachable relative `.md` link into `out_dir`.
-///
-/// `base_dir` bounds the crawl; nothing outside it is read or written.
 /// Where a page lands in the bundle: `notes.md` as `notes.html`, a text file
 /// such as `LICENSE` or `app.toml` as `LICENSE.html` or `app.toml.html`.
 fn out_path(rel: &Path) -> PathBuf {
@@ -90,6 +87,9 @@ fn is_image(path: &Path) -> bool {
         })
 }
 
+/// Export `entry` and every reachable relative `.md` or text-file link into `out_dir`.
+///
+/// `base_dir` bounds the crawl; nothing outside it is read or written.
 pub fn export_bundle(
     entry: &Path,
     base_dir: &Path,
@@ -131,6 +131,8 @@ pub fn export_bundle(
     let mut out_paths: std::collections::HashMap<String, PathBuf> =
         std::collections::HashMap::new();
     let mut asset_candidates: Vec<PathBuf> = Vec::new();
+    let text_links: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>> =
+        Default::default();
     let mut pages = 0usize;
 
     queue.push_back(entry_rel.clone());
@@ -213,7 +215,14 @@ pub fn export_bundle(
                 .with_context(|| format!("could not read {}", canonical.display()))?;
             // Links resolve against the page's place in the tree, as the crawler follows them
             let page_dir = base_dir.join(safe_rel.parent().unwrap_or(Path::new("")));
-            let is_text = |link: &str| is_text_link(&base_dir, &page_dir, link, opts.allow_hidden);
+            // A file linked from many pages is sniffed once
+            let is_text = |link: &str| {
+                let target = page_dir.join(link);
+                *text_links
+                    .borrow_mut()
+                    .entry(target)
+                    .or_insert_with(|| is_text_link(&base_dir, &page_dir, link, opts.allow_hidden))
+            };
             let (html, references) = render::render_bundle_with(&markdown, style, &is_text);
             let source = render::render_source(&markdown, syntax);
             (

@@ -1,6 +1,5 @@
 ---
 source: tests/render_test.rs
-assertion_line: 11
 expression: html
 input_file: tests/fixtures/complex_document.md
 ---
