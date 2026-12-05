@@ -195,7 +195,7 @@ birta --diff HEAD~1:docs HEAD:docs
 A folder at a git revision (`REV:DIR`) is read once and never reloads; the folder on disk does. On disk, `.gitignore` applies, so with `birta --diff docs` an untracked file shows as added, an ignored one is left out, and a tracked file that is now ignored is still compared. The revision side follows the same rules: markdown only, hidden files and folders skipped, the same limits. Symlinks and submodules in it are left out. Its files are read with git's checkout conversions, so a CRLF checkout shows no line-ending changes.
 
 - Only markdown is compared: `.md` and `.markdown`, in any case. Other files are counted in one note, not listed.
-- Hidden files and folders below the roots (`.git`, `.obsidian`, `.github`) are skipped. Inside a git repo, `.gitignore` applies.
+- Hidden files and folders below the roots (`.git`, `.obsidian`, `.github`) are skipped, and so are secret-shaped names (see [What birta serves](#usage)). Inside a git repo, `.gitignore` applies.
 - Symlinked folders are not followed. A symlinked markdown file is read only when it links to a markdown file, which may be outside the folder, as on `git difftool -d`'s working-tree side. A link to any other file shows as unreadable.
 - A file that is hidden or ignored on one side only is still compared, so it does not show as added or removed.
 - Renames are not detected: a moved file shows as removed and added.
@@ -227,6 +227,16 @@ birta --read-only --keep-alive notes.md
 ```
 
 Checkboxes then show but can't be clicked, and birta refuses toggle requests, its only way of writing to a file. Readers still share the display: a theme or light/dark change, or an editor's scroll, reaches every open tab. Set `read_only = true` in the config to make it the default.
+
+**What birta serves.** birta serves the folder of the file you open, so its links and images work. It refuses (404) anything below that folder with a hidden name, such as `.github/` or `.gitignore`. The file you named is served even when it is hidden, and the folder itself may sit inside a hidden one: `birta .context/plan.md` works. To open hidden paths up, use `--allow-hidden`:
+
+```bash
+birta --allow-hidden README.md   # README links to .github/workflows/ci.yml
+```
+
+Secret-shaped paths are refused even then: `.env*`, `.git` (folder or file), `.ssh`, `.gnupg`, `.aws`, `.docker`, `.kube`, `.netrc`, `.npmrc`, `.pypirc`, `.htpasswd`, `id_*`, and `*.pem`, `*.key`, `*.p12`, `*.pfx`. The same rules apply to `--static`, which neither follows nor copies refused paths, and to live reload.
+
+No file shown through birta can run code. Script in a markdown file (`<script>`, `onerror=`, `javascript:` links) is blocked by a Content Security Policy that lets only birta's own scripts run. Files opened directly (an SVG under `/local/`) are sandboxed.
 
 List all available themes:
 

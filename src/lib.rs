@@ -3,6 +3,7 @@ pub mod diff_input;
 pub mod diff_tree;
 pub mod options;
 pub mod render;
+pub mod safety;
 pub mod server;
 pub mod static_export;
 pub mod template;

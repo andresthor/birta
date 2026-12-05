@@ -37,6 +37,7 @@ fn options() -> birta::server::ServerOptions {
         variant_explicit: false,
         keep_alive: false,
         read_only: false,
+        allow_hidden: false,
     }
 }
 

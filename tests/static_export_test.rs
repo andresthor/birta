@@ -30,6 +30,7 @@ fn opts<'a>(theme: &'a ResolvedTheme) -> BundleOptions<'a> {
         features: Features::CLI,
         variant_explicit: false,
         keybindings_json: "{}",
+        allow_hidden: false,
     }
 }
 
@@ -297,4 +298,70 @@ fn bundle_handles_cyclic_links() {
     assert_eq!(result.pages, 2, "cycle must terminate with each page once");
     assert!(out.path().join("index.html").is_file());
     assert!(out.path().join("page.html").is_file());
+}
+
+fn hidden_tree() -> tempfile::TempDir {
+    let src = tempdir().unwrap();
+    let base = src.path();
+    write(
+        &base.join("index.md"),
+        "[guide](.github/guide.md) [env](.env) [key](server.pem) [ci](.github/ci.yml)\n",
+    );
+    write(
+        &base.join(".github/guide.md"),
+        "# Guide\n\n[git](../.git/config)\n",
+    );
+    write(&base.join(".github/ci.yml"), "on: push\n");
+    write(&base.join(".env"), "SECRET=1\n");
+    write(&base.join("server.pem"), "-----BEGIN-----\n");
+    write(&base.join(".git/config"), "[core]\n");
+    src
+}
+
+#[test]
+fn bundle_skips_hidden_and_secret_paths() {
+    let src = hidden_tree();
+    let base = src.path();
+    let out = tempdir().unwrap();
+    let theme = test_theme();
+    let result = export_bundle(&base.join("index.md"), base, out.path(), &opts(&theme)).unwrap();
+
+    assert_eq!((result.pages, result.assets), (1, 0));
+    for skipped in [".github", ".env", "server.pem", ".git"] {
+        assert!(!out.path().join(skipped).exists(), "{skipped} was exported");
+    }
+}
+
+#[test]
+fn bundle_with_allow_hidden_still_skips_secrets() {
+    let src = hidden_tree();
+    let base = src.path();
+    let out = tempdir().unwrap();
+    let theme = test_theme();
+    let opts = BundleOptions {
+        allow_hidden: true,
+        ..opts(&theme)
+    };
+    let result = export_bundle(&base.join("index.md"), base, out.path(), &opts).unwrap();
+
+    assert_eq!((result.pages, result.assets), (2, 1));
+    assert!(out.path().join(".github/guide.html").is_file());
+    assert!(out.path().join(".github/ci.yml").is_file());
+    for skipped in [".env", "server.pem", ".git"] {
+        assert!(!out.path().join(skipped).exists(), "{skipped} was exported");
+    }
+}
+
+#[test]
+fn bundle_exports_a_hidden_entry() {
+    let src = tempdir().unwrap();
+    let base = src.path();
+    write(&base.join(".notes.md"), "# Notes\n\n[other](.other.md)\n");
+    write(&base.join(".other.md"), "# Other\n");
+    let out = tempdir().unwrap();
+    let theme = test_theme();
+    let result = export_bundle(&base.join(".notes.md"), base, out.path(), &opts(&theme)).unwrap();
+
+    assert_eq!(result.pages, 1, "only the named entry is exempt");
+    assert!(out.path().join(".notes.html").is_file());
 }

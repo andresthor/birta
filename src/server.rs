@@ -21,7 +21,7 @@ use crate::diff_input::{DiffInput, DiffSpec, labels_and_title, mixed_kinds};
 use crate::diff_tree::{FolderDiff, Job, SyntaxId};
 use crate::render::{Features, Style};
 use crate::theme::{ResolvedTheme, ThemeRegistry, Variant};
-use crate::{render, template, watcher};
+use crate::{render, safety, template, watcher};
 
 /// A content update broadcast from the watcher or theme change.
 #[derive(Clone)]
@@ -55,6 +55,8 @@ pub struct ServerOptions {
     pub keep_alive: bool,
     /// Refuse checkbox toggles, the only request that writes to a served file.
     pub read_only: bool,
+    /// Serve hidden paths below the served folder; secrets stay refused.
+    pub allow_hidden: bool,
 }
 
 /// One side of a diff. Pipes and devices (`<(git show ...)`, `/dev/null`) are
@@ -269,6 +271,8 @@ pub(crate) struct AppState {
     pub(crate) last_request: AtomicU64,
     pub(crate) keep_alive: bool,
     pub(crate) read_only: bool,
+    /// Serve hidden paths below the served folder; secrets stay refused.
+    pub(crate) allow_hidden: bool,
 }
 
 pub async fn run(file: PathBuf, opts: ServerOptions) -> anyhow::Result<()> {
@@ -349,6 +353,7 @@ pub async fn run_stdin(markdown: &str, opts: ServerOptions) -> anyhow::Result<()
         keybindings_json: opts.keybindings_json,
         keep_alive: opts.keep_alive,
         read_only: opts.read_only,
+        allow_hidden: opts.allow_hidden,
         last_request: AtomicU64::new(now_secs()),
     });
 
@@ -436,6 +441,7 @@ pub async fn start(
         keybindings_json: opts.keybindings_json,
         keep_alive: opts.keep_alive,
         read_only: opts.read_only,
+        allow_hidden: opts.allow_hidden,
         last_request: AtomicU64::new(now_secs),
     });
 
@@ -553,6 +559,7 @@ fn diff_state(
         keybindings_json: opts.keybindings_json,
         keep_alive: opts.keep_alive,
         read_only: opts.read_only,
+        allow_hidden: opts.allow_hidden,
         last_request: AtomicU64::new(now_secs()),
     });
 
@@ -664,7 +671,9 @@ fn router(state: Arc<AppState>) -> Router {
             .route("/render/{*path}", get(render_handler))
             .route("/local/{*path}", get(local_file_handler));
     }
-    router.with_state(state)
+    router
+        .layer(middleware::map_response(harden_response))
+        .with_state(state)
 }
 
 /// Refuses requests a browser sent from another site's page. Browsers always
@@ -722,6 +731,7 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
     let content_html = state.current_html.read().await;
     let source_html = state.current_source_html.read().await;
     let file_stats = state.current_file_stats.read().await;
+    let nonce = safety::nonce();
     let page = template::render_page(&template::PageOptions {
         filename: &state.filename,
         file_stats: &file_stats,
@@ -740,8 +750,9 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
         keybindings_json: &state.keybindings_json,
         current_path: None,
         diff: state.diff.as_ref().map(DiffSource::page_kind),
+        nonce: &nonce,
     });
-    Html(page).into_response()
+    page_response(page, &nonce)
 }
 
 async fn scroll_handler(Path(line): Path<u32>, State(state): State<Arc<AppState>>) -> StatusCode {
@@ -750,7 +761,8 @@ async fn scroll_handler(Path(line): Path<u32>, State(state): State<Arc<AppState>
 }
 
 /// Canonicalize a relative path and verify it stays within `base_dir`.
-async fn resolve_safe_path(base_dir: &StdPath, relative: &str) -> Result<PathBuf, StatusCode> {
+async fn resolve_safe_path(state: &AppState, relative: &str) -> Result<PathBuf, StatusCode> {
+    let base_dir = &state.base_dir;
     let joined = base_dir.join(relative);
     let canonical = tokio::fs::canonicalize(&joined)
         .await
@@ -758,7 +770,45 @@ async fn resolve_safe_path(base_dir: &StdPath, relative: &str) -> Result<PathBuf
     if !canonical.starts_with(base_dir) {
         return Err(StatusCode::FORBIDDEN);
     }
+    // The file named on the command line was asked for, even when hidden
+    let allow_hidden =
+        state.allow_hidden || state.source_file.as_deref() == Some(canonical.as_path());
+    // 404 rather than 403, so a refusal doesn't confirm the file exists
+    let inside = canonical.strip_prefix(base_dir).unwrap_or(&canonical);
+    if safety::is_refused(StdPath::new(relative), allow_hidden)
+        || safety::is_refused(inside, allow_hidden)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
     Ok(canonical)
+}
+
+/// One of birta's own pages, whose scripts carry `nonce`.
+fn page_response(page: String, nonce: &str) -> Response {
+    let mut response = Html(page).into_response();
+    if let Ok(csp) = header::HeaderValue::from_str(&safety::page_csp(nonce)) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, csp);
+    }
+    response
+}
+
+/// Every response is taken as the type it declares, and anything that is not
+/// one of birta's pages is sandboxed, so no served file can run script.
+async fn harden_response(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static(safety::SANDBOX_CSP),
+        );
+    }
+    response
 }
 
 fn now_secs() -> u64 {
@@ -772,7 +822,7 @@ fn now_secs() -> u64 {
 async fn view_handler(Path(path): Path<String>, State(state): State<Arc<AppState>>) -> Response {
     state.last_request.store(now_secs(), Ordering::Relaxed);
 
-    let canonical = match resolve_safe_path(&state.base_dir, &path).await {
+    let canonical = match resolve_safe_path(&state, &path).await {
         Ok(p) => p,
         Err(status) => return status.into_response(),
     };
@@ -808,6 +858,7 @@ async fn view_handler(Path(path): Path<String>, State(state): State<Arc<AppState
     let registry = state.registry.read().await;
     let theme = registry.active();
     let theme_names: Vec<&str> = registry.theme_names();
+    let nonce = safety::nonce();
     let page = template::render_page(&template::PageOptions {
         filename: &filename,
         file_stats: &file_stats,
@@ -826,8 +877,9 @@ async fn view_handler(Path(path): Path<String>, State(state): State<Arc<AppState
         keybindings_json: &state.keybindings_json,
         current_path: Some(&path),
         diff: None,
+        nonce: &nonce,
     });
-    Html(page).into_response()
+    page_response(page, &nonce)
 }
 
 /// Return just the rendered HTML fragment for a markdown file (no page chrome).
@@ -838,7 +890,7 @@ async fn render_handler(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let canonical = match resolve_safe_path(&state.base_dir, &path).await {
+    let canonical = match resolve_safe_path(&state, &path).await {
         Ok(p) => p,
         Err(status) => return status.into_response(),
     };
@@ -1076,7 +1128,7 @@ async fn local_file_handler(
     Path(path): Path<String>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let file_path = match resolve_safe_path(&state.base_dir, &path).await {
+    let file_path = match resolve_safe_path(&state, &path).await {
         Ok(p) => p,
         Err(status) => return status.into_response(),
     };
@@ -1255,6 +1307,7 @@ mod tests {
             last_request: AtomicU64::new(0),
             keep_alive: false,
             read_only,
+            allow_hidden: false,
         })
     }
 
@@ -1452,6 +1505,10 @@ mod tests {
     }
 
     fn test_router_with_base_dir(base_dir: PathBuf) -> Router {
+        test_router_with(base_dir, false)
+    }
+
+    fn test_router_with(base_dir: PathBuf, allow_hidden: bool) -> Router {
         let theme = github_theme();
         let registry = ThemeRegistry::new(theme);
         let (tx, _rx) = broadcast::channel::<ContentUpdate>(16);
@@ -1484,6 +1541,7 @@ mod tests {
             last_request: AtomicU64::new(0),
             keep_alive: false,
             read_only: false,
+            allow_hidden,
         });
         router(state)
     }
@@ -1648,6 +1706,7 @@ mod tests {
             last_request: AtomicU64::new(0),
             keep_alive: false,
             read_only: false,
+            allow_hidden: false,
         });
         let app = router(state);
 
@@ -1773,6 +1832,7 @@ mod tests {
             variant_explicit: false,
             keep_alive: false,
             read_only: false,
+            allow_hidden: false,
         }
     }
 
@@ -2205,5 +2265,238 @@ mod tests {
         std::fs::rename(&old, &aside).unwrap();
         std::fs::rename(&aside, &old).unwrap();
         edit_reaches_the_page(&state, &mut ws, &old.join("level0/note0.md")).await;
+    }
+
+    async fn get(app: Router, uri: &str) -> Response {
+        app.oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn served_dir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        std::fs::write(base.join("README.md"), "# Hi\n").unwrap();
+        std::fs::write(base.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(base.join("server.pem"), "-----BEGIN-----\n").unwrap();
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        std::fs::write(base.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(base.join(".git/notes.md"), "# private\n").unwrap();
+        (dir, base)
+    }
+
+    #[tokio::test]
+    async fn secret_shaped_files_are_not_found_on_every_route() {
+        let (_dir, base) = served_dir();
+        for uri in [
+            "/local/.env",
+            "/local/server.pem",
+            "/local/.git/config",
+            "/local/.GIT/config",
+            "/view/.git/notes.md",
+            "/render/.git/notes.md",
+            "/local/sub/../.env",
+        ] {
+            let response = get(test_router_with_base_dir(base.clone()), uri).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn secrets_stay_refused_with_hidden_paths_allowed() {
+        let (_dir, base) = served_dir();
+        std::fs::write(base.join(".envrc"), "export X=1\n").unwrap();
+        for uri in [
+            "/local/.env",
+            "/local/.envrc",
+            "/local/server.pem",
+            "/local/.git/config",
+            "/view/.git/notes.md",
+        ] {
+            let response = get(test_router_with(base.clone(), true), uri).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hidden_paths_are_refused_unless_allowed() {
+        let (_dir, base) = served_dir();
+        std::fs::create_dir_all(base.join(".github/workflows")).unwrap();
+        std::fs::write(base.join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+        std::fs::write(base.join(".github/guide.md"), "# Guide\n").unwrap();
+        std::fs::write(base.join(".gitignore"), "target\n").unwrap();
+        // A visible name that resolves into a hidden folder is judged by its target
+        std::os::unix::fs::symlink(base.join(".github/guide.md"), base.join("guide.md")).unwrap();
+        for uri in [
+            "/local/.github/workflows/ci.yml",
+            "/view/.github/guide.md",
+            "/render/.github/guide.md",
+            "/local/.gitignore",
+            "/view/guide.md",
+        ] {
+            let hidden = get(test_router_with(base.clone(), false), uri).await;
+            assert_eq!(hidden.status(), StatusCode::NOT_FOUND, "{uri}");
+            let allowed = get(test_router_with(base.clone(), true), uri).await;
+            assert_eq!(
+                allowed.status(),
+                StatusCode::OK,
+                "{uri} with --allow-hidden"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_served_folder_inside_a_hidden_one_still_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap().join(".context/projects");
+        std::fs::create_dir_all(base.join("img")).unwrap();
+        std::fs::write(base.join("x.md"), "# Plan\n").unwrap();
+        std::fs::write(base.join("img/a.png"), b"\x89PNG").unwrap();
+        std::fs::write(base.join(".env"), "SECRET=1\n").unwrap();
+        for uri in ["/view/x.md", "/render/x.md", "/local/img/a.png"] {
+            let response = get(test_router_with(base.clone(), false), uri).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
+        let response = get(test_router_with(base, false), "/local/.env").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_file_named_on_the_command_line_is_served_even_when_hidden() {
+        let (_dir, base) = served_dir();
+        std::fs::write(base.join(".draft.md"), "# Draft\n").unwrap();
+        std::fs::write(base.join(".other.md"), "# Other\n").unwrap();
+        std::fs::write(base.join(".env.md"), "# Env\n").unwrap();
+        for (file, uri, status) in [
+            (".draft.md", "/view/.draft.md", StatusCode::OK),
+            (".draft.md", "/view/.other.md", StatusCode::NOT_FOUND),
+            (".env.md", "/view/.env.md", StatusCode::NOT_FOUND),
+        ] {
+            let state = state_for(base.clone(), Some(base.join(file)), false);
+            let response = get(router(state), uri).await;
+            assert_eq!(response.status(), status, "{file} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_secret_is_refused_by_its_target() {
+        let (_dir, base) = served_dir();
+        std::os::unix::fs::symlink(base.join(".env"), base.join("settings.txt")).unwrap();
+        let response = get(test_router_with_base_dir(base), "/local/settings.txt").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn every_response_is_nosniff() {
+        let (_dir, base) = served_dir();
+        for uri in [
+            "/view/README.md",
+            "/render/README.md",
+            "/local/README.md",
+            "/health",
+            "/local/nope",
+        ] {
+            let response = get(test_router_with_base_dir(base.clone()), uri).await;
+            assert_eq!(
+                response.headers()["x-content-type-options"],
+                "nosniff",
+                "{uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn served_files_and_fragments_are_sandboxed() {
+        let (_dir, base) = served_dir();
+        std::fs::write(base.join("x.svg"), "<svg><script>alert(1)</script></svg>").unwrap();
+        for uri in ["/local/x.svg", "/render/README.md"] {
+            let response = get(test_router_with_base_dir(base.clone()), uri).await;
+            let csp = response.headers()["content-security-policy"]
+                .to_str()
+                .unwrap();
+            assert!(csp.starts_with("sandbox;"), "{uri}: {csp}");
+            assert!(csp.contains("default-src 'none'"), "{uri}: {csp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_only_run_scripts_with_their_nonce() {
+        let (_dir, base) = served_dir();
+        std::fs::write(
+            base.join("evil.md"),
+            "<script>alert(1)</script>\n\n<img src=x onerror=alert(1)>\n\n[x](javascript:alert(1))\n",
+        )
+        .unwrap();
+        let response = get(test_router_with_base_dir(base), "/view/evil.md").await;
+        let csp = response.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let nonce = csp
+            .split("'nonce-")
+            .nth(1)
+            .and_then(|rest| rest.split('\'').next())
+            .unwrap()
+            .to_string();
+        assert!(
+            !csp.contains("unsafe-inline") && !csp.contains("https:"),
+            "{csp}"
+        );
+        let page = body_text(response).await;
+        assert!(
+            page.contains(&format!("content=\"{csp}\"")),
+            "meta must match the header"
+        );
+        // Every script birta wrote carries the nonce; the file's own does not
+        let tagged = page.matches(&format!("<script nonce=\"{nonce}\"")).count();
+        assert_eq!(page.matches("<script").count(), tagged + 1);
+        assert!(page.contains("<script>alert(1)</script>"));
+    }
+
+    #[tokio::test]
+    async fn each_page_gets_a_fresh_nonce() {
+        let (_dir, base) = served_dir();
+        let csp = |r: Response| {
+            r.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        let a = csp(get(test_router_with_base_dir(base.clone()), "/view/README.md").await);
+        let b = csp(get(test_router_with_base_dir(base), "/view/README.md").await);
+        assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn a_hostile_path_cannot_leave_its_script_string() {
+        let (_dir, base) = served_dir();
+        let dir = base.join("a';alert(1);'<").join("script><script>alert(2)<");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.md"), "# x\n").unwrap();
+        let uri = "/view/a%27%3Balert(1)%3B%27%3C/script%3E%3Cscript%3Ealert(2)%3C/x.md";
+        let response = get(test_router_with_base_dir(base), uri).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = body_text(response).await;
+        assert!(
+            page.contains(
+                &r#"var CURRENT_PATH = "a';alert(1);'LT/script>LTscript>alert(2)LT/x.md";"#
+                    .replace("LT", "\\u003c")
+            ),
+            "{}",
+            page.lines()
+                .find(|l| l.contains("CURRENT_PATH ="))
+                .unwrap_or("")
+        );
+        assert!(!page.contains("</script><script>alert(2)"));
     }
 }

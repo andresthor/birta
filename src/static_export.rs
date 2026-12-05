@@ -30,6 +30,8 @@ pub struct BundleOptions<'a> {
     pub features: Features,
     pub variant_explicit: bool,
     pub keybindings_json: &'a str,
+    /// Follow and copy hidden paths below the base folder; secrets stay refused.
+    pub allow_hidden: bool,
 }
 
 /// Result of a bundle export.
@@ -111,6 +113,17 @@ pub fn export_bundle(
             );
             continue;
         };
+        // The entry was named on the command line, even when hidden
+        let allow_hidden = opts.allow_hidden || canonical == entry_canonical;
+        if crate::safety::is_refused(&rel, allow_hidden)
+            || crate::safety::is_refused(safe_rel, allow_hidden)
+        {
+            eprintln!(
+                "birta: warning: skipping hidden or secret path: {}",
+                rel.display()
+            );
+            continue;
+        }
         let safe_rel = safe_rel.to_path_buf();
         if !visited.insert(safe_rel.clone()) {
             continue;
@@ -144,6 +157,7 @@ pub fn export_bundle(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "untitled".to_string());
 
+        let nonce = crate::safety::nonce();
         let page = template::render_page(&PageOptions {
             filename: &filename,
             file_stats: &file_stats,
@@ -162,6 +176,7 @@ pub fn export_bundle(
             keybindings_json: opts.keybindings_json,
             current_path: None,
             diff: None,
+            nonce: &nonce,
         });
 
         // Write (output stays inside out_dir since safe_rel is `..`-free).
@@ -207,6 +222,15 @@ pub fn export_bundle(
         };
         // Only copy regular files — a link/image pointing at a directory (e.g.
         // `[x](docs/)`) is not a copyable asset and must not abort the export.
+        if crate::safety::is_refused(&rel, opts.allow_hidden)
+            || crate::safety::is_refused(safe_rel, opts.allow_hidden)
+        {
+            eprintln!(
+                "birta: warning: skipping hidden or secret asset: {}",
+                rel.display()
+            );
+            continue;
+        }
         if !canonical.is_file() {
             eprintln!("birta: warning: skipping non-file asset: {}", rel.display());
             continue;

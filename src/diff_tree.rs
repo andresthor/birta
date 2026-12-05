@@ -437,11 +437,16 @@ pub struct TreeFiles {
     pub(crate) other_files: usize,
 }
 
+/// A markdown file a diff may show; secret-shaped names never are.
 pub(crate) fn is_markdown(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| {
+    let markdown = path.extension().is_some_and(|ext| {
         let ext = ext.as_encoded_bytes();
         ext.eq_ignore_ascii_case(b"md") || ext.eq_ignore_ascii_case(b"markdown")
-    })
+    });
+    markdown
+        && !path
+            .file_name()
+            .is_some_and(|name| crate::safety::is_secret(&name.to_string_lossy()))
 }
 
 /// A regular file's stamp, or a broken symlink's own, so it still shows as unreadable.
@@ -2236,6 +2241,14 @@ mod tests {
         )
         .unwrap();
         assert!(new_scan.files.is_empty());
+    }
+
+    #[test]
+    fn secret_shaped_markdown_is_never_compared() {
+        assert!(is_markdown(Path::new("docs/notes.md")));
+        for path in ["id_rsa.md", "docs/.env.md", "x/.envrc.markdown"] {
+            assert!(!is_markdown(Path::new(path)), "{path}");
+        }
     }
 
     #[test]
