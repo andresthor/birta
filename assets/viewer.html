@@ -48,9 +48,9 @@
       --birta-annotate-overlay-border: #d1d9e080;
       --birta-annotate-shadow: 0 0 0 1px #d1d9e040, 0 6px 12px -3px #25292e0a, 0 6px 18px 0 #25292e1f;
       --birta-annotate-input: #ffffff;
-      --birta-birta-btn: #f6f8fa;
-      --birta-birta-btn-hover: #eff2f5;
-      --birta-birta-btn-border: #d1d9e0;
+      --birta-btn: #f6f8fa;
+      --birta-btn-hover: #eff2f5;
+      --birta-btn-border: #d1d9e0;
       --birta-annotate-primary: #1f883d;
       --birta-annotate-primary-hover: #1c8139;
       --birta-annotate-primary-border: #1f232826;
@@ -67,9 +67,9 @@
       --birta-annotate-overlay-border: #3d444db3;
       --birta-annotate-shadow: 0 0 0 1px #3d444d, 0 6px 12px -3px #01040966, 0 6px 18px 0 #01040966;
       --birta-annotate-input: #0d1117;
-      --birta-birta-btn: #212830;
-      --birta-birta-btn-hover: #262c36;
-      --birta-birta-btn-border: #3d444d;
+      --birta-btn: #212830;
+      --birta-btn-hover: #262c36;
+      --birta-btn-border: #3d444d;
       --birta-annotate-primary: #238636;
       --birta-annotate-primary-hover: #29903b;
       --birta-annotate-primary-border: #ffffff26;
@@ -109,13 +109,13 @@
       padding: 0 10px;
       font: 500 12px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
       color: var(--birta-fg);
-      background: var(--birta-birta-btn);
-      border: 1px solid var(--birta-birta-btn-border);
+      background: var(--birta-btn);
+      border: 1px solid var(--birta-btn-border);
       border-radius: 6px;
       cursor: pointer;
       white-space: nowrap;
     }
-    .birta-btn:hover { background: var(--birta-birta-btn-hover); }
+    .birta-btn:hover { background: var(--birta-btn-hover); }
     .birta-btn:focus-visible, .annotate-form textarea:focus {
       outline: 2px solid var(--birta-annotate-focus);
       outline-offset: -1px;
@@ -129,7 +129,7 @@
     .birta-btn.primary:disabled { opacity: 0.5; cursor: not-allowed; }
     .birta-btn.danger { color: var(--birta-annotate-danger); }
     .birta-btn.invisible { background: none; border-color: transparent; }
-    .birta-btn.invisible:hover { background: var(--birta-birta-btn-hover); }
+    .birta-btn.invisible:hover { background: var(--birta-btn-hover); }
     .birta-btn svg { flex-shrink: 0; }
     .annotate-form { width: min(480px, calc(100vw - 16px)); padding: 8px; }
     .annotate-form .annotate-quote, .annotation-quote {
@@ -153,7 +153,7 @@
       font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
       color: var(--birta-fg);
       background: var(--birta-annotate-input);
-      border: 1px solid var(--birta-birta-btn-border);
+      border: 1px solid var(--birta-btn-border);
       border-radius: 6px;
     }
     .annotate-form .annotate-error { margin: 8px 0 0; color: var(--birta-annotate-danger); font-size: 12px; }
@@ -298,7 +298,13 @@
     .edit-dialog::backdrop { background: var(--birta-edit-backdrop); }
     .edit-dialog h2 { margin: 0; padding: 16px 16px 0; font-size: 14px; font-weight: 600; }
     .edit-dialog p { margin: 0; padding: 8px 16px 16px; }
-    .edit-dialog .annotate-actions { margin: 0; padding: 16px; border-top: 1px solid var(--birta-annotate-overlay-border); }
+    .edit-dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 16px;
+      border-top: 1px solid var(--birta-annotate-overlay-border);
+    }
     body.editing #copy-md-btn, body.editing #view-toggle, body.editing #file-stats, body.editing #edit-btn,
     body.editing #annotations-btn, body.editing .annotations-panel, body.editing .annotate-overlay { display: none !important; }
     @media (min-width: 1440px) {
@@ -418,7 +424,7 @@
   <dialog class="edit-dialog" id="edit-dialog" aria-labelledby="edit-dialog-title">
     <h2 id="edit-dialog-title"></h2>
     <p id="edit-dialog-text"></p>
-    <div class="annotate-actions">
+    <div class="edit-dialog-actions">
       <button class="birta-btn" id="edit-dialog-cancel" type="button" autofocus>Keep editing</button>
       <button class="birta-btn danger" id="edit-dialog-confirm" type="button"></button>
     </div>
@@ -1599,6 +1605,8 @@
       var saving = false;
       // The newest revision a live update named while a save was out
       var seenWhileSaving = null;
+      // Revisions this editor wrote: a late copy of one is no change on disk
+      var ownRevs = [];
       // The revision on disk the reader is told of, until they choose Reload or Overwrite
       var conflictRev = null;
       // The newest copy of the page held back while the reader has unsaved text
@@ -1639,8 +1647,14 @@
         button.title = refused ? refused.text : 'Edit this file (' + (KEYBINDINGS.edit || 'no key') + ')';
       }
 
+      // Answers about the file itself, which last until it changes
+      var UNEDITABLE = ['not_utf8', 'mixed_line_endings', 'not_a_file', 'too_large'];
+
+      // A passing failure (io, an unknown answer) leaves the button as it was
       function refuse(data) {
-        refused = { closed: CLOSED.indexOf(data && data.code) !== -1, text: message(data) };
+        var code = data && data.code;
+        if (CLOSED.indexOf(code) === -1 && UNEDITABLE.indexOf(code) === -1) return;
+        refused = { closed: CLOSED.indexOf(code) !== -1, text: message(data) };
         showButton();
       }
 
@@ -1670,7 +1684,7 @@
 
       // The server's text in the textarea, which folds CRLF to LF; a save puts the CRLF and BOM back
       function setText(text, rev) {
-        textarea.value = String(text).replace(/^﻿/, '');
+        textarea.value = String(text).replace(/^\uFEFF/, '');
         baseline = textarea.value;
         baseRev = rev;
         clearFlash();
@@ -1686,7 +1700,7 @@
 
       // The disk moved to `rev` under the editor
       function changedOnDisk(rev) {
-        if (rev === baseRev || rev === conflictRev) return;
+        if (rev === baseRev || rev === conflictRev || ownRevs.indexOf(rev) !== -1) return;
         if (dirty() || conflictRev !== null) { conflict(rev); return; }
         reload(true);
       }
@@ -1742,6 +1756,8 @@
           if (r.ok) {
             baseline = text;
             baseRev = r.data.rev;
+            ownRevs.push(r.data.rev);
+            if (ownRevs.length > 20) ownRevs.shift();
             clearFlash();
             note(r.data.unchanged ? 'No changes to save' : 'Saved');
             // A late copy of the text this save replaced is no news
@@ -1763,10 +1779,12 @@
           }
           if (CLOSED.indexOf(r.data.code) !== -1) refuse(r.data);
           flash(message(r.data) + ' Your text is still here.', 'danger');
+          if (seenWhileSaving !== null) changedOnDisk(seenWhileSaving);
           updateState();
         }, function() {
           saving = false;
           flash('Couldn’t reach birta. Your text is still here.', 'danger');
+          if (seenWhileSaving !== null) changedOnDisk(seenWhileSaving);
           updateState();
         });
       }
@@ -1782,7 +1800,7 @@
 
       function open() {
         if (isOpen || opening) return;
-        if (refused) { note(refused.text); return; }
+        if (refused && refused.closed) { note(refused.text); return; }
         if (isReadingMode) toggleReadingMode(false);
         setViewMode('raw');
         var line = lineInView();
@@ -1790,6 +1808,10 @@
         request('GET').then(function(r) {
           opening = false;
           if (!r.ok) { refuse(r.data); note(message(r.data)); return; }
+          refused = null;
+          // A key pressed while the file loaded may have left raw view
+          if (isReadingMode) toggleReadingMode(false);
+          setViewMode('raw');
           isOpen = true;
           document.body.classList.add('editing');
           if (annotator) annotator.hideOverlays();
@@ -1873,8 +1895,14 @@
         e.returnValue = '';
       });
 
-      // Edits from beyond loopback are refused per request, so ask once before offering them
-      request('GET').then(function(r) { if (!r.ok) refuse(r.data); }, function() {});
+      // Edits from beyond loopback are refused per request, so ask before offering them
+      function probe() {
+        request('GET').then(function(r) {
+          if (!r.ok) { refuse(r.data); return; }
+          if (refused && !refused.closed) { refused = null; showButton(); }
+        }, function() {});
+      }
+      probe();
 
       api.isOpen = function() { return isOpen; };
       api.open = open;
@@ -1882,6 +1910,8 @@
       api.onRelease = function() {};
       // A live copy of the page: true when the editor holds it back from the page
       api.hold = function(page) {
+        // A file that couldn't be edited may have been fixed
+        if (!isOpen && refused && !refused.closed) probe();
         if (!isOpen) return false;
         var rev = typeof page.rev === 'string' ? page.rev : null;
         if (saving) {

@@ -121,14 +121,14 @@ test("the e key opens the editor from the rendered view", async ({ page }) => {
 
 test("a CRLF file with a byte order mark keeps both through a save", async ({ page }) => {
   const crlf = path.join(dir, "crlf.md");
-  fs.writeFileSync(crlf, "﻿# CRLF\r\n\r\nOne.\r\n");
+  fs.writeFileSync(crlf, "\uFEFF# CRLF\r\n\r\nOne.\r\n");
   const { text } = await edit(page, "crlf.md");
   await expect(text).toHaveValue("# CRLF\n\nOne.\n");
 
   await toEnd(text);
   await text.pressSequentially("Two.\n");
   await text.press("ControlOrMeta+s");
-  await expect.poll(() => fs.readFileSync(crlf, "utf8")).toBe("﻿# CRLF\r\n\r\nOne.\r\nTwo.\r\n");
+  await expect.poll(() => fs.readFileSync(crlf, "utf8")).toBe("\uFEFF# CRLF\r\n\r\nOne.\r\nTwo.\r\n");
 });
 
 test("Esc asks before discarding changes, and closes at once when there are none", async ({ page }) => {
@@ -284,6 +284,27 @@ test("the echo of the reader's own save is no conflict, before the reply", async
   await expect(text).toHaveValue("# Notes One Two\n\nFirst line.\n");
 });
 
+test("a late copy of an earlier save is no conflict after a later one", async ({ page }) => {
+  const { socket, text } = await edit(page);
+  socket.holding = true;
+  const save = async (word: string) => {
+    await text.press("End");
+    await text.pressSequentially(word);
+    const reply = page.waitForResponse((r) => r.request().method() === "PUT");
+    await text.press("ControlOrMeta+s");
+    return (await (await reply).json()).rev as string;
+  };
+  const first = await save(" One");
+  // The first save's echo waits until the second save has answered
+  await expect.poll(() => contentRevs(socket.held)).toContain(first);
+  await save(" Two");
+  await text.pressSequentially(" Three");
+  socket.release();
+  await page.waitForTimeout(500);
+  await expect(page.locator("#edit-flash")).toBeHidden();
+  await expect(text).toHaveValue("# Notes One Two Three\n\nFirst line.\n");
+});
+
 test("unsaved changes guard the page against leaving", async ({ page }) => {
   const { text } = await edit(page);
   await text.press("End");
@@ -321,6 +342,12 @@ test("a file a save would refuse says why instead of opening", async ({ page }) 
   await button.dispatchEvent("click");
   await expect(page.locator("#edit-text")).toBeHidden();
   await expect(page.locator("#status")).toContainText("mixes CRLF and LF");
+
+  // Fixed on disk, the file can be edited without a reload
+  fs.writeFileSync(path.join(dir, "mixed.md"), "# Mixed\n\nline\n");
+  await expect(button).toHaveAttribute("aria-disabled", "false");
+  await button.click();
+  await expect(page.locator("#edit-text")).toHaveValue("# Mixed\n\nline\n");
 });
 
 test("read-only and diff pages carry no editor", async ({ page }) => {
