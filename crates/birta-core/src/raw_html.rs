@@ -462,7 +462,14 @@ fn rewrite(raw: &str, tag: &str, attribute: &Attribute) -> Option<(Range<usize>,
     }
     let range = attribute.value.clone().filter(|v| !v.is_empty())?;
     let value = &raw[range.clone()];
-    // A window the link opens must not be able to navigate this one
+    // A window the link opens must not be able to navigate this one: only `_blank` gets no
+    // opener, so a named window goes
+    if matches!(name, "target" | "formtarget") {
+        let keyword = ["_blank", "_self", "_parent", "_top"]
+            .iter()
+            .any(|k| value.eq_ignore_ascii_case(k));
+        return (!keyword).then_some((attribute.span.clone(), String::new()));
+    }
     if name == "rel" {
         if value.contains('&') {
             return dropped;
@@ -598,6 +605,12 @@ mod tests {
                 r#"<a rel="noreferrer OPENER" target=_blank><a rel=opener><a rel="&#111;pener"><a rel=nofollow>"#
             ),
             r#"<a rel="noreferrer" target=_blank><a rel=><a ><a rel=nofollow>"#
+        );
+        assert_eq!(
+            attrs(
+                r#"<a target="_BLANK"><a target=w><form target="x"><button formtarget="_bl&#97;nk">"#
+            ),
+            r#"<a target="_BLANK"><a ><form ><button >"#
         );
     }
 
