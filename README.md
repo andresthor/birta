@@ -47,7 +47,7 @@
 - **Raw mode** — toggle between rendered preview and syntax-highlighted source with line numbers
 - **Live diff** — `birta --diff old.md new.md` shows a highlighted source diff, side by side or unified, and updates as either file changes; either side can be a git revision (`HEAD~1:notes.md`), and two folders get one page of changed files
 - **11 bundled themes** — github, catppuccin, dracula, gruvbox, nord, rose-pine, tokyo-night, and more, with runtime hot-swap
-- **Syntax highlighting** — server-side via syntect, with per-theme tmTheme support
+- **Syntax highlighting** — server-side via syntect with bat's syntax set (TOML, TypeScript, Dockerfile, Nix and more), in code blocks and code views alike, with per-theme tmTheme support
 - **Reading mode** — distraction-free viewing with scroll progress indicator
 - **Single binary** — no runtime dependencies, no Node.js, no Python
 - **Directory navigation** — relative markdown links are clickable, letting you browse across files in a project
@@ -151,7 +151,7 @@ birta --static README.md                 # writes a temp birta-README/ folder an
 birta --static --out ./site README.md    # writes the bundle to ./site
 ```
 
-The bundle mirrors your source tree as `.html` files with relative links, so it works offline and can be zipped or moved.
+The bundle mirrors your source tree as `.html` files with relative links, so it works offline and can be zipped or moved. A linked text file becomes a code page beside it (`LICENSE` as `LICENSE.html`, `app.toml` as `app.toml.html`), and a text file can be the entry too. Links inside a text file are not followed. A text file and a markdown file that would land on the same page, such as `LICENSE` and `LICENSE.md`, stop the export with a collision error.
 
 Diff two files, live: the view updates when either file changes:
 
