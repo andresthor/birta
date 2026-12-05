@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0](https://github.com/hugvit/birta/compare/v0.18.1...v0.19.0) - 2026-12-05
+
+### Fixed
+
+- fall back to a readable folder open where the kernel lacks O_SEARCH
+- open folders above a written file for search only
+- walk to a written file from the filesystem root without following symlinks
+- keep a tab toggling after its file returns to an older version
+- refuse read-only files and land clicks sent before the answer
+- refuse checkbox toggles from a stale page and keep line endings
+- add a guarded write helper for served files
+
+### Other
+
+- describe how a checkbox toggle writes the file
+- Merge remote-tracking branch 'origin/main' into fix-guarded-checkbox-write
+- say why a search-only folder open may fall back
+
 ## [0.18.1](https://github.com/hugvit/birta/compare/v0.18.0...v0.18.1) - 2026-12-05
 
 ### Fixed
