@@ -574,7 +574,7 @@ fn reads_a_v1_state_file() {
     let state = store.state(&path).unwrap().unwrap();
     assert_eq!(state.next_id, 3);
     let a = &state.annotations[0];
-    assert_eq!((a.id, a.kind.clone()), (2, Kind::Delete));
+    assert_eq!((a.id, &a.kind), (2, &Kind::Delete));
     assert_eq!(a.range, Some(Span { start: 19, end: 28 }));
     assert_eq!(&SOURCE[19..28], a.quote);
     assert_eq!(at(SOURCE, a).status, Status::Anchored);
@@ -855,4 +855,25 @@ fn the_page_cannot_add_an_unknown_kind() {
         store.add(&path, SOURCE, &RenderOptions::default(), &other),
         Err(Error::UnknownKind)
     ));
+}
+
+#[test]
+fn an_unknown_approximate_reason_is_read_and_kept_on_rewrite() {
+    let (_tmp, store, path) = setup();
+    fs::create_dir_all(store.dir()).unwrap();
+    let state = v1_state(&path).replace("\"approximate\":null", "\"approximate\":\"guessed\"");
+    assert!(
+        state.contains("guessed"),
+        "the fixture names its reason as expected"
+    );
+    fs::write(store.state_file(&path), state).unwrap();
+    let read = store.state(&path).unwrap().unwrap();
+    assert_eq!(
+        read.annotations[0].approximate,
+        Some(Approx::Other("guessed".into()))
+    );
+    add(&store, &path, SOURCE, 3..=3, "dog").unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.state_file(&path)).unwrap()).unwrap();
+    assert_eq!(raw["annotations"][0]["approximate"], "guessed");
 }

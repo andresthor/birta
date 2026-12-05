@@ -108,8 +108,7 @@ impl<'de> Deserialize<'de> for Kind {
 }
 
 /// Why an annotation's range is its block's whole lines rather than the selected text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Approx {
     Empty,
     /// The selection wasn't found on its lines: the annotation is orphaned from the start.
@@ -118,6 +117,42 @@ pub enum Approx {
     Unmapped,
     /// A note placed on whole lines by hand.
     Lines,
+    /// A reason a newer birta wrote, kept as it is on rewrite.
+    Other(String),
+}
+
+impl Approx {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Approx::Empty => "empty",
+            Approx::Missing => "missing",
+            Approx::Ambiguous => "ambiguous",
+            Approx::Unmapped => "unmapped",
+            Approx::Lines => "lines",
+            Approx::Other(why) => why,
+        }
+    }
+}
+
+impl Serialize for Approx {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+// By hand, as for Kind: one unknown reason mustn't make the whole state file unreadable
+impl<'de> Deserialize<'de> for Approx {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let why = String::deserialize(deserializer)?;
+        Ok(match why.as_str() {
+            "empty" => Approx::Empty,
+            "missing" => Approx::Missing,
+            "ambiguous" => Approx::Ambiguous,
+            "unmapped" => Approx::Unmapped,
+            "lines" => Approx::Lines,
+            _ => Approx::Other(why),
+        })
+    }
 }
 
 impl From<Approximate> for Approx {

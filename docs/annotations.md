@@ -101,7 +101,13 @@ The loop, after applying a reader's annotations:
 1. `birta --annotations FILE --snapshot` before editing: birta keeps the file's text as it is.
 2. Edit the file.
 3. `birta --annotations FILE --note-changes` makes one uncommented note per changed range and prints each one's id, line and text. With `--json`, the same as data.
-4. `birta --annotations FILE --note-comment 3 "why"` explains a change that needs it. Or pass several at once on stdin: `--note-comment - <<< '[{"id": 3, "comment": "why"}]'`. The others stay plain highlights.
+4. `birta --annotations FILE --note-comment 3 "why"` explains a change that needs it. Or pass several at once on stdin, as below. The others stay plain highlights.
+
+```bash
+birta --annotations notes.md --note-comment - <<'EOF'
+[{"id": 3, "comment": "Kept the user's wording"}, {"id": 5, "comment": "why"}]
+EOF
+```
 
 ```bash
 birta --annotations notes.md --note-changes --since HEAD          # compare with a commit instead
@@ -114,9 +120,9 @@ birta --annotations notes.md --note --lines 12-14                 # whole lines
 - **Ranges**: words are compared, so changing one word marks that word. Changes with only spaces between them are one note; a paragraph that is mostly changed is one note.
 - **Deletions**: a deletion marks the next word, or the word before it at the end of the file, and the note keeps the deleted text in `removed`.
 - **Not marked**: a change with no text left to mark, or with more than 8 KiB of text and no line break, is reported on stderr and in `unplaced` with `--json`. A change to white space or line endings alone is not a change.
-- **Reruns**: `--note-changes` makes no second note on a range an open note already marks.
+- **Reruns**: `--note-changes` makes no second note on exactly the range an open note marks. A range that grew or moved gets a new note.
 - **All or nothing**: when the notes would pass the [limits](#limits), none are added. The same goes for a `--note-comment` list with an id that isn't a note.
-- **Who changed it**: a note marks text that changed since the snapshot, whoever changed it. A reader who toggled a checkbox or edited in the page meanwhile gets notes too: serve with `--read-only` while an agent edits.
+- **Who changed it**: a note marks text that changed since the snapshot, whoever changed it, a reader's edits in the page included ([security.md](security.md#annotations)).
 
 `--note-changes --json` prints `{"version": 1, "path", "rev", "notes": [...], "unplaced": [...]}`, each note in the shape of an annotation above, and each unplaced change as `{"lines": {"start", "end"}, "why": "deleted" | "too_long"}`. `--note-comment` and `--note` print the notes they changed or made in the same shape, without `unplaced`.
 
