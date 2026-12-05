@@ -353,7 +353,8 @@ fn push_marked(
     }
 }
 
-fn escape_text(text: &str) -> String {
+/// Escape text for HTML; raw CRs become `&#13;`, which the parser would otherwise turn into LF.
+pub(crate) fn escape_text(text: &str) -> String {
     crate::render::html_escape(text).replace('\r', "&#13;")
 }
 

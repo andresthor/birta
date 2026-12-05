@@ -273,9 +273,9 @@ pub(crate) struct AppState {
     pub(crate) read_only: bool,
     /// Serve hidden paths below the served folder; secrets stay refused.
     pub(crate) allow_hidden: bool,
-    /// Text files open in some tab; the watcher re-renders only these, not
-    /// every text file that changes under the served folder.
-    pub(crate) open_text: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    /// Text files a connected tab shows, with how many tabs show each. The
+    /// watcher re-renders only these, not every text file under the folder.
+    pub(crate) watched_text: std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
 }
 
 pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -363,7 +363,7 @@ pub async fn run_stdin(markdown: &str, opts: ServerOptions) -> anyhow::Result<()
         keep_alive: opts.keep_alive,
         read_only: opts.read_only,
         allow_hidden: opts.allow_hidden,
-        open_text: Default::default(),
+        watched_text: Default::default(),
         last_request: AtomicU64::new(now_secs()),
     });
 
@@ -397,18 +397,15 @@ pub async fn start(
         &canonical_file,
         StdPath::new(relpath),
         Style::new(syntax, opts.features),
+        render::Parts::Both,
     )? {
         Loaded::Page(page) => page,
         Loaded::Download => anyhow::bail!(
-            "{} is not a markdown or text file (binary, or over {} MiB)",
+            "{} is not a markdown or text file (binary, over {} MiB or over {} lines)",
             file.display(),
-            render::TEXT_LIMIT / (1024 * 1024)
+            render::TEXT_LIMIT / (1024 * 1024),
+            render::LINE_LIMIT
         ),
-    };
-    let open_text: std::collections::HashSet<PathBuf> = if initial.text {
-        [canonical_file.clone()].into()
-    } else {
-        Default::default()
     };
     let (content_html, source_html, file_stats) = (initial.html, initial.source, initial.stats);
 
@@ -458,7 +455,7 @@ pub async fn start(
         keep_alive: opts.keep_alive,
         read_only: opts.read_only,
         allow_hidden: opts.allow_hidden,
-        open_text: std::sync::Mutex::new(open_text),
+        watched_text: Default::default(),
         last_request: AtomicU64::new(now_secs),
     });
 
@@ -577,7 +574,7 @@ fn diff_state(
         keep_alive: opts.keep_alive,
         read_only: opts.read_only,
         allow_hidden: opts.allow_hidden,
-        open_text: Default::default(),
+        watched_text: Default::default(),
         last_request: AtomicU64::new(now_secs()),
     });
 
@@ -851,6 +848,7 @@ async fn load_file(
     state: &AppState,
     canonical: PathBuf,
     relpath: &str,
+    parts: render::Parts,
 ) -> Result<Loaded, StatusCode> {
     let syntax_theme = {
         let reg = state.registry.read().await;
@@ -863,6 +861,7 @@ async fn load_file(
             &canonical,
             &relpath,
             Style::new(syntax_theme.as_ref(), features),
+            parts,
         )
     })
     .await
@@ -897,14 +896,11 @@ async fn view_handler(Path(path): Path<String>, State(state): State<Arc<AppState
         Ok(p) => p,
         Err(status) => return status.into_response(),
     };
-    let file = match load_file(&state, canonical.clone(), &path).await {
+    let file = match load_file(&state, canonical.clone(), &path, render::Parts::Both).await {
         Ok(Loaded::Page(file)) => file,
         Ok(Loaded::Download) => return Redirect::temporary(&download_url(&path)).into_response(),
         Err(status) => return status.into_response(),
     };
-    if file.text {
-        lock(&state.open_text).insert(canonical.clone());
-    }
 
     let filename = canonical
         .file_name()
@@ -953,15 +949,18 @@ async fn render_handler(
         Ok(p) => p,
         Err(status) => return status.into_response(),
     };
-    let file = match load_file(&state, canonical, &path).await {
+    let source = params.get("mode").map(|m| m.as_str()) == Some("source");
+    let parts = if source {
+        render::Parts::Source
+    } else {
+        render::Parts::Html
+    };
+    let file = match load_file(&state, canonical, &path, parts).await {
         Ok(Loaded::Page(file)) => file,
         Ok(Loaded::Download) => return StatusCode::NOT_FOUND.into_response(),
         Err(status) => return status.into_response(),
     };
-    if params.get("mode").map(|m| m.as_str()) == Some("source") {
-        return Html(file.source).into_response();
-    }
-    Html(file.html).into_response()
+    Html(if source { file.source } else { file.html }).into_response()
 }
 
 /// Handle incoming WebSocket JSON messages from the browser.
@@ -1022,9 +1021,21 @@ async fn broadcast_theme_update(state: &AppState) {
             }
         }
     } else if let Some(source_file) = &state.source_file {
-        let relpath = state.initial_relpath.as_deref().unwrap_or_default();
-        let style = Style::new(active.syntax.as_ref(), state.features);
-        match render::load(source_file, StdPath::new(relpath), style) {
+        let relpath = state.initial_relpath.clone().unwrap_or_default();
+        let (source_file, syntax, features) =
+            (source_file.clone(), active.syntax.clone(), state.features);
+        let loaded = tokio::task::spawn_blocking(move || {
+            let style = Style::new(syntax.as_ref(), features);
+            render::load(
+                &source_file,
+                StdPath::new(&relpath),
+                style,
+                render::Parts::Both,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        match loaded {
             Ok(Loaded::Page(page)) => (page.html, page.source),
             Ok(Loaded::Download) => {
                 eprintln!("birta: the file can no longer be shown; keeping the last version");
@@ -1172,7 +1183,10 @@ async fn local_file_handler(
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
 
-    let content_type = match file_path.extension().and_then(|e| e.to_str()) {
+    let extension = file_path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    let content_type = match extension.as_deref() {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
@@ -1196,6 +1210,8 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     let mut rx = state.tx.subscribe();
     let mut theme_rx = state.theme_tx.subscribe();
     let mut scroll_rx = state.scroll_tx.subscribe();
+    // The text file this tab shows, kept live while the tab is connected
+    let mut watching: Option<PathBuf> = None;
 
     // Send initial content as JSON
     let current = state.current_html.read().await.clone();
@@ -1261,7 +1277,16 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        handle_ws_message(&text, &state).await;
+                        if let Some(path) = watch_request(&text) {
+                            let next = text_to_watch(&state, &path).await;
+                            unwatch(&state, watching.take());
+                            if let Some(path) = &next {
+                                *lock(&state.watched_text).entry(path.clone()).or_default() += 1;
+                            }
+                            watching = next;
+                        } else {
+                            handle_ws_message(&text, &state).await;
+                        }
                     }
                     Some(Ok(_)) => {}
                     _ => break,
@@ -1270,8 +1295,35 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
         }
     }
 
+    unwatch(&state, watching);
     state.connections.fetch_sub(1, Ordering::Relaxed);
     state.all_disconnected.notify_one();
+}
+
+/// The path in a `{"type":"watch","path":…}` message, sent by a tab showing a text file.
+fn watch_request(text: &str) -> Option<String> {
+    let msg: serde_json::Value = serde_json::from_str(text).ok()?;
+    (msg.get("type")?.as_str()? == "watch").then_some(())?;
+    Some(msg.get("path")?.as_str()?.to_string())
+}
+
+/// The file behind a watch request, if birta serves it and it isn't markdown,
+/// which the watcher follows anyway.
+async fn text_to_watch(state: &AppState, relpath: &str) -> Option<PathBuf> {
+    let canonical = resolve_safe_path(state, relpath).await.ok()?;
+    (!render::is_md_path(&canonical.to_string_lossy())).then_some(canonical)
+}
+
+/// Drops one tab's interest in a text file, forgetting the file with its last tab.
+fn unwatch(state: &AppState, path: Option<PathBuf>) {
+    let Some(path) = path else { return };
+    let mut watched = lock(&state.watched_text);
+    if let Some(count) = watched.get_mut(&path) {
+        *count -= 1;
+        if *count == 0 {
+            watched.remove(&path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1342,7 +1394,7 @@ mod tests {
             keep_alive: false,
             read_only,
             allow_hidden: false,
-            open_text: Default::default(),
+            watched_text: Default::default(),
         })
     }
 
@@ -1666,7 +1718,7 @@ mod tests {
             keep_alive: false,
             read_only: false,
             allow_hidden,
-            open_text: Default::default(),
+            watched_text: Default::default(),
         });
         router(state)
     }
@@ -1827,7 +1879,7 @@ mod tests {
             keep_alive: false,
             read_only: false,
             allow_hidden: false,
-            open_text: Default::default(),
+            watched_text: Default::default(),
         });
         let app = router(state);
 
@@ -2750,6 +2802,34 @@ mod tests {
         std::fs::write(base.join("big.log"), &big).unwrap();
         let response = get(test_router_with_base_dir(base), "/view/big.log").await;
         assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    }
+
+    #[tokio::test]
+    async fn too_many_lines_download_and_large_markdown_shows_plain() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        std::fs::write(base.join("lines.txt"), "\n".repeat(render::LINE_LIMIT)).unwrap();
+        let response = get(test_router_with_base_dir(base.clone()), "/view/lines.txt").await;
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+
+        let big =
+            "# Big\n\n".to_string() + &"word ".repeat(render::HIGHLIGHT_LIMIT as usize / 5 + 1);
+        std::fs::write(base.join("big.md"), big).unwrap();
+        let fragment = |base: PathBuf| async move {
+            body_text(
+                get(
+                    test_router_with_base_dir(base),
+                    "/render/big.md?mode=source",
+                )
+                .await,
+            )
+            .await
+        };
+        let source = fragment(base).await;
+        assert!(
+            source.contains("# Big") && !source.contains("<span class"),
+            "large markdown should show plain"
+        );
     }
 
     #[tokio::test]

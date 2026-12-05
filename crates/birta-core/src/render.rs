@@ -874,22 +874,15 @@ pub fn render_source(markdown: &str, syntax_theme: Option<&SyntaxTheme>) -> Stri
 
 /// Render any text file in the same layout as [`render_source`], the syntax
 /// chosen from `file_name` and its first line.
-///
-/// With `highlight` off the text is only escaped: for files too large to
-/// highlight at a reasonable cost.
-pub fn render_code(
-    source: &str,
-    file_name: &str,
-    syntax_theme: Option<&SyntaxTheme>,
-    highlight: bool,
-) -> String {
-    let body = if highlight {
-        crate::highlight::highlight_file(source, file_name, syntax_theme)
-    } else {
-        // The HTML parser normalizes raw CRs to LF, which breaks CRLF line alignment and copying
-        html_escape(source).replace('\r', "&#13;")
-    };
+pub fn render_code(source: &str, file_name: &str, syntax_theme: Option<&SyntaxTheme>) -> String {
+    let body = crate::highlight::highlight_file(source, file_name, syntax_theme);
     source_layout(source, &body)
+}
+
+/// Render text in the same layout as [`render_source`], escaped but not
+/// highlighted: for files too large to highlight at a reasonable cost.
+pub fn render_plain(source: &str) -> String {
+    source_layout(source, &crate::highlight::escape_text(source))
 }
 
 fn source_layout(source: &str, highlighted: &str) -> String {
@@ -1772,5 +1765,12 @@ mod tests {
             !source.contains("data-line=\"2\""),
             "single line should not have line 2"
         );
+    }
+
+    #[test]
+    fn plain_source_keeps_crlf_and_escapes() {
+        let html = render_plain("a\r\n<b>\r\n");
+        assert!(html.contains("a&#13;\n&lt;b&gt;&#13;\n"), "{html}");
+        assert!(html.contains(r#"id="L2""#) && !html.contains(r#"id="L3""#));
     }
 }

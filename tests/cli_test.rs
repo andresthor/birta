@@ -539,3 +539,17 @@ fn a_binary_file_is_refused_at_startup() {
         .failure()
         .stderr(predicate::str::contains("is not a markdown or text file"));
 }
+
+#[test]
+fn a_folder_is_refused_with_a_hint() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    birta(home.path())
+        .args(["--no-open"])
+        .arg(dir.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "is a folder; open a file inside it",
+        ));
+}

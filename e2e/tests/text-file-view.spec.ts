@@ -25,8 +25,10 @@ test("a text page does not leave the next markdown page in raw view", async ({ p
 });
 
 test("line anchors jump to a line", async ({ page }) => {
-  await page.goto("/view/hostile.html#L5");
-  await expect(page.locator("#L5")).toBeInViewport();
+  await page.setViewportSize({ width: 1000, height: 600 });
+  await page.goto("/view/long.txt#L150");
+  await expect(page.locator("#L150")).toBeInViewport();
+  await expect(page.locator("#L1")).not.toBeInViewport();
 });
 
 test("the raw file downloads rather than opening as a page", async ({ page }) => {

@@ -468,6 +468,12 @@ body.reading-mode .container {
   white-space: nowrap;
 }
 
+/* A line linked as #L42, marked as GitHub marks it */
+.source-lines span:target {
+  background-color: rgba(187, 128, 9, 0.25);
+  opacity: 1;
+}
+
 .source-code {
   flex: 1;
   margin: 0;

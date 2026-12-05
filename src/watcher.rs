@@ -82,11 +82,10 @@ pub(crate) fn watch_dir(
                 ) {
                     continue;
                 }
-                let markdown = matches!(
-                    path.extension().and_then(|e| e.to_str()),
-                    Some(ext) if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
-                );
-                if !markdown && !crate::server::lock(&state.open_text).contains(&path) {
+                let markdown = render::is_md_path(&path.to_string_lossy());
+                let watched = state.source_file.as_deref() == Some(path.as_path())
+                    || crate::server::lock(&state.watched_text).contains_key(&path);
+                if !markdown && !watched {
                     continue;
                 }
                 let Some(current) = stamp(&path) else {
@@ -119,15 +118,16 @@ pub(crate) fn watch_dir(
                     .into_owned();
 
                 let style = render::Style::new(syntax_theme.as_ref(), state.features);
-                let page = match render::load(&path, Path::new(&relpath), style) {
-                    Ok(render::Loaded::Page(page)) => page,
-                    // Grown past the size limit or turned binary: the page keeps its last version
-                    Ok(render::Loaded::Download) => continue,
-                    Err(e) => {
-                        eprintln!("birta: could not read {relpath}: {e}");
-                        continue;
-                    }
-                };
+                let page =
+                    match render::load(&path, Path::new(&relpath), style, render::Parts::Both) {
+                        Ok(render::Loaded::Page(page)) => page,
+                        // Grown past the size limit or turned binary: the page keeps its last version
+                        Ok(render::Loaded::Download) => continue,
+                        Err(e) => {
+                            eprintln!("birta: could not read {relpath}: {e}");
+                            continue;
+                        }
+                    };
                 let _ = tx.send(ContentUpdate {
                     relpath,
                     rendered_html: page.html,

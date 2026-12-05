@@ -324,6 +324,24 @@ async fn main() -> anyhow::Result<()> {
     if birta::safety::is_refused(&file.canonicalize()?, true) {
         anyhow::bail!("refusing to serve a secret-shaped path: {}", file.display());
     }
+    if file.is_dir() {
+        anyhow::bail!("{} is a folder; open a file inside it", file.display());
+    }
+    if cli.static_mode {
+        if !birta::render::is_md_path(&file.to_string_lossy()) {
+            eprintln!(
+                "birta: warning: --static renders {} as markdown",
+                file.display()
+            );
+        }
+    } else if !birta::render::is_showable(&file)? {
+        anyhow::bail!(
+            "{} is not a markdown or text file (binary, over {} MiB or over {} lines)",
+            file.display(),
+            birta::render::TEXT_LIMIT / (1024 * 1024),
+            birta::render::LINE_LIMIT
+        );
+    }
 
     if cli.static_mode {
         return run_static(

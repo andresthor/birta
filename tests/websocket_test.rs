@@ -290,6 +290,83 @@ async fn a_text_file_opens_as_code_and_reloads_live() {
     std::fs::write(tmpfile.path(), "name = \"<script>after</script>\"\n").unwrap();
     let update = next_content(&mut ws).await;
     let source = update["source"].as_str().unwrap();
-    assert!(source.contains("&lt;script&gt;after") || source.contains("after"));
-    assert!(!source.contains("<script"), "{source}");
+    assert!(
+        source.contains("after") && !source.contains("<script"),
+        "{source}"
+    );
+}
+
+/// Content messages for `path` until `quiet` passes.
+async fn updates_for(
+    ws: &mut (impl StreamExt<Item = Result<Message, impl std::fmt::Debug>> + Unpin),
+    path: &str,
+    quiet: Duration,
+) -> Vec<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + quiet;
+    let mut found = Vec::new();
+    while let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout_at(deadline, ws.next()).await
+    {
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        if parsed["type"] == "content" && parsed["path"] == path {
+            found.push(parsed);
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn a_text_file_reloads_only_while_a_tab_watches_it() {
+    use futures_util::SinkExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut entry = TempBuilder::new()
+        .prefix("entry")
+        .suffix(".md")
+        .tempfile_in(dir.path())
+        .unwrap();
+    write!(entry, "# Entry").unwrap();
+    entry.flush().unwrap();
+    let text = dir.path().join("notes.txt");
+    std::fs::write(&text, "one\n").unwrap();
+
+    let port = start_server(&entry).await;
+    let url = format!("ws://127.0.0.1:{port}/ws");
+
+    // Nobody shows notes.txt yet, so its edits wake nothing
+    let (mut idle, _) = connect_async(&url).await.unwrap();
+    let _ = next_content(&mut idle).await;
+    std::fs::write(&text, "two\n").unwrap();
+    assert!(
+        updates_for(&mut idle, "notes.txt", Duration::from_millis(1500))
+            .await
+            .is_empty()
+    );
+
+    let (mut tab, _) = connect_async(&url).await.unwrap();
+    let _ = next_content(&mut tab).await;
+    tab.send(Message::Text(
+        r#"{"type":"watch","path":"notes.txt"}"#.into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(&text, "three\n").unwrap();
+    let seen = updates_for(&mut tab, "notes.txt", Duration::from_secs(3)).await;
+    assert!(
+        seen.iter()
+            .any(|u| u["source"].as_str().unwrap().contains("three")),
+        "{seen:?}"
+    );
+
+    // Once the tab is gone, edits wake nothing again
+    tab.close(None).await.unwrap();
+    drop(tab);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = updates_for(&mut idle, "notes.txt", Duration::from_millis(300)).await;
+    std::fs::write(&text, "four\n").unwrap();
+    assert!(
+        updates_for(&mut idle, "notes.txt", Duration::from_millis(1500))
+            .await
+            .is_empty()
+    );
 }

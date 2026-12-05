@@ -90,7 +90,7 @@
         <span class="file-stats" id="file-stats" style="display:none">{{FILE_STATS}}</span>
       </div>
       <div class="file-header-right">
-        <a class="copy-btn raw-btn" id="raw-link" title="View the file as it is" href="{{RAW_URL}}" style="display:none">Raw</a>
+        <a class="copy-btn raw-btn" id="raw-link" title="Download the file" href="{{RAW_URL}}" style="display:none">Raw</a>
         <button class="copy-btn" id="copy-md-btn" title="Copy markdown">
           <svg class="icon-copy" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
             <path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/>
@@ -711,6 +711,10 @@
           catchingUp = hasConnected;
           hasConnected = true;
           hideStatus();
+          // The server follows only the text files a connected tab shows
+          if (TEXT_MODE && CURRENT_PATH) {
+            ws.send(JSON.stringify({ type: 'watch', path: CURRENT_PATH }));
+          }
           // Sync client variant preference to server (OS/session may differ from server default)
           if (activeVariant !== '{{ACTIVE_VARIANT}}') {
             ws.send(JSON.stringify({ type: 'variant_change', variant: activeVariant }));
