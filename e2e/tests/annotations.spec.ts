@@ -273,3 +273,137 @@ test("served content can't post annotations", async ({ page }) => {
   expect(stored()).toEqual([]);
   expect(stored("hostile.md")).toEqual([]);
 });
+
+const activeRanges = (page: Page) => page.evaluate(() => CSS.highlights.get("birta-active")?.size ?? 0);
+
+/** Clicks the middle of `text`'s own box, not of the element around it. */
+async function clickText(page: Page, selector: string, text: string) {
+  const { x, y } = await page.evaluate(
+    ([selector, text]) => {
+      const root = document.querySelector(selector)!;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        const at = (n as Text).data.indexOf(text);
+        if (at === -1) continue;
+        const range = document.createRange();
+        range.setStart(n, at);
+        range.setEnd(n, at + text.length);
+        const box = range.getBoundingClientRect();
+        return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+      }
+      throw new Error(`${text} not found`);
+    },
+    [selector, text]
+  );
+  await page.mouse.click(x, y);
+}
+
+test("a click outside the active annotation deselects it", async ({ page }) => {
+  await open(page);
+  await select(page, "#content h1", "Notes");
+  await page.locator("#annotate-delete").click();
+  await expect(page.locator("#annotations-count")).toHaveText("1");
+
+  const heading = page.locator("#content h1");
+  const active = page.locator(".annotation-item.active");
+  await clickText(page, "#content h1", "Notes");
+  expect(await activeRanges(page)).toBe(2);
+  await expect(page.locator("#annotations-panel")).toBeVisible();
+  await expect(active).toHaveCount(1);
+
+  // Beside the heading, on its row: a caret there snaps to the annotated text's end
+  const box = (await heading.boundingBox())!;
+  await page.mouse.click(box.x + 200, box.y + box.height / 2);
+  expect(await activeRanges(page)).toBe(0);
+  await expect(active).toHaveCount(0);
+  // The click opened the side list, so the deselect closes it
+  await expect(page.locator("#annotations-panel")).toBeHidden();
+
+  // White space between paragraphs, inside the content
+  await clickText(page, "#content h1", "Notes");
+  expect(await activeRanges(page)).toBe(2);
+  const p = (await page.locator("#content p").first().boundingBox())!;
+  await page.mouse.click(p.x + 10, p.y + p.height + 4);
+  expect(await activeRanges(page)).toBe(0);
+  await expect(page.locator("#annotations-panel")).toBeHidden();
+  expect(stored()).toHaveLength(1);
+});
+
+test("Esc closes the comment form, then deselects", async ({ page }) => {
+  await open(page);
+  await select(page, "#content p", "lazy");
+  await page.locator("#annotate-delete").click();
+  await expect(page.locator("#annotations-count")).toHaveText("1");
+
+  // A side list the reader opened stays open after a deselect
+  await page.locator("#annotations-btn").click();
+  await clickText(page, "#content p", "lazy");
+  expect(await activeRanges(page)).toBe(2);
+  await select(page, "#content p", "quick");
+  await page.locator("#annotate-comment").click();
+  await expect(page.locator("#annotate-text")).toBeFocused();
+
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#annotate-form")).toBeHidden();
+  expect(await activeRanges(page)).toBe(2);
+  await page.keyboard.press("Escape");
+  expect(await activeRanges(page)).toBe(0);
+  await expect(page.locator(".annotation-item.active")).toHaveCount(0);
+  await expect(page.locator("#annotations-panel")).toBeVisible();
+
+  // One press per layer: the deselect doesn't also leave reading mode
+  await page.locator("#annotations-close").click();
+  await page.keyboard.press("r");
+  await expect(page.locator("body")).toHaveClass(/reading-mode/);
+  await clickText(page, "#content p", "lazy");
+  await expect(page.locator("#annotations-panel")).toBeVisible();
+  await page.keyboard.press("Escape");
+  expect(await activeRanges(page)).toBe(0);
+  await expect(page.locator("#annotations-panel")).toBeHidden();
+  await expect(page.locator("body")).toHaveClass(/reading-mode/);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("body")).not.toHaveClass(/reading-mode/);
+});
+
+test("the comment box takes the first key and real line breaks", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await open(page);
+  await select(page, "#content p", "lazy");
+  await page.locator("#annotate-comment").click();
+  // No wait: the first key follows the click at once
+  await page.keyboard.type("One");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Shift+Enter");
+  await page.evaluate(() => navigator.clipboard.writeText("two\n\nthree"));
+  await page.keyboard.press("ControlOrMeta+V");
+  await page.locator("#annotate-submit").click();
+  await expect(page.locator("#annotations-count")).toHaveText("1");
+  expect(stored()).toMatchObject([{ comment: "One\n\ntwo\n\nthree" }]);
+});
+
+test("selecting text keeps the active annotation, and Esc closes the theme menu alone", async ({ page }) => {
+  await open(page);
+  await select(page, "#content p", "lazy");
+  await page.locator("#annotate-delete").click();
+  await expect(page.locator("#annotations-count")).toHaveText("1");
+
+  // A double-click selects the word: the second click is a selection, not a click away
+  await clickText(page, "#content p", "lazy");
+  const box = (await page.locator("#content p strong").boundingBox())!;
+  await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
+  expect(await activeRanges(page)).toBe(2);
+  await expect(page.locator("#annotations-panel")).toBeVisible();
+
+  await page.mouse.click(5, 5);
+  await page.evaluate(() => getSelection()!.removeAllRanges());
+  // The toolbar trails selection changes, and an open one would take the second Esc
+  await expect(page.locator("#annotate-toolbar")).toBeHidden();
+  await clickText(page, "#content p", "lazy");
+  await page.keyboard.press("t");
+  await expect(page.locator("#theme-dropdown")).toHaveClass(/open/);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#theme-dropdown")).not.toHaveClass(/open/);
+  expect(await activeRanges(page)).toBe(2);
+  await page.keyboard.press("Escape");
+  expect(await activeRanges(page)).toBe(0);
+});

@@ -775,7 +775,8 @@
       document.addEventListener('keydown', function(e) {
         if (e.key === 'Escape' && themeDropdown.classList.contains('open')) {
           themeDropdown.classList.remove('open');
-          e.stopPropagation();
+          // Also stops the annotator's Esc on this node, so one press closes one thing
+          e.stopImmediatePropagation();
         }
       }, true);
       // Theme item click
@@ -1058,6 +1059,8 @@
       // Ranges in the rendered and raw views, by annotation id
       var ranges = {};
       var activeId = null;
+      // Whether a click on highlighted text opened the side list, so deselecting closes it again
+      var panelFromPage = false;
       // The selection the open toolbar or form acts on, captured when it opened
       var pending = null;
       var loads = 0;
@@ -1302,8 +1305,19 @@
 
       function setPanel(open) {
         panel.hidden = !open;
+        panelFromPage = false;
         document.body.classList.toggle('annotations-open', open);
         button.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+
+      // Undoes focus(): a panel the reader opened stays open
+      function deselect() {
+        activeId = null;
+        paint();
+        list.querySelectorAll('.annotation-item.active').forEach(function(item) {
+          item.classList.remove('active');
+        });
+        if (panelFromPage) setPanel(false);
       }
 
       function focus(id, from) {
@@ -1321,7 +1335,9 @@
           window.scrollBy({ top: rect.top - window.innerHeight / 3, behavior: 'smooth' });
         }
         if (from === 'page') {
+          var fromPage = panel.hidden || panelFromPage;
           setPanel(true);
+          panelFromPage = fromPage;
           var item = list.querySelector('[data-id="' + id + '"]');
           if (item) item.scrollIntoView({ block: 'nearest' });
         }
@@ -1344,27 +1360,47 @@
         focus(id, 'list');
       });
 
-      // A click on highlighted text opens its annotation
+      // A click on highlighted text opens its annotation; any other click outside the annotation UI deselects
+      // Boxes, not caret positions: a click beside a line snaps its caret to the line's end
       function pointIn(range, x, y) {
-        var pos = document.caretPositionFromPoint ? document.caretPositionFromPoint(x, y) : null;
-        var node = pos ? pos.offsetNode : null, offset = pos ? pos.offset : 0;
-        if (!pos && document.caretRangeFromPoint) {
-          var r = document.caretRangeFromPoint(x, y);
-          if (r) { node = r.startContainer; offset = r.startOffset; }
+        return Array.prototype.some.call(range.getClientRects(), function(box) {
+          return x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
+        });
+      }
+
+      function hitAt(e) {
+        if (!mdBody.contains(e.target) && !sourceView.contains(e.target)) return null;
+        if (e.target.closest('a, input, button')) return null;
+        var sel = window.getSelection();
+        if (sel && !sel.isCollapsed) return null;
+        for (var i = 0; i < annotations.length; i++) {
+          var hit = (ranges[annotations[i].id] || []).some(function(r) { return pointIn(r, e.clientX, e.clientY); });
+          if (hit) return annotations[i].id;
         }
-        try { return !!node && range.isPointInRange(node, offset); } catch (e) { return false; }
+        return null;
       }
 
       document.addEventListener('click', function(e) {
-        if (!mdBody.contains(e.target) && !sourceView.contains(e.target)) return;
-        if (e.target.closest('a, input, button')) return;
+        var id = hitAt(e);
+        if (id !== null) { focus(id, 'page'); return; }
+        if (activeId === null) return;
+        // A drag or double-click that selects text isn't a click away from the annotation
         var sel = window.getSelection();
         if (sel && !sel.isCollapsed) return;
-        for (var i = 0; i < annotations.length; i++) {
-          var hit = (ranges[annotations[i].id] || []).some(function(r) { return pointIn(r, e.clientX, e.clientY); });
-          if (hit) { focus(annotations[i].id, 'page'); return; }
-        }
+        if ([panel, button, toolbar, form].some(function(node) { return node.contains(e.target); })) return;
+        deselect();
       });
+
+      // Esc closes one layer at a time: the open toolbar or form, then the active annotation
+      // Capture phase, so the same press doesn't also leave reading mode
+      document.addEventListener('keydown', function(e) {
+        if (e.key !== 'Escape' || e.isComposing) return;
+        if (!form.hidden || !toolbar.hidden) hideOverlays();
+        else if (activeId !== null) deselect();
+        else return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }, true);
 
       // --- Selecting ---
       // The last or first CONTEXT units of `text`, never half a surrogate pair, which JSON can't carry
@@ -1531,7 +1567,6 @@
 
       text.addEventListener('input', function() { submit.disabled = !text.value.trim(); });
       text.addEventListener('keydown', function(e) {
-        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); hideOverlays(); }
         if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !submit.disabled) { e.preventDefault(); submit.click(); }
       });
       document.getElementById('annotate-cancel').addEventListener('click', hideOverlays);
