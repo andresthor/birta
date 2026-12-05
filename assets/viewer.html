@@ -502,7 +502,7 @@
       var name = hash.slice(1);
       try { name = decodeURIComponent(name); } catch (e) {}
       var id = 'user-content-' + name;
-      return document.getElementById(id) || document.getElementsByName(id)[0] || null;
+      return document.getElementById(id) || document.querySelector('a[name="' + CSS.escape(id) + '"]');
     }
     function scrollToNoteTarget() {
       var target = noteTarget(location.hash);
@@ -518,6 +518,8 @@
       }
     });
     scrollToNoteTarget();
+    // The browser's own scroll to a page element of the same id can come after this script
+    window.addEventListener('load', scrollToNoteTarget);
     var toggleBtn = chrome('theme-toggle');
     var iconSun = chrome('icon-sun');
     var iconMoon = chrome('icon-moon');

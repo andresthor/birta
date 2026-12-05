@@ -39,12 +39,16 @@ const INVOKERS =
   '<button id="open" popovertarget="pop">open</button> ' +
   '<label for="edit-btn">edit</label> <label for="annotations-btn">annotations</label> ' +
   '<button id="modal" commandfor="edit-dialog" command="show-modal">dialog</button>\n\n' +
+  '<svg width="10" height="10"><set href=" #icon-sun" attributeName="width" to="300"/>' +
+  '<set href="&#35;icon-moon" attributeName="width" to="300"/></svg>\n\n' +
   "## Edit dialog title\n";
 
 const ANCHORS =
   "# Anchors\n\n[To status](#status) [To named](#named)\n\n" +
   "Filler.\n\n".repeat(150) +
   "## Status\n\n" +
+  "Filler.\n\n".repeat(150) +
+  "## Content\n\n" +
   "Filler.\n\n".repeat(150) +
   '<a name="named"></a>Named.\n\n' +
   "Filler.\n\n".repeat(150);
@@ -296,6 +300,10 @@ test("a note can't open a popover or reach the page's controls by id", async ({ 
     await label.click();
   }
   await page.locator("#content #user-content-modal").click();
+  // An SVG animation can't reach the page's icons
+  for (const icon of ["#icon-sun", "#icon-moon"]) {
+    expect(await page.locator(`body > header ${icon}`).evaluate((svg: SVGSVGElement) => svg.width.animVal.value)).toBe(16);
+  }
 
   await expect(page.locator("main > #edit-view")).toBeHidden();
   await expect(page.locator("body > #annotations-panel")).toBeHidden();
@@ -313,6 +321,9 @@ async function expectAnchors(page: Page, url: string) {
   // On load, a hash naming one of the page's own ids still lands on the note's heading
   await page.goto(`${url}#status`);
   await expect(page.locator("#content #user-content-status")).toBeInViewport();
+  // The article's own id is "content": the browser's scroll there must not win
+  await page.goto(`${url}#content`);
+  await expect(page.locator("#content #user-content-content")).toBeInViewport();
   await page.goto(url);
   await expect(page.locator("#content #user-content-status")).not.toBeInViewport();
   await page.locator("#content a", { hasText: "To status" }).click();
