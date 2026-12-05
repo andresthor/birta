@@ -40,6 +40,7 @@ pub mod diff;
 pub mod highlight;
 pub mod locate;
 mod obsidian;
+mod raw_html;
 pub mod render;
 pub mod text;
 pub mod theme;
