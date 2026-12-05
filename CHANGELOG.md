@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0](https://github.com/hugvit/birta/compare/v0.21.0...v0.22.0) - 2026-12-05
+
+### Fixed
+
+- find the view toggle's buttons outside the note
+- [**breaking**] keep dropped raw HTML tags from splicing their neighbours together
+- keep a second byte order mark through a save
+- find the page's own controls outside the note
+- keep a note's raw HTML from acting on the page
+
+### Other
+
+- say what raw HTML in a note can still do to the page
+- nest the note's view button where the old lookup would find it
+- spell the byte order marks as escapes in the edit spec
+
 ## [0.21.0](https://github.com/hugvit/birta/compare/v0.20.0...v0.21.0) - 2026-12-05
 
 ### Added

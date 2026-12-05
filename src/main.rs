@@ -28,6 +28,12 @@ use clap::Parser;
   ~/.config/birta/config.toml            Persistent settings
   ~/.config/birta/themes/<name>.toml     Custom themes"
 )]
+#[command(group(
+    clap::ArgGroup::new("annotation_action")
+        .args(["clear", "snapshot", "note_changes", "note_comment", "note"])
+        .multiple(false)
+))]
+#[command(group(clap::ArgGroup::new("note_target").args(["quote", "range", "lines"]).multiple(false)))]
 struct Cli {
     /// Markdown file to preview, or "-" for stdin
     file: Option<PathBuf>,
@@ -77,6 +83,89 @@ struct Cli {
         help_heading = "Annotations"
     )]
     clear: Option<Option<String>>,
+
+    /// With --annotations FILE, keep its text as it is now, for --note-changes to compare
+    /// with. Run it before editing the file
+    #[arg(long, requires = "annotations", help_heading = "Annotations")]
+    snapshot: bool,
+
+    /// With --annotations FILE, add a note on each text range changed since --snapshot, and
+    /// print the new notes. A note marks a change for the reader to review
+    #[arg(long, requires = "annotations", help_heading = "Annotations")]
+    note_changes: bool,
+
+    /// With --note-changes, compare with the file at this git revision instead
+    #[arg(
+        long,
+        value_name = "REV",
+        requires = "note_changes",
+        help_heading = "Annotations"
+    )]
+    since: Option<String>,
+
+    /// With --annotations FILE, set the comment of note ID ("" removes it); with -, read
+    /// a JSON list from stdin: [{"id": 3, "comment": "why"}]
+    #[arg(
+        long,
+        num_args = 1..=2,
+        value_names = ["ID", "TEXT"],
+        requires = "annotations",
+        help_heading = "Annotations"
+    )]
+    note_comment: Option<Vec<String>>,
+
+    /// With --annotations FILE, add one note on the text --quote, --range or --lines names
+    #[arg(
+        long,
+        requires_all = ["annotations", "note_target"],
+        help_heading = "Annotations"
+    )]
+    note: bool,
+
+    /// With --note, the text to mark, as it is in the file
+    #[arg(
+        long,
+        value_name = "TEXT",
+        requires = "note",
+        help_heading = "Annotations"
+    )]
+    quote: Option<String>,
+
+    /// With --quote, which of its matches to mark, from 1, when there are several
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "quote",
+        help_heading = "Annotations"
+    )]
+    occurrence: Option<usize>,
+
+    /// With --note, the byte offsets to mark: START-END, end exclusive
+    #[arg(
+        long,
+        value_name = "START-END",
+        requires = "note",
+        help_heading = "Annotations"
+    )]
+    range: Option<String>,
+
+    /// With --note, whole lines to mark: A-B or A, 1-based
+    #[arg(
+        long,
+        value_name = "A-B",
+        requires = "note",
+        help_heading = "Annotations"
+    )]
+    lines: Option<String>,
+
+    /// With --note, the note's comment
+    #[arg(
+        long,
+        value_name = "TEXT",
+        requires = "note",
+        help_heading = "Annotations"
+    )]
+    comment: Option<String>,
 
     // -- Server ---------------------------------------------------------------
     /// Port to serve on [default: auto-assign]
@@ -221,18 +310,47 @@ async fn main() -> anyhow::Result<()> {
 
     // Before anything else, so a listing writes nothing outside the state directory
     if let Some(annotated) = &cli.annotations {
+        use birta::annotations::cli::{self as annotations, Action};
         let file = annotated.as_deref().or(cli.file.as_deref());
-        let clear = cli
-            .clear
-            .as_ref()
-            .map(|ids| birta::annotations::cli::Clear::parse(ids.as_deref()))
-            .transpose()?;
+        let action = if let Some(ids) = &cli.clear {
+            Action::Clear(annotations::Clear::parse(ids.as_deref())?)
+        } else if cli.snapshot {
+            Action::Snapshot
+        } else if cli.note_changes {
+            Action::NoteChanges {
+                since: cli.since.clone(),
+            }
+        } else if let Some(values) = &cli.note_comment {
+            Action::NoteComment(annotations::parse_comments(
+                values,
+                std::io::stdin().lock(),
+            )?)
+        } else if cli.note {
+            let target = if let Some(text) = &cli.quote {
+                annotations::Target::Quote {
+                    text: text.clone(),
+                    occurrence: cli.occurrence,
+                }
+            } else if let Some(range) = &cli.range {
+                annotations::Target::Range(annotations::parse_range(range)?)
+            } else if let Some(lines) = &cli.lines {
+                annotations::Target::Lines(annotations::parse_lines(lines)?)
+            } else {
+                unreachable!("clap requires one of --quote, --range and --lines with --note")
+            };
+            Action::Note {
+                target,
+                comment: cli.comment.clone().unwrap_or_default(),
+            }
+        } else {
+            Action::List
+        };
         let store = birta::annotations::Store::open_default()?;
-        return birta::annotations::cli::run(
+        return annotations::run(
             &store,
             file,
             cli.json,
-            clear,
+            action,
             &mut std::io::stdout().lock(),
             &mut std::io::stderr().lock(),
         );

@@ -24,6 +24,9 @@ use similar::{Algorithm, ChangeTag, DiffTag, TextDiff};
 
 use crate::theme::SyntaxTheme;
 
+mod ranges;
+pub use ranges::{Change, changed_ranges};
+
 /// Lines longer than this get no word marks.
 const WORD_DIFF_MAX_LINE: usize = 10_000;
 /// Line pairs less similar than this get no word marks; the whole row is coloured already.

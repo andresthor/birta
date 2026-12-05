@@ -78,6 +78,12 @@ pub(crate) async fn add(
         Ok(new) => new,
         Err(refused) => return refused.into_response(),
     };
+    if new.kind == Kind::Note {
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "notes are made from the command line only",
+        );
+    }
     if new.lines.start == 0 || new.lines.end < new.lines.start {
         return refusal(
             StatusCode::BAD_REQUEST,
@@ -227,8 +233,10 @@ fn listing(store: &Store, file: &StdPath) -> Result<Response, Error> {
     let rev = source
         .as_deref()
         .map(|s| crate::write::rev_of(s.as_bytes()));
-    let note = store.note(file)?;
-    let stored = note.as_ref().map_or(&[][..], |note| &note.annotations[..]);
+    let state = store.state(file)?;
+    let stored = state
+        .as_ref()
+        .map_or(&[][..], |state| &state.annotations[..]);
     let anchors = annotations::reanchor_all(stored, source.as_deref(), rev.as_deref());
     // The page finds raw-view text by UTF-16 offsets, as JavaScript strings count
     let bytes: Vec<usize> = anchors
@@ -285,7 +293,13 @@ fn error_response(e: Error) -> Response {
             let body = json!({ "error": e.to_string(), "rev": rev });
             return (StatusCode::CONFLICT, axum::Json(body)).into_response();
         }
-        Error::BadPath | Error::BadSelection | Error::EmptyComment => StatusCode::BAD_REQUEST,
+        Error::BadPath
+        | Error::BadSelection
+        | Error::EmptyComment
+        | Error::NoteFromPage
+        | Error::NoSuchId(_)
+        | Error::NotANote(_)
+        | Error::NoSnapshot => StatusCode::BAD_REQUEST,
         Error::TooLarge { .. } | Error::FileFull => StatusCode::PAYLOAD_TOO_LARGE,
         Error::Full => StatusCode::INSUFFICIENT_STORAGE,
         Error::Corrupt { .. } | Error::Io(_) | Error::NoStateDir => {

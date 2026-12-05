@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/hugvit/birta/compare/birta-core-v0.4.2...birta-core-v0.5.0) - 2026-12-05
+
+### Fixed
+
+- keep a tag dropped at the end of inline HTML from joining the next text
+- drop a page tag whose name runs into another tag
+- [**breaking**] keep dropped raw HTML tags from splicing their neighbours together
+- keep a note's raw HTML from acting on the page
+
 ## [0.4.2](https://github.com/hugvit/birta/compare/birta-core-v0.4.1...birta-core-v0.4.2) - 2026-12-05
 
 ### Added
