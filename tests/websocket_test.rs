@@ -45,6 +45,7 @@ async fn start_server(tmpfile: &NamedTempFile) -> u16 {
             variant_explicit: false,
             keep_alive: false,
             read_only: false,
+            allow_hidden: false,
         };
         birta::server::start(path, listener, opts).await.unwrap();
     });

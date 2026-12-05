@@ -20,7 +20,7 @@ pub struct References {
 }
 
 /// True if `path` ends with a markdown extension, case-insensitively.
-fn is_md_path(path: &str) -> bool {
+pub(crate) fn is_md_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }

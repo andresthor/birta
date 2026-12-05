@@ -187,6 +187,7 @@ dependencies = [
  "clap",
  "dirs",
  "futures-util",
+ "getrandom 0.4.2",
  "http-body-util",
  "ignore",
  "insta",

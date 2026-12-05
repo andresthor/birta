@@ -75,6 +75,13 @@ pub(crate) fn watch_dir(
                 if !path.starts_with(&canonical_base) {
                     continue;
                 }
+                let inside = path.strip_prefix(&canonical_base).unwrap_or(&path);
+                if crate::safety::is_refused(
+                    inside,
+                    state.allow_hidden || state.source_file.as_deref() == Some(path.as_path()),
+                ) {
+                    continue;
+                }
                 if !matches!(
                     path.extension().and_then(|e| e.to_str()),
                     Some("md" | "markdown")

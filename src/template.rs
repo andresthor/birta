@@ -37,6 +37,8 @@ pub struct PageOptions<'a> {
     pub current_path: Option<&'a str>,
     /// Set when `content_html` is a diff page rather than rendered markdown.
     pub diff: Option<DiffPage>,
+    /// Marks the page's own scripts; nothing else on the page may run.
+    pub nonce: &'a str,
 }
 
 pub fn render_page(opts: &PageOptions<'_>) -> String {
@@ -80,7 +82,7 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
     let mut theme_attr = if is_github {
         String::new()
     } else {
-        format!(" data-birta-theme=\"{}\"", theme.name)
+        format!(" data-birta-theme=\"{}\"", escape_html(&theme.name))
     };
 
     // A variant the OS can't override is painted from the first frame, before any script runs
@@ -118,6 +120,7 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
         .iter()
         .map(|&name| {
             let active = if name == theme.name { " active" } else { "" };
+            let name = escape_html(name);
             format!(
                 "<button class=\"theme-dropdown-item{active}\" data-theme=\"{name}\">{name}</button>"
             )
@@ -180,7 +183,7 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
             ("CONTENT_THEME_ATTR", &variant_attr),
             ("ACTIVE_VARIANT", active_variant),
             ("VARIANT_EXPLICIT", variant_explicit),
-            ("ACTIVE_THEME", &theme.name),
+            ("ACTIVE_THEME", &escape_html(&theme.name)),
             ("THEME_OPTIONS", &theme_options),
             ("VARIANTS_JSON", &variants_json),
             ("FILENAME", &escape_html(filename)),
@@ -190,7 +193,10 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
                 if opts.static_mode { "true" } else { "false" },
             ),
             ("READ_ONLY", if opts.read_only { "true" } else { "false" }),
-            ("KEYBINDINGS_JSON", opts.keybindings_json),
+            (
+                "KEYBINDINGS_JSON",
+                &opts.keybindings_json.replace('<', "\\u003c"),
+            ),
             (
                 "INITIAL_VIEW",
                 if opts.raw_mode && opts.diff.is_none() {
@@ -199,11 +205,23 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
                     "preview"
                 },
             ),
-            ("CURRENT_PATH", opts.current_path.unwrap_or("")),
+            (
+                "CURRENT_PATH_JSON",
+                &script_json(opts.current_path.unwrap_or("")),
+            ),
+            ("NONCE", opts.nonce),
+            ("CSP", &crate::safety::page_csp(opts.nonce)),
             ("SOURCE_HTML", opts.source_html.unwrap_or("")),
             ("CONTENT", content_html),
         ],
     )
+}
+
+/// A JS string literal that cannot end its `<script>` element.
+fn script_json(text: &str) -> String {
+    serde_json::Value::from(text)
+        .to_string()
+        .replace('<', "\\u003c")
 }
 
 fn escape_html(text: &str) -> String {
@@ -284,6 +302,7 @@ mod tests {
             keybindings_json: "{}",
             current_path: None,
             diff: None,
+            nonce: "testnonce",
         })
     }
 
@@ -350,6 +369,7 @@ mod tests {
             keybindings_json: "{}",
             current_path: None,
             diff: None,
+            nonce: "testnonce",
         })
     }
 
@@ -481,6 +501,7 @@ mod tests {
             keybindings_json: "{}",
             current_path: None,
             diff: None,
+            nonce: "testnonce",
         })
     }
 
@@ -601,6 +622,7 @@ mod tests {
             keybindings_json: "{}",
             current_path: None,
             diff: None,
+            nonce: "testnonce",
         })
     }
 
@@ -697,6 +719,7 @@ mod tests {
             keybindings_json: "{}",
             current_path: None,
             diff: None,
+            nonce: "testnonce",
         });
         assert!(!page.contains("<img src=x"));
         assert!(page.contains("&lt;img src=x onerror=alert(1)&gt;.md"));

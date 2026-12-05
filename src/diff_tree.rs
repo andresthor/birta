@@ -196,7 +196,7 @@ pub(crate) fn scan(root: &Path, prune: Option<&Path>) -> Result<Scan, ScanError>
             record_gitignore(&mut scan, path);
             continue;
         }
-        if !is_markdown(path) {
+        if !is_comparable(path) {
             let regular = if file_type.is_symlink() {
                 std::fs::metadata(path).is_ok_and(|m| m.is_file())
             } else {
@@ -345,7 +345,7 @@ pub(crate) fn read_side(path: &Path) -> Side {
     // A markdown name may link to any file, such as a key outside the folder
     if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
         match path.canonicalize() {
-            Ok(target) if is_markdown(&target) => {}
+            Ok(target) if is_comparable(&target) => {}
             Ok(_) => return Side::Unreadable(NOTE_LINK_NOT_MARKDOWN.to_string()),
             Err(e) => return Side::Unreadable(e.to_string()),
         }
@@ -437,11 +437,16 @@ pub struct TreeFiles {
     pub(crate) other_files: usize,
 }
 
-pub(crate) fn is_markdown(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| {
+/// A markdown file a diff may show; secret-shaped names never are.
+pub(crate) fn is_comparable(path: &Path) -> bool {
+    let markdown = path.extension().is_some_and(|ext| {
         let ext = ext.as_encoded_bytes();
         ext.eq_ignore_ascii_case(b"md") || ext.eq_ignore_ascii_case(b"markdown")
-    })
+    });
+    markdown
+        && !path
+            .file_name()
+            .is_some_and(|name| crate::safety::is_secret_file(&name.to_string_lossy()))
 }
 
 /// A regular file's stamp, or a broken symlink's own, so it still shows as unreadable.
@@ -2236,6 +2241,15 @@ mod tests {
         )
         .unwrap();
         assert!(new_scan.files.is_empty());
+    }
+
+    #[test]
+    fn secret_shaped_markdown_is_never_compared() {
+        assert!(is_comparable(Path::new("docs/notes.md")));
+        assert!(is_comparable(Path::new("id_mapping.md")));
+        for path in ["docs/.env.md", "x/.envrc.markdown", ".env.production.md"] {
+            assert!(!is_comparable(Path::new(path)), "{path}");
+        }
     }
 
     #[test]

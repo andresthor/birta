@@ -61,6 +61,11 @@ struct Cli {
     #[arg(long, help_heading = "Server")]
     read_only: bool,
 
+    /// Serve hidden files and folders (.github/, .context/) below the served
+    /// folder. Secrets (.env*, .git, keys) are refused regardless
+    #[arg(long, help_heading = "Server")]
+    allow_hidden: bool,
+
     /// Keep serving after the last tab closes, until Ctrl-C or SIGTERM
     #[arg(long, conflicts_with = "static_mode", help_heading = "Server")]
     keep_alive: bool,
@@ -279,6 +284,7 @@ async fn main() -> anyhow::Result<()> {
             variant_explicit,
             keep_alive: cli.keep_alive,
             read_only: merged.read_only,
+            allow_hidden: cli.allow_hidden,
         };
         let Some(spec) = diff_spec else {
             anyhow::bail!("missing required argument: FILE");
@@ -306,12 +312,17 @@ async fn main() -> anyhow::Result<()> {
             variant_explicit,
             keep_alive: cli.keep_alive,
             read_only: merged.read_only,
+            allow_hidden: cli.allow_hidden,
         };
         return birta::server::run_stdin(&markdown, opts).await;
     }
 
     if !file.exists() {
         anyhow::bail!("file not found: {}", file.display());
+    }
+    // Named on the command line, so hidden is fine; a secret, or a file in a secret folder, never is
+    if birta::safety::is_refused(&file.canonicalize()?, true) {
+        anyhow::bail!("refusing to serve a secret-shaped path: {}", file.display());
     }
 
     if let Some(ext) = file.extension().and_then(|e| e.to_str())
@@ -339,6 +350,7 @@ async fn main() -> anyhow::Result<()> {
                 keybindings_json: &keybindings_json,
                 variant_explicit,
                 out: cli.out.as_deref(),
+                allow_hidden: cli.allow_hidden,
             },
         );
     }
@@ -359,6 +371,7 @@ async fn main() -> anyhow::Result<()> {
         variant_explicit,
         keep_alive: cli.keep_alive,
         read_only: merged.read_only,
+        allow_hidden: cli.allow_hidden,
     };
     birta::server::run(file, opts).await
 }
@@ -375,6 +388,7 @@ struct StaticOptions<'a> {
     keybindings_json: &'a str,
     variant_explicit: bool,
     out: Option<&'a std::path::Path>,
+    allow_hidden: bool,
 }
 
 fn run_static(file: &std::path::Path, opts: StaticOptions<'_>) -> anyhow::Result<()> {
@@ -412,6 +426,7 @@ fn run_static(file: &std::path::Path, opts: StaticOptions<'_>) -> anyhow::Result
             features: opts.features,
             variant_explicit: opts.variant_explicit,
             keybindings_json: opts.keybindings_json,
+            allow_hidden: opts.allow_hidden,
         },
     )?;
 
