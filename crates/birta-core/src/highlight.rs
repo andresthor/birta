@@ -139,7 +139,7 @@ pub(crate) const HIGHLIGHT_MAX_LINE: usize = 8 * 1024;
 
 // bat's curated set (via two-face) covers TOML, TypeScript, Dockerfile and more;
 // loading it takes milliseconds, and a diff highlights twice per call
-fn syntax_set() -> &'static SyntaxSet {
+pub(crate) fn syntax_set() -> &'static SyntaxSet {
     static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
     SYNTAX_SET.get_or_init(two_face::syntax::extra_newlines)
 }
