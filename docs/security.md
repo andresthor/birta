@@ -31,6 +31,18 @@ birta --allow-host .example.org --keep-alive notes.md
 
 birta listens on `127.0.0.1` only, so put a proxy such as Tailscale Serve in front of it to reach it from another device. Run it with `--keep-alive` (see [usage.md](usage.md#keep-birta-running)) so it stays up between visits. The proxy must pass the original `Host` header through: birta refuses live updates to a page whose origin doesn't match it.
 
+## Checkbox toggles
+
+Clicking a task checkbox changes one byte of the file: `[ ]` to `[x]` or back. birta writes only if the file still holds exactly what the page shows. If it has changed since, the click is refused and the page reloads the file. The new file is written beside the old one and swapped in by one rename, so a crash or a reader never sees a partial file. Line endings, a byte order mark, the mode, the owner and the group are kept.
+
+birta refuses the toggle when:
+
+- the file is read-only, or owned by another user or a group birta's user isn't in;
+- birta can't write to the file's folder;
+- the file contains a lone carriage return, so its line numbers are ambiguous.
+
+The swap makes a new file, so hard links to the old one keep the old text, and extended attributes and ACLs are dropped.
+
 ## Read-only
 
 Serve files that readers must not change:

@@ -264,6 +264,8 @@ pub struct Page {
     /// The source view, line numbers and highlighted source; empty when not asked for.
     pub source: String,
     pub stats: String,
+    /// The revision of the bytes rendered, which a write to the file must name.
+    pub rev: String,
 }
 
 /// What a file is, as far as showing it goes.
@@ -351,6 +353,7 @@ pub fn load(
     let Some(bytes) = read_bounded(path)? else {
         return Ok(Loaded::Download);
     };
+    let rev = crate::write::rev_of(&bytes);
     let wants_html = parts != Parts::Source;
     let wants_source = parts != Parts::Html;
     if is_md_path(&relpath.to_string_lossy()) {
@@ -369,6 +372,7 @@ pub fn load(
                 String::new()
             },
             stats: format_file_stats(&markdown),
+            rev,
         }));
     }
     if !birta_core::text::looks_like_text(head(&bytes)) {
@@ -388,6 +392,7 @@ pub fn load(
             String::new()
         },
         stats: format_file_stats(&source),
+        rev,
     }))
 }
 

@@ -133,6 +133,7 @@ pub(crate) fn watch_dir(
                     rendered_html: page.html,
                     source_html: page.source,
                     file_stats: page.stats,
+                    rev: page.rev,
                 });
             }
         },
@@ -218,6 +219,7 @@ pub(crate) fn watch_diff(
                 rendered_html: html,
                 source_html: String::new(),
                 file_stats: String::new(),
+                rev: String::new(),
             });
         },
     )?;
