@@ -48,6 +48,7 @@
 - **Code view** — any text file, from `LICENSE` to a script, opens with line numbers and highlighting, as on GitHub
 - **Static export** — a self-contained HTML bundle of a file and everything it links to, no server required
 - **Interactive checkboxes** — click task list items in the browser to toggle them in the source file (off with `--read-only`)
+- **Edit in the browser** — press `e` in raw view to edit the file; a save never replaces a newer copy on disk without asking ([editing](docs/usage.md#editing-in-the-browser))
 - **Annotations** — select text to leave a comment or a delete request, then apply them with an agent or any tool via `birta --annotations` (opt-in with `--annotate`)
 - **11 bundled themes** — github, catppuccin, dracula, gruvbox, nord, rose-pine, tokyo-night, and more, with runtime hot-swap
 - **Single binary** — no runtime dependencies, no Node.js, no Python
@@ -183,6 +184,7 @@ embeds = false             # leave ![[image]] embeds as text (--no-embeds)
 tags = true                # render #tags as tags (--tags)
 read_only = true           # never write to served files (--read-only)
 annotate = true            # let readers leave annotations (--annotate)
+remote_edits = true        # take edits from beyond this machine, not just loopback
 
 [theme]
 name = "catppuccin"
@@ -195,6 +197,7 @@ mono = "JetBrains Mono, monospace"
 toggle_reading = "r"       # reading mode
 toggle_dark = "d"          # light/dark toggle
 toggle_raw = "u"           # preview/raw toggle
+edit = "e"                 # edit the file
 focus_theme = "t"          # open theme picker
 ```
 

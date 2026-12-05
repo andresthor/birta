@@ -22,6 +22,16 @@ Distraction-free reading:
 birta --reading-mode --no-header README.md
 ```
 
+## Editing in the browser
+
+In raw view, the pencil button or `e` opens the markdown file in an editor, as GitHub's "Edit file" does. Ctrl+S (⌘S on a Mac) saves and keeps editing; **Save** saves and closes. Esc or **Cancel changes** closes, and asks first when there are unsaved changes, as does leaving the page.
+
+A save names the version of the file it started from. If the file changed on disk in the meantime, birta saves nothing and shows a bar: **Reload** takes the file as it is now and drops your changes, **Overwrite** saves your text over it, and **Copy mine** puts your text on the clipboard. While you have unsaved changes the page doesn't follow live updates or an editor's scroll; with none, the editor follows the file on disk.
+
+A save keeps the file's line endings and byte order mark. birta asks before saving an empty file over a non-empty one, and won't open a file that isn't UTF-8 or mixes line endings: the button says why. Annotations hide while the editor is open and re-anchor after a save.
+
+The button shows only where birta takes edits: not under `--read-only`, for `--diff`, stdin or `--static`, and, unless the config sets `remote_edits = true`, only for a browser on birta's own machine ([security.md](security.md#edits)). Change the key with `--bind edit=KEY`.
+
 ## Editing over HTTP
 
 A tool on the same machine can read and save the markdown files birta serves. `GET /api/source/PATH` answers `{"text", "rev"}`, where `rev` is the blake3 hash of the file's bytes. `PUT` the same URL with `Content-Type: application/json` and `{"text", "base_rev"}`:
