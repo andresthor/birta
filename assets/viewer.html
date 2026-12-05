@@ -485,16 +485,24 @@
 
     var html = document.documentElement;
     var mdBody = document.getElementById('content');
-    var toggleBtn = document.getElementById('theme-toggle');
-    var iconSun = document.getElementById('icon-sun');
-    var iconMoon = document.getElementById('icon-moon');
-    var themeDropdown = document.getElementById('theme-dropdown');
-    var themeDropdownBtn = document.getElementById('theme-dropdown-btn');
-    var themeDropdownMenu = document.getElementById('theme-dropdown-menu');
-    var themeDropdownLabel = document.getElementById('theme-dropdown-label');
-    var themeVarsEl = document.getElementById('theme-vars');
-    // Looked up by place: a heading in the content can carry any id
-    var sourceView = document.querySelector('main > #source-view');
+    // The page's own element with this id. A note can reuse any id (a heading, raw HTML), and a
+    // live page keeps the note inside mdBody, so only matches outside it are the page's
+    function chrome(id) {
+      var nodes = document.querySelectorAll('[id="' + id + '"]');
+      for (var i = 0; i < nodes.length; i++) {
+        if (!mdBody.contains(nodes[i])) return nodes[i];
+      }
+      return null;
+    }
+    var toggleBtn = chrome('theme-toggle');
+    var iconSun = chrome('icon-sun');
+    var iconMoon = chrome('icon-moon');
+    var themeDropdown = chrome('theme-dropdown');
+    var themeDropdownBtn = chrome('theme-dropdown-btn');
+    var themeDropdownMenu = chrome('theme-dropdown-menu');
+    var themeDropdownLabel = chrome('theme-dropdown-label');
+    var themeVarsEl = chrome('theme-vars');
+    var sourceView = chrome('source-view');
     var currentWs = null;
     // Set when this page takes annotations; told of every content swap
     var annotator = null;
@@ -511,17 +519,17 @@
 
     // A diff has no single source to show raw or copy
     if (DIFF_MODE) {
-      document.getElementById('view-toggle').style.display = 'none';
-      document.getElementById('copy-md-btn').style.display = 'none';
+      chrome('view-toggle').style.display = 'none';
+      chrome('copy-md-btn').style.display = 'none';
     }
 
     // A text file has only its source: no rendered view, no reading mode
     if (TEXT_MODE) {
-      document.getElementById('view-toggle').style.display = 'none';
-      document.getElementById('reading-toggle').style.display = 'none';
-      document.getElementById('copy-md-btn').title = 'Copy file';
+      chrome('view-toggle').style.display = 'none';
+      chrome('reading-toggle').style.display = 'none';
+      chrome('copy-md-btn').title = 'Copy file';
       document.body.classList.remove('reading-mode');
-      var rawLink = document.getElementById('raw-link');
+      var rawLink = chrome('raw-link');
       if (rawLink.getAttribute('href')) rawLink.style.display = '';
     }
 
@@ -534,7 +542,7 @@
       var isRaw = mode === 'raw';
       mdBody.style.display = isRaw ? 'none' : '';
       sourceView.style.display = isRaw ? '' : 'none';
-      var statsEl = document.getElementById('file-stats');
+      var statsEl = chrome('file-stats');
       if (statsEl) statsEl.style.display = isRaw ? '' : 'none';
       var btns = document.querySelectorAll('#view-toggle .view-btn');
       for (var i = 0; i < btns.length; i++) {
@@ -561,7 +569,7 @@
     })();
 
     // --- Copy Markdown ---
-    var copyBtn = document.getElementById('copy-md-btn');
+    var copyBtn = chrome('copy-md-btn');
     var copyResetTimer = null;
 
     function copyText(text) {
@@ -604,11 +612,11 @@
     });
 
     // --- Reading Mode ---
-    var readingToggle = document.getElementById('reading-toggle');
-    var readingProgress = document.getElementById('reading-progress');
-    var readingExitZone = document.getElementById('reading-exit-zone');
-    var readingExitBar = document.getElementById('reading-exit-bar');
-    var readingExitBtn = document.getElementById('reading-exit-btn');
+    var readingToggle = chrome('reading-toggle');
+    var readingProgress = chrome('reading-progress');
+    var readingExitZone = chrome('reading-exit-zone');
+    var readingExitBar = chrome('reading-exit-bar');
+    var readingExitBtn = chrome('reading-exit-btn');
     var storedReading = null;
     try { storedReading = sessionStorage.getItem('birta-reading-mode'); } catch(e) {}
     var isReadingMode = !TEXT_MODE && (storedReading !== null
@@ -1039,21 +1047,21 @@
       var INLINE = /^(A|ABBR|B|CODE|DEL|EM|I|IMG|INS|KBD|MARK|S|SAMP|SMALL|SPAN|STRONG|SUB|SUP|U)$/;
       var canHighlight = typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight === 'function';
 
-      var button = document.getElementById('annotations-btn');
-      var count = document.getElementById('annotations-count');
-      var panel = document.getElementById('annotations-panel');
-      var list = document.getElementById('annotations-list');
-      var empty = document.getElementById('annotations-empty');
-      var toolbar = document.getElementById('annotate-toolbar');
-      var note = document.getElementById('annotate-note');
-      var commentBtn = document.getElementById('annotate-comment');
-      var deleteBtn = document.getElementById('annotate-delete');
-      var form = document.getElementById('annotate-form');
-      var formQuote = document.getElementById('annotate-quote');
-      var text = document.getElementById('annotate-text');
-      var error = document.getElementById('annotate-error');
-      var submit = document.getElementById('annotate-submit');
-      var status = document.getElementById('status');
+      var button = chrome('annotations-btn');
+      var count = chrome('annotations-count');
+      var panel = chrome('annotations-panel');
+      var list = chrome('annotations-list');
+      var empty = chrome('annotations-empty');
+      var toolbar = chrome('annotate-toolbar');
+      var note = chrome('annotate-note');
+      var commentBtn = chrome('annotate-comment');
+      var deleteBtn = chrome('annotate-delete');
+      var form = chrome('annotate-form');
+      var formQuote = chrome('annotate-quote');
+      var text = chrome('annotate-text');
+      var error = chrome('annotate-error');
+      var submit = chrome('annotate-submit');
+      var status = chrome('status');
 
       var annotations = [];
       // Ranges in the rendered and raw views, by annotation id
@@ -1344,7 +1352,7 @@
       }
 
       button.addEventListener('click', function() { setPanel(panel.hidden); });
-      document.getElementById('annotations-close').addEventListener('click', function() { setPanel(false); });
+      chrome('annotations-close').addEventListener('click', function() { setPanel(false); });
 
       list.addEventListener('click', function(e) {
         var item = e.target.closest('.annotation-item');
@@ -1572,7 +1580,7 @@
       text.addEventListener('keydown', function(e) {
         if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !submit.disabled) { e.preventDefault(); submit.click(); }
       });
-      document.getElementById('annotate-cancel').addEventListener('click', hideOverlays);
+      chrome('annotate-cancel').addEventListener('click', hideOverlays);
       submit.addEventListener('click', function() {
         submit.disabled = true;
         error.textContent = '';
@@ -1595,7 +1603,7 @@
     // A page that takes no annotations carries none of their controls
     if (!annotator) {
       ['annotations-btn', 'annotate-toolbar', 'annotate-form', 'annotations-panel'].forEach(function(id) {
-        var node = document.getElementById(id);
+        var node = chrome(id);
         if (node) node.remove();
       });
     }
@@ -1982,14 +1990,14 @@
     // A page that takes no edits carries none of their controls
     if (!editor) {
       ['edit-btn', 'edit-actions', 'edit-view', 'edit-dialog'].forEach(function(id) {
-        var node = document.getElementById(id);
+        var node = chrome(id);
         if (node) node.remove();
       });
     }
 
     // --- WebSocket ---
     if (!STATIC_MODE) (function() {
-      var status = document.getElementById('status');
+      var status = chrome('status');
       var reconnectDelay = 1000;
       var maxDelay = 10000;
       var reconnectTimer = null;
@@ -2007,7 +2015,7 @@
         setContent(page.html);
         if (page.source) sourceView.innerHTML = page.source;
         if (page.stats) {
-          var statsEl = document.getElementById('file-stats');
+          var statsEl = chrome('file-stats');
           if (statsEl) statsEl.textContent = page.stats;
         }
         renderMath();
