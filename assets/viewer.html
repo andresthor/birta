@@ -60,6 +60,7 @@
       --birta-annotate-counter: #818b981f;
       --birta-annotate-comment: #fff8c5;
       --birta-annotate-delete: #ffebe9;
+      --birta-annotate-note: #ddf4ff;
       --birta-annotate-active: rgba(212, 167, 44, 0.55);
     }
     [data-theme="dark"] {
@@ -79,6 +80,7 @@
       --birta-annotate-counter: #656c7633;
       --birta-annotate-comment: #bb800940;
       --birta-annotate-delete: #f8514933;
+      --birta-annotate-note: #388bfd33;
       --birta-annotate-active: rgba(187, 128, 9, 0.6);
     }
     ::highlight(birta-comment) { background-color: var(--birta-annotate-comment); }
@@ -87,6 +89,7 @@
       text-decoration: line-through;
       text-decoration-color: var(--birta-annotate-danger);
     }
+    ::highlight(birta-note) { background-color: var(--birta-annotate-note); }
     ::highlight(birta-active) { background-color: var(--birta-annotate-active); }
     .annotate-overlay {
       position: absolute;
@@ -196,7 +199,20 @@
       border-bottom: 1px solid var(--birta-border);
       font-weight: 600;
     }
-    .annotations-list { flex: 1; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+    .annotations-scroll { flex: 1; overflow-y: auto; }
+    .annotations-list { margin: 0; padding: 0; list-style: none; }
+    .notes-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 8px 6px 16px;
+      border-bottom: 1px solid var(--birta-border);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--birta-fg-muted);
+    }
+    .notes-head .birta-btn { height: 24px; padding: 0 8px; font-size: 12px; }
+    .notes-section[hidden] { display: none; }
     .annotations-empty { padding: 16px; color: var(--birta-fg-muted); }
     .annotation-item { padding: 12px 16px; border-bottom: 1px solid var(--birta-border); cursor: pointer; }
     .annotation-item:hover { background: var(--birta-bg-secondary); }
@@ -213,6 +229,8 @@
       color: var(--birta-fg-muted);
     }
     .annotation-label.kind-delete { color: var(--birta-annotate-danger); border-color: var(--birta-annotate-danger); }
+    .annotation-label.kind-note { color: var(--birta-annotate-focus); border-color: var(--birta-annotate-focus); }
+    .annotation-removed { margin: 0 0 6px; color: var(--birta-fg-muted); text-decoration: line-through; white-space: pre-wrap; word-break: break-word; }
     .annotation-label.outdated { color: var(--birta-annotate-attention); border-color: var(--birta-annotate-attention); }
     .annotation-comment { white-space: pre-wrap; word-break: break-word; }
     @media (min-width: 1440px) {
@@ -459,8 +477,17 @@
       <span>Annotations</span>
       <button class="birta-btn invisible" id="annotations-close" type="button" title="Close"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg></button>
     </div>
-    <ol class="annotations-list" id="annotations-list"></ol>
-    <p class="annotations-empty" id="annotations-empty">Select text to comment on it or ask for it to be deleted.</p>
+    <div class="annotations-scroll">
+      <section class="notes-section" id="notes-section" aria-label="Notes" hidden>
+        <div class="notes-head">
+          <span>Notes</span>
+          <button class="birta-btn invisible" id="notes-dismiss-all" type="button" title="Dismiss every note">Dismiss all</button>
+        </div>
+        <ol class="annotations-list" id="notes-list"></ol>
+      </section>
+      <ol class="annotations-list" id="annotations-list"></ol>
+      <p class="annotations-empty" id="annotations-empty">Select text to comment on it or ask for it to be deleted.</p>
+    </div>
   </aside>
 
   <div class="status" id="status"></div>
@@ -1051,6 +1078,8 @@
       var count = chrome('annotations-count');
       var panel = chrome('annotations-panel');
       var list = chrome('annotations-list');
+      var notesSection = chrome('notes-section');
+      var notesList = chrome('notes-list');
       var empty = chrome('annotations-empty');
       var toolbar = chrome('annotate-toolbar');
       var note = chrome('annotate-note');
@@ -1200,7 +1229,8 @@
         var nodes = textNodes(blocks);
         var nth = repeatsBefore(a, sourcepos(blocks[0]).start, source);
         var range = findText(nodes, a.rendered_quote, nth) || (a.quote && findText(nodes, a.quote, nth));
-        if (range || !a.approximate) return range || null;
+        // A note's quote is source, so markup in it can keep it from matching the page: mark its blocks
+        if (range || (!a.approximate && a.kind !== 'note')) return range || null;
         range = document.createRange();
         range.setStartBefore(blocks[0]);
         range.setEndAfter(blocks[blocks.length - 1]);
@@ -1245,7 +1275,7 @@
 
       function paint() {
         ranges = {};
-        var comments = [], deletes = [], active = [];
+        var comments = [], deletes = [], notes = [], active = [];
         var code = sourceView.querySelector('.source-code code');
         var source = code ? code.textContent : null;
         annotations.forEach(function(a) {
@@ -1254,7 +1284,7 @@
           if (!found.length) return;
           ranges[a.id] = found;
           found.forEach(function(r) {
-            (a.kind === 'delete' ? deletes : comments).push(r);
+            (a.kind === 'delete' ? deletes : a.kind === 'note' ? notes : comments).push(r);
             if (a.id === activeId) active.push(r);
           });
         });
@@ -1267,6 +1297,7 @@
         }
         highlight('birta-comment', comments, 0);
         highlight('birta-delete', deletes, 0);
+        highlight('birta-note', notes, 0);
         highlight('birta-active', active, 1);
       }
 
@@ -1279,36 +1310,51 @@
       }
 
       function renderList() {
+        var notes = annotations.filter(function(a) { return a.kind === 'note'; });
+        var others = annotations.filter(function(a) { return a.kind !== 'note'; });
         count.textContent = String(annotations.length);
         button.classList.toggle('has-annotations', annotations.length > 0);
         button.title = annotations.length === 1 ? '1 annotation' : annotations.length + ' annotations';
         list.textContent = '';
-        empty.hidden = annotations.length > 0;
-        annotations.forEach(function(a) {
-          var item = el('li', 'annotation-item' + (a.id === activeId ? ' active' : ''));
-          item.setAttribute('data-id', String(a.id));
-          var meta = el('div', 'annotation-meta');
-          meta.appendChild(el('span', 'annotation-label kind-' + a.kind, a.kind === 'delete' ? 'Delete' : 'Comment'));
-          if (a.lines) {
-            meta.appendChild(el('span', 'annotation-line',
-              a.lines.start === a.lines.end ? 'L' + a.lines.start : 'L' + a.lines.start + '–' + a.lines.end));
-          }
-          if (a.status === 'orphaned') {
-            var outdated = el('span', 'annotation-label outdated', 'Outdated');
-            outdated.title = 'The text is no longer in the file';
-            meta.appendChild(outdated);
-          }
-          var remove = el('button', 'birta-btn invisible annotation-remove');
-          remove.type = 'button';
-          remove.title = 'Remove annotation';
-          remove.setAttribute('aria-label', 'Remove annotation');
-          remove.appendChild(deleteBtn.querySelector('svg').cloneNode(true));
-          meta.appendChild(remove);
-          item.appendChild(meta);
-          item.appendChild(el('blockquote', 'annotation-quote', a.rendered_quote || a.quote));
-          if (a.comment) item.appendChild(el('div', 'annotation-comment', a.comment));
-          list.appendChild(item);
-        });
+        notesList.textContent = '';
+        notesSection.hidden = notes.length === 0;
+        empty.hidden = others.length > 0;
+        notes.forEach(function(a) { notesList.appendChild(listItem(a)); });
+        others.forEach(function(a) { list.appendChild(listItem(a)); });
+      }
+
+      // Notes are an agent's and read-only here: they can be dismissed, never edited
+      function listItem(a) {
+        var isNote = a.kind === 'note';
+        var item = el('li', 'annotation-item' + (a.id === activeId ? ' active' : ''));
+        item.setAttribute('data-id', String(a.id));
+        var meta = el('div', 'annotation-meta');
+        var label = isNote ? 'Note' : a.kind === 'delete' ? 'Delete' : 'Comment';
+        meta.appendChild(el('span', 'annotation-label kind-' + a.kind, label));
+        if (a.lines) {
+          meta.appendChild(el('span', 'annotation-line',
+            a.lines.start === a.lines.end ? 'L' + a.lines.start : 'L' + a.lines.start + '–' + a.lines.end));
+        }
+        if (a.status === 'orphaned') {
+          var outdated = el('span', 'annotation-label outdated', 'Outdated');
+          outdated.title = 'The text is no longer in the file';
+          meta.appendChild(outdated);
+        }
+        var remove = el('button', 'birta-btn invisible annotation-remove', isNote ? 'Dismiss' : undefined);
+        remove.type = 'button';
+        remove.title = isNote ? 'Dismiss note' : 'Remove annotation';
+        remove.setAttribute('aria-label', remove.title);
+        if (!isNote) remove.appendChild(deleteBtn.querySelector('svg').cloneNode(true));
+        meta.appendChild(remove);
+        item.appendChild(meta);
+        if (isNote && a.removed) {
+          var removed = el('p', 'annotation-removed', a.removed);
+          removed.title = 'Deleted here';
+          item.appendChild(removed);
+        }
+        item.appendChild(el('blockquote', 'annotation-quote', a.rendered_quote || a.quote));
+        if (a.comment) item.appendChild(el('div', 'annotation-comment', a.comment));
+        return item;
       }
 
       function setPanel(open) {
@@ -1322,7 +1368,7 @@
       function deselect() {
         activeId = null;
         paint();
-        list.querySelectorAll('.annotation-item.active').forEach(function(item) {
+        panel.querySelectorAll('.annotation-item.active').forEach(function(item) {
           item.classList.remove('active');
         });
         if (panelFromPage) setPanel(false);
@@ -1331,7 +1377,7 @@
       function focus(id, from) {
         activeId = id;
         paint();
-        list.querySelectorAll('.annotation-item').forEach(function(item) {
+        panel.querySelectorAll('.annotation-item').forEach(function(item) {
           item.classList.toggle('active', item.getAttribute('data-id') === String(id));
         });
         var visible = (ranges[id] || []).filter(function(r) {
@@ -1346,7 +1392,7 @@
           var fromPage = panel.hidden || panelFromPage;
           setPanel(true);
           panelFromPage = fromPage;
-          var item = list.querySelector('[data-id="' + id + '"]');
+          var item = panel.querySelector('.annotation-item[data-id="' + id + '"]');
           if (item) item.scrollIntoView({ block: 'nearest' });
         }
       }
@@ -1354,18 +1400,29 @@
       button.addEventListener('click', function() { setPanel(panel.hidden); });
       chrome('annotations-close').addEventListener('click', function() { setPanel(false); });
 
-      list.addEventListener('click', function(e) {
-        var item = e.target.closest('.annotation-item');
-        if (!item) return;
-        var id = +item.getAttribute('data-id');
-        if (e.target.closest('.annotation-remove')) {
-          send('DELETE', { ids: [id] }).then(function(r) {
-            if (r.ok) show(r.data.annotations || []);
-            else flash(r.data.error || 'Could not remove the annotation');
-          }, function() { flash('Could not reach birta'); });
-          return;
-        }
-        focus(id, 'list');
+      function removeIds(ids, failed) {
+        send('DELETE', { ids: ids }).then(function(r) {
+          if (r.ok) show(r.data.annotations || []);
+          else flash(r.data.error || failed);
+        }, function() { flash('Could not reach birta'); });
+      }
+
+      [list, notesList].forEach(function(listEl) {
+        listEl.addEventListener('click', function(e) {
+          var item = e.target.closest('.annotation-item');
+          if (!item) return;
+          var id = +item.getAttribute('data-id');
+          if (e.target.closest('.annotation-remove')) {
+            removeIds([id], listEl === notesList ? 'Could not dismiss the note' : 'Could not remove the annotation');
+            return;
+          }
+          focus(id, 'list');
+        });
+      });
+
+      chrome('notes-dismiss-all').addEventListener('click', function() {
+        var ids = annotations.filter(function(a) { return a.kind === 'note'; }).map(function(a) { return a.id; });
+        if (ids.length) removeIds(ids, 'Could not dismiss the notes');
       });
 
       // A click on highlighted text opens its annotation; any other click outside the annotation UI deselects
