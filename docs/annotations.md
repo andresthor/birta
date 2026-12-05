@@ -2,7 +2,16 @@
 
 An annotation is a note a reader leaves on a part of a served file: a **comment** about the text, or a request to **delete** it. birta stores annotations apart from the file and never changes the file for them. A tool or an agent reads them with `birta --annotations`, applies them, and clears the ones it applied.
 
-The viewer that creates annotations comes in the next release. This page covers how they are stored and the command that reads and clears them. Flags are listed in `birta --help`.
+Start birta with `--annotate`, or set `annotate = true` in the config, to annotate in the viewer. This page covers the viewer, how annotations are stored, and the command that reads and clears them. Flags are listed in `birta --help`. What `--annotate` opens to whoever can reach the server is in [security.md](security.md#annotations).
+
+## In the viewer
+
+- Select text in the page or in the raw view. A **Comment** and a **Delete** button show below it. **Delete** asks for the text to be deleted at once. **Comment** opens a box for your note.
+- The comment button in the file header shows how many annotations the file has. It opens the list, where an annotation can be removed. An annotation whose text is no longer in the file is listed as **Outdated**.
+- Annotated text is highlighted: comments in yellow, delete requests struck through. Click highlighted text to find it in the list. Browsers without the CSS Custom Highlight API (Firefox before 140, Safari before 17.2) show the list only.
+- Every open tab, on any device, shows the same annotations, including after a `--clear`.
+- If the file changed since you selected text, the annotation is refused. Your comment stays in the box: select the text again.
+- Text inside an embedded note can't be annotated here; annotate the note itself.
 
 ## Reading and clearing
 

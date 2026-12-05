@@ -65,6 +65,9 @@ pub struct ServerOptions {
     /// Host names to answer to besides addresses, `localhost` and `*.ts.net`,
     /// each as [`parse_allowed_host`] returns it.
     pub allowed_hosts: Vec<String>,
+    /// Where readers' annotations go; `None` turns annotating off. Only a markdown file
+    /// served from disk takes them: a diff or stdin ignores this.
+    pub annotations: Option<crate::annotations::Store>,
 }
 
 /// One side of a diff. Pipes and devices (`<(git show ...)`, `/dev/null`) are
@@ -288,6 +291,10 @@ pub(crate) struct AppState {
     /// Text files a connected tab shows, with how many tabs show each. The
     /// watcher re-renders only these, not every text file under the folder.
     pub(crate) watched_text: std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+    /// Where annotations go; `None` when annotating is off.
+    pub(crate) annotations: Option<crate::annotations::Store>,
+    /// Tells every tab that some file's annotations changed.
+    pub(crate) annotations_tx: broadcast::Sender<()>,
 }
 
 pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -378,6 +385,8 @@ pub async fn run_stdin(markdown: &str, opts: ServerOptions) -> anyhow::Result<()
         allow_hidden: opts.allow_hidden,
         allowed_hosts: opts.allowed_hosts.clone(),
         watched_text: Default::default(),
+        annotations: None,
+        annotations_tx: broadcast::channel(16).0,
         last_request: AtomicU64::new(now_secs()),
     });
 
@@ -474,6 +483,8 @@ pub async fn start(
         allowed_hosts: opts.allowed_hosts.clone(),
         watched_text: Default::default(),
         last_request: AtomicU64::new(now_secs),
+        annotations: opts.annotations,
+        annotations_tx: broadcast::channel(16).0,
     });
 
     let state_for_task = Arc::clone(&state);
@@ -493,6 +504,13 @@ pub async fn start(
 
     let state_for_watcher = Arc::clone(&state);
     let _debouncer = watcher::watch_dir(state.base_dir.clone(), tx, state_for_watcher)?;
+    let _annotation_watcher = match &state.annotations {
+        Some(store) => Some(watcher::watch_annotations(
+            store,
+            state.annotations_tx.clone(),
+        )?),
+        None => None,
+    };
 
     let app = router(state.clone());
     axum::serve(listener, app)
@@ -597,6 +615,8 @@ fn diff_state(
         allow_hidden: opts.allow_hidden,
         allowed_hosts: opts.allowed_hosts.clone(),
         watched_text: Default::default(),
+        annotations: None,
+        annotations_tx: broadcast::channel(16).0,
         last_request: AtomicU64::new(now_secs()),
     });
 
@@ -692,10 +712,16 @@ async fn auto_shutdown_loop(state: Arc<AppState>) {
     }
 }
 
-fn router(state: Arc<AppState>) -> Router {
+pub(crate) fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
         .route("/ws", get(ws_handler))
         .route("/scroll/{line}", post(scroll_handler))
+        .route(
+            "/api/annotations/{*path}",
+            get(crate::annotate::list)
+                .post(crate::annotate::add)
+                .delete(crate::annotate::remove),
+        )
         // Guards only the routes above; add routes a foreign page could abuse there
         .route_layer(middleware::from_fn(reject_cross_origin))
         .route("/", get(index_handler))
@@ -892,6 +918,7 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
         variant_explicit: state.variant_explicit,
         static_mode: false,
         read_only: state.read_only,
+        annotate: false,
         keybindings_json: &state.keybindings_json,
         current_path: None,
         rev: "",
@@ -909,7 +936,10 @@ async fn scroll_handler(Path(line): Path<u32>, State(state): State<Arc<AppState>
 }
 
 /// Canonicalize a relative path and verify it stays within `base_dir`.
-async fn resolve_safe_path(state: &AppState, relative: &str) -> Result<PathBuf, StatusCode> {
+pub(crate) async fn resolve_safe_path(
+    state: &AppState,
+    relative: &str,
+) -> Result<PathBuf, StatusCode> {
     let base_dir = &state.base_dir;
     let joined = base_dir.join(relative);
     let canonical = tokio::fs::canonicalize(&joined)
@@ -1057,6 +1087,7 @@ async fn view_handler(Path(path): Path<String>, State(state): State<Arc<AppState
         variant_explicit: state.variant_explicit,
         static_mode: false,
         read_only: state.read_only,
+        annotate: state.annotations.is_some() && !file.text,
         keybindings_json: &state.keybindings_json,
         current_path: Some(&path),
         rev: &file.rev,
@@ -1434,6 +1465,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     let mut rx = state.tx.subscribe();
     let mut theme_rx = state.theme_tx.subscribe();
     let mut scroll_rx = state.scroll_tx.subscribe();
+    let mut annotations_rx = state.annotations_tx.subscribe();
     // The text file this tab shows, kept live while the tab is connected
     let mut watching: Option<PathBuf> = None;
     let mut toggles = Toggles::default();
@@ -1495,6 +1527,15 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                         }
                     }
                     Err(_) => break,
+                }
+            }
+            result = annotations_rx.recv() => {
+                // A lagged receiver still has news: the tab refetches either way
+                if !matches!(result, Err(broadcast::error::RecvError::Closed)) {
+                    let msg = r#"{"type":"annotations"}"#;
+                    if socket.send(Message::Text(msg.into())).await.is_err() {
+                        break;
+                    }
                 }
             }
             result = scroll_rx.recv() => {
@@ -1562,7 +1603,7 @@ fn unwatch(state: &AppState, path: Option<PathBuf>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::body::Body;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
@@ -1570,7 +1611,7 @@ mod tests {
     use super::*;
     use crate::theme::{self, ThemeVariants, VariantData};
 
-    fn github_theme() -> theme::ResolvedTheme {
+    pub(crate) fn github_theme() -> theme::ResolvedTheme {
         theme::ResolvedTheme {
             name: "github".to_string(),
             variants: ThemeVariants::Both {
@@ -1591,7 +1632,7 @@ mod tests {
         state_for(PathBuf::from("."), None, false)
     }
 
-    fn state_for(
+    pub(crate) fn state_for(
         base_dir: PathBuf,
         source_file: Option<PathBuf>,
         read_only: bool,
@@ -1632,6 +1673,8 @@ mod tests {
             allow_hidden: false,
             allowed_hosts: Vec::new(),
             watched_text: Default::default(),
+            annotations: None,
+            annotations_tx: broadcast::channel(16).0,
         })
     }
 
@@ -2120,6 +2163,8 @@ mod tests {
             allow_hidden,
             allowed_hosts: Vec::new(),
             watched_text: Default::default(),
+            annotations: None,
+            annotations_tx: broadcast::channel(16).0,
         });
         router(state)
     }
@@ -2283,6 +2328,8 @@ mod tests {
             allow_hidden: false,
             allowed_hosts: Vec::new(),
             watched_text: Default::default(),
+            annotations: None,
+            annotations_tx: broadcast::channel(16).0,
         });
         let app = router(state);
 
@@ -2411,6 +2458,7 @@ mod tests {
             read_only: false,
             allow_hidden: false,
             allowed_hosts: Vec::new(),
+            annotations: None,
         }
     }
 
@@ -2856,7 +2904,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn body_text(response: Response) -> String {
+    pub(crate) async fn body_text(response: Response) -> String {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         String::from_utf8_lossy(&bytes).into_owned()
     }

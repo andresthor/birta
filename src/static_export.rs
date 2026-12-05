@@ -346,6 +346,7 @@ pub fn export_bundle(
             variant_explicit: opts.variant_explicit,
             static_mode: true,
             read_only: false,
+            annotate: false,
             keybindings_json: opts.keybindings_json,
             current_path: None,
             rev: "",

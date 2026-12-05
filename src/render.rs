@@ -190,15 +190,24 @@ impl<'a> Style<'a> {
     }
 }
 
-fn render_with(markdown: &str, style: Style<'_>, resolver: &dyn Resolver) -> String {
-    let opts = RenderOptions {
+/// The options the CLI renders with. `locate` reads only their parse settings, so it may pass
+/// no resolver or syntax theme.
+pub fn render_options<'a>(
+    style: Style<'a>,
+    resolver: Option<&'a dyn Resolver>,
+) -> RenderOptions<'a> {
+    RenderOptions {
         syntax_theme: style.syntax_theme,
-        resolver: Some(resolver),
+        resolver,
         front_matter: style.features.front_matter,
         embeds: style.features.embeds,
         tags: style.features.tags,
         ..Default::default()
-    };
+    }
+}
+
+fn render_with(markdown: &str, style: Style<'_>, resolver: &dyn Resolver) -> String {
+    let opts = render_options(style, Some(resolver));
     let rendered = birta_core::render::render(markdown, &opts);
     match rendered.front_matter {
         Some(raw) => front_matter_table(&raw) + &rendered.html,
@@ -315,6 +324,11 @@ fn read_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     file.take(TEXT_LIMIT + 1).read_to_end(&mut bytes)?;
     let too_long = bytes.iter().filter(|&&b| b == b'\n').count() > LINE_LIMIT;
     Ok((bytes.len() as u64 <= TEXT_LIMIT && !too_long).then_some(bytes))
+}
+
+/// The markdown in `path`, or `None` when it is over the size limits or not UTF-8.
+pub fn read_markdown(path: &Path) -> std::io::Result<Option<String>> {
+    Ok(read_bounded(path)?.and_then(|bytes| String::from_utf8(bytes).ok()))
 }
 
 /// Whether `path` can be shown as a page: markdown, or text within the limits.

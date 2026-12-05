@@ -8,6 +8,7 @@ use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_mini::{DebouncedEventKind, Debouncer, new_debouncer, new_debouncer_opt};
 use tokio::sync::broadcast;
 
+use crate::annotations::Store;
 use crate::diff_tree::{Job, WatchPaths};
 use crate::render;
 use crate::server::{AppState, ContentUpdate, DiffSource};
@@ -553,6 +554,29 @@ fn identity(path: &Path) -> Option<Identity> {
 fn identity(path: &Path) -> Option<Identity> {
     let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_dir())?;
     Some((0, 0, meta.created().ok()))
+}
+
+/// Watches the annotation store's folder, so tabs hear of changes made by `birta --annotations
+/// --clear` or another birta. The folder is created first, as a watch needs it to exist.
+pub(crate) fn watch_annotations(
+    store: &Store,
+    tx: broadcast::Sender<()>,
+) -> anyhow::Result<Watcher> {
+    store.ensure_dir()?;
+    let mut debouncer = new_debouncer(
+        Duration::from_millis(200),
+        move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
+            let Ok(events) = events else { return };
+            let state_file = |path: &Path| path.file_name().is_some_and(Store::is_state_file);
+            if events.iter().any(|event| state_file(&event.path)) {
+                let _ = tx.send(());
+            }
+        },
+    )?;
+    debouncer
+        .watcher()
+        .watch(store.dir(), RecursiveMode::NonRecursive)?;
+    Ok(debouncer)
 }
 
 #[cfg(test)]

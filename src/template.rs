@@ -33,6 +33,8 @@ pub struct PageOptions<'a> {
     pub static_mode: bool,
     /// Checkboxes stay disabled, as the server refuses toggles.
     pub read_only: bool,
+    /// Shows the annotation controls, as the server takes annotations on this page.
+    pub annotate: bool,
     pub keybindings_json: &'a str,
     pub current_path: Option<&'a str>,
     /// The revision of the file shown, which the page names when it toggles a checkbox.
@@ -199,6 +201,7 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
                 if opts.static_mode { "true" } else { "false" },
             ),
             ("READ_ONLY", if opts.read_only { "true" } else { "false" }),
+            ("ANNOTATE", if opts.annotate { "true" } else { "false" }),
             (
                 "KEYBINDINGS_JSON",
                 &opts.keybindings_json.replace('<', "\\u003c"),
@@ -308,6 +311,7 @@ mod tests {
             variant_explicit: false,
             static_mode: false,
             read_only: false,
+            annotate: false,
             keybindings_json: "{}",
             current_path: None,
             rev: "",
@@ -378,6 +382,7 @@ mod tests {
             variant_explicit: false,
             static_mode,
             read_only: false,
+            annotate: false,
             keybindings_json: "{}",
             current_path: None,
             rev: "",
@@ -513,6 +518,7 @@ mod tests {
             variant_explicit,
             static_mode: false,
             read_only: false,
+            annotate: false,
             keybindings_json: "{}",
             current_path: None,
             rev: "",
@@ -637,6 +643,7 @@ mod tests {
             variant_explicit: false,
             static_mode: false,
             read_only: false,
+            annotate: false,
             keybindings_json: "{}",
             current_path: None,
             rev: "",
@@ -737,6 +744,7 @@ mod tests {
             variant_explicit: false,
             static_mode: false,
             read_only: false,
+            annotate: false,
             keybindings_json: "{}",
             current_path: None,
             rev: "",

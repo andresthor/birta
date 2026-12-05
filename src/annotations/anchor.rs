@@ -41,14 +41,35 @@ impl Anchor {
 /// and suffix, or the one nearest the line hint; the quote alone, likewise; else orphaned. A
 /// tie for nearest is no match.
 pub fn reanchor(annotation: &Annotation, source: Option<&str>, rev: Option<&str>) -> Anchor {
-    let (Some(source), Some(stored)) = (source, annotation.range) else {
+    let starts = source.map(line_starts).unwrap_or_default();
+    reanchor_in(annotation, source.map(|s| (s, starts.as_slice())), rev)
+}
+
+/// [`reanchor`] for every annotation on one file, reading the source's lines once.
+pub fn reanchor_all(
+    annotations: &[Annotation],
+    source: Option<&str>,
+    rev: Option<&str>,
+) -> Vec<Anchor> {
+    let starts = source.map(line_starts).unwrap_or_default();
+    annotations
+        .iter()
+        .map(|a| reanchor_in(a, source.map(|s| (s, starts.as_slice())), rev))
+        .collect()
+}
+
+fn reanchor_in(
+    annotation: &Annotation,
+    source: Option<(&str, &[usize])>,
+    rev: Option<&str>,
+) -> Anchor {
+    let (Some((source, starts)), Some(stored)) = (source, annotation.range) else {
         return Anchor::ORPHANED;
     };
-    let starts = line_starts(source);
     let at = |range: Span, status| Anchor {
         status,
         range: Some(range),
-        lines: Some(lines_of(&starts, range)),
+        lines: Some(lines_of(starts, range)),
     };
     if rev == Some(annotation.rev.as_str())
         && source.get(stored.start..stored.end) == Some(annotation.quote.as_str())
@@ -62,9 +83,9 @@ pub fn reanchor(annotation: &Annotation, source: Option<&str>, rev: Option<&str>
     let hint = annotation.lines.map_or(1, |l| l.start);
     let with_context = format!("{}{quote}{}", annotation.prefix, annotation.suffix);
     let skip = annotation.prefix.len();
-    let found = nearest(source, &starts, &with_context, skip, hint)
+    let found = nearest(source, starts, &with_context, skip, hint)
         .map(|start| start + skip)
-        .or_else(|| nearest(source, &starts, quote, 0, hint));
+        .or_else(|| nearest(source, starts, quote, 0, hint));
     match found {
         Some(start) => {
             let range = Span {
