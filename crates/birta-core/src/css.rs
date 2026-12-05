@@ -136,6 +136,95 @@ mod tests {
         }
     }
 
+    /// Every word a bundled grammar's scopes can put in a token span's class list.
+    fn scope_atoms() -> std::collections::HashSet<String> {
+        use syntect::parsing::syntax_definition::Pattern;
+        let builder = crate::highlight::syntax_set().clone().into_builder();
+        let mut atoms = std::collections::HashSet::new();
+        for syntax in builder.syntaxes() {
+            let mut scopes = vec![syntax.scope];
+            for context in syntax.contexts.values() {
+                scopes.extend(&context.meta_scope);
+                scopes.extend(&context.meta_content_scope);
+                for pattern in &context.patterns {
+                    if let Pattern::Match(m) = pattern {
+                        scopes.extend(&m.scope);
+                        for (_, captured) in m.captures.iter().flatten() {
+                            scopes.extend(captured);
+                        }
+                    }
+                }
+            }
+            for scope in scopes {
+                atoms.extend(scope.build_string().split('.').map(str::to_owned));
+            }
+        }
+        atoms
+    }
+
+    /// Classes in `css` selectors written bare (`.tag`), not pinned to an
+    /// element as in `a.tag` or `:where(a).tag`.
+    fn bare_selector_classes(css: &str) -> Vec<String> {
+        let mut without_comments = String::new();
+        let mut rest = css;
+        while let Some(start) = rest.find("/*") {
+            without_comments.push_str(&rest[..start]);
+            rest = rest[start..]
+                .find("*/")
+                .map_or("", |end| &rest[start + end + 2..]);
+        }
+        without_comments.push_str(rest);
+        let mut classes = Vec::new();
+        // A selector is the text before each `{`, back to the previous brace
+        for block in without_comments.split('{') {
+            let selector = block.rsplit(['}', ';']).next().unwrap_or("");
+            let bytes = selector.as_bytes();
+            for (i, _) in selector.match_indices('.') {
+                let pinned = i > 0
+                    && (bytes[i - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[i - 1], b'-' | b'_' | b')'));
+                let name: String = selector[i + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    .collect();
+                if !pinned && name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                    classes.push(name);
+                }
+            }
+        }
+        classes
+    }
+
+    #[test]
+    fn chrome_rules_cannot_match_syntax_token_spans() {
+        let atoms = scope_atoms();
+        assert!(atoms.contains("tag") && atoms.contains("anchor"));
+        for (name, css) in [
+            ("page.css", super::PAGE),
+            ("alerts.css", super::ALERTS),
+            ("diff.css", super::DIFF),
+            ("theme-overrides.css", super::THEME_OVERRIDES),
+        ] {
+            let clashes: Vec<_> = bare_selector_classes(css)
+                .into_iter()
+                .filter(|class| atoms.contains(class))
+                .collect();
+            assert!(
+                clashes.is_empty(),
+                "{name}: pin {clashes:?} to their element"
+            );
+        }
+        // The vendored sheet stays as GitHub ships it; page.css undoes its clashes
+        let mut vendored: Vec<_> = bare_selector_classes(super::GITHUB_MARKDOWN)
+            .into_iter()
+            .filter(|class| atoms.contains(class))
+            .collect();
+        vendored.sort();
+        vendored.dedup();
+        assert_eq!(vendored, ["anchor"], "reset new clashes in page.css");
+        assert!(super::PAGE.contains(".markdown-body :not(a).anchor {"));
+    }
+
     #[test]
     fn page_header_bar_cannot_match_syntax_scope_spans() {
         // Syntect emits `<span class="... header ...">` for table header lines

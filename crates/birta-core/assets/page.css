@@ -179,7 +179,7 @@ header.header.header-hidden {
   display: none;
 }
 
-.container {
+:where(main).container {
   max-width: 1012px;
   margin: 24px auto;
   padding: 0;
@@ -187,7 +187,7 @@ header.header.header-hidden {
   border-radius: 6px;
 }
 
-.container .markdown-body {
+:where(main).container .markdown-body {
   padding: 40px;
 }
 
@@ -333,7 +333,7 @@ header.header.header-hidden {
 }
 
 @media (max-width: 767px) {
-  .container .markdown-body {
+  :where(main).container .markdown-body {
     padding: 16px;
   }
 
@@ -342,7 +342,7 @@ header.header.header-hidden {
   }
 }
 
-.status {
+:where(div).status {
   position: fixed;
   bottom: 12px;
   right: 12px;
@@ -358,7 +358,7 @@ header.header.header-hidden {
   pointer-events: none;
 }
 
-.status.visible {
+:where(div).status.visible {
   opacity: 1;
 }
 
@@ -377,7 +377,7 @@ body.reading-mode .source-container {
   display: none;
 }
 
-body.reading-mode .container {
+body.reading-mode :where(main).container {
   border-color: transparent;
   margin-top: 0;
 }
@@ -517,14 +517,23 @@ body.reading-mode .container {
   position: relative;
 }
 
-.markdown-body .anchor {
+/* Token spans carry their scope atoms as classes, and github-markdown.css floats any
+ * `.anchor`: YAML and regex anchors included. Chrome rules here pin their element. */
+.markdown-body :not(a).anchor {
+  float: none;
+  padding-right: 0;
+  margin-left: 0;
+  line-height: inherit;
+}
+
+.markdown-body :where(a).anchor {
   float: left;
   padding-right: 4px;
   margin-left: -20px;
   line-height: 1;
 }
 
-.markdown-body .anchor::before {
+.markdown-body :where(a).anchor::before {
   content: "";
   display: inline-block;
   width: 16px;
@@ -539,23 +548,23 @@ body.reading-mode .container {
   mask-size: 16px 16px;
 }
 
-.markdown-body h1:hover .anchor::before,
-.markdown-body h2:hover .anchor::before,
-.markdown-body h3:hover .anchor::before,
-.markdown-body h4:hover .anchor::before,
-.markdown-body h5:hover .anchor::before,
-.markdown-body h6:hover .anchor::before,
-.markdown-body .anchor:focus::before {
+.markdown-body h1:hover :where(a).anchor::before,
+.markdown-body h2:hover :where(a).anchor::before,
+.markdown-body h3:hover :where(a).anchor::before,
+.markdown-body h4:hover :where(a).anchor::before,
+.markdown-body h5:hover :where(a).anchor::before,
+.markdown-body h6:hover :where(a).anchor::before,
+.markdown-body :where(a).anchor:focus::before {
   opacity: 0.5;
 }
 
-.markdown-body h1:hover .anchor::before:hover,
-.markdown-body .anchor:focus::before {
+.markdown-body h1:hover :where(a).anchor::before:hover,
+.markdown-body :where(a).anchor:focus::before {
   opacity: 1;
 }
 
 /* Obsidian #tags */
-.markdown-body .tag {
+.markdown-body :where([data-tag]).tag {
   display: inline-block;
   padding: 0 0.5em;
   border-radius: 1em;
