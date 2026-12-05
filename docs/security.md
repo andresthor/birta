@@ -10,7 +10,7 @@ birta serves the folder of the file you open, so its links and images work. It r
 birta --allow-hidden README.md   # README links to .github/workflows/ci.yml
 ```
 
-Secret-shaped paths are refused even then, and birta won't start on one: `.env*`, `.git` (folder or file), `.git-credentials`, `.ssh`, `.gnupg`, `.aws`, `.docker`, `.kube`, `.config/gh`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.vault-token`, `.htpasswd`, `credentials` (`.json`, `.toml`), ssh keys (`id_*` with no extension or `.pub`), and `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.pfx`, `*.ppk`, `*.jks`, `*.keystore`, `*.kdbx`. The same rules apply to `--static`, which neither follows nor copies refused paths, to live reload, and to checkbox toggles, which only write to markdown files birta serves.
+Secret-shaped paths are refused even then, and birta won't start on one: `.env*`, `.git` (folder or file), `.git-credentials`, `.ssh`, `.gnupg`, `.aws`, `.docker`, `.kube`, `.config/gh`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.vault-token`, `.htpasswd`, `credentials` (`.json`, `.toml`), ssh keys (`id_*` with no extension or `.pub`), and `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.pfx`, `*.ppk`, `*.jks`, `*.keystore`, `*.kdbx`. The same rules apply to `--static`, which neither follows nor copies refused paths, to live reload, and to checkbox toggles and edits, which only write to markdown files birta serves.
 
 ## No served file runs code
 
@@ -43,6 +43,24 @@ birta refuses the toggle when:
 
 The swap makes a new file, so hard links to the old one keep the old text, and extended attributes and ACLs are dropped.
 
+## Edits
+
+birta takes edits of the markdown files it serves over HTTP ([usage.md](usage.md#editing-over-http)). A save goes through the same guarded write as a checkbox toggle: it names the revision it was made against, is refused with the text now on disk if that changed, and swaps in by one rename. It is also refused when the file isn't UTF-8 or mixes line endings, when the text mixes them, and when an empty text would replace a non-empty file without `"allow_empty": true`.
+
+Edits are off under `--read-only`, for `--diff`, stdin and `--static`. Otherwise birta takes them only from a client on its own machine, which it decides by three checks on each request:
+
+- the connection comes from a loopback address;
+- the `Host` header names loopback: `localhost`, a `*.localhost` name, `127.0.0.1` or `[::1]`;
+- no header says a proxy relayed the request: `Forwarded`, `Via`, `X-Forwarded-*`, `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP` or `Tailscale-*`.
+
+A proxy such as Tailscale Serve connects from loopback too, so a request from the tailnet fails the second or third check. Some forwarders can't be told from a local client: a TCP forwarder (`tailscale serve --tcp`, `ssh -R`, socat, a port-forward) lets the remote client send its own `Host: localhost`, and nginx's default `proxy_pass` rewrites `Host` to loopback without adding a header. Don't put one in front of birta unless everyone who can reach it may edit, or serve with `--read-only`.
+
+Checkbox toggles are not limited to loopback: anyone who can reach birta can toggle unless it runs with `--read-only`.
+
+To take edits from every client that passes the [host check](#host-names), set `remote_edits = true` in the config. It has no flag, and `--read-only` still turns edits off. Anyone who can reach birta can then read and replace the text of any markdown file it serves, and empty it. They still can't write a text file, a hidden or secret path, a file through a symlink out of the folder, or a file read-only to birta's user.
+
+Whether or not `remote_edits` is set, edits refuse another site's page and a served file: the routes refuse a request whose `Origin` doesn't match its `Host`, and take only `application/json` bodies, up to 10 MiB (a 5 MiB note with room for JSON escaping). A save that would leave the file over 5 MiB or 100,000 lines, once its line endings are restored, is refused, so birta can always show and edit what it wrote.
+
 ## Read-only
 
 Serve files that readers must not change:
@@ -51,7 +69,7 @@ Serve files that readers must not change:
 birta --read-only --keep-alive notes.md
 ```
 
-Checkboxes then show but can't be clicked, and birta refuses toggle requests, its only way of writing to a served file. Readers still share the display: a theme or light/dark change, or an editor's scroll, reaches every open tab. Set `read_only = true` in the config to make it the default.
+Checkboxes then show but can't be clicked, and birta refuses toggles and edits, its only ways of writing to a served file. Readers still share the display: a theme or light/dark change, or an editor's scroll, reaches every open tab. Set `read_only = true` in the config to make it the default.
 
 ## Annotations
 

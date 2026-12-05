@@ -11,6 +11,7 @@ pub struct Config {
     pub raw_mode: Option<bool>,
     pub read_only: Option<bool>,
     pub annotate: Option<bool>,
+    pub remote_edits: Option<bool>,
     pub front_matter: Option<bool>,
     pub embeds: Option<bool>,
     pub tags: Option<bool>,
@@ -297,6 +298,13 @@ name = "github"
     fn parse_annotate() {
         let config: Config = toml::from_str("annotate = true").unwrap();
         assert_eq!(config.annotate, Some(true));
+    }
+
+    #[test]
+    fn parse_remote_edits() {
+        let config: Config = toml::from_str("remote_edits = true").unwrap();
+        assert_eq!(config.remote_edits, Some(true));
+        assert_eq!(Config::default().remote_edits, None);
     }
 
     #[test]

@@ -22,6 +22,27 @@ Distraction-free reading:
 birta --reading-mode --no-header README.md
 ```
 
+## Editing over HTTP
+
+A tool on the same machine can read and save the markdown files birta serves. `GET /api/source/PATH` answers `{"text", "rev"}`, where `rev` is the blake3 hash of the file's bytes. `PUT` the same URL with `Content-Type: application/json` and `{"text", "base_rev"}`:
+
+| Answer | When |
+|---|---|
+| `200 {"rev", "unchanged"}` | saved; `unchanged` when the text matched the file and nothing was written |
+| `409 {"text", "rev"}` | the file changed on disk since `base_rev`; the body holds what is there now |
+| `403` | edits are off, the client isn't on loopback, or the file is read-only to birta |
+| `400` | the body isn't a save: `text` and `base_rev` are missing |
+| `404` | not a markdown file birta serves |
+| `410` | the file is gone |
+| `413` | the body is over 10 MiB, or the saved file would be over 5 MiB or 100,000 lines |
+| `415` | the body isn't `application/json` |
+| `422` | the file isn't UTF-8 or isn't a regular file, the file or text mixes line endings, or the text is empty |
+| `500` | the file couldn't be read or written; birta's log says why |
+
+Every refusal carries `{"error", "code"}`, where `code` names the case (`changed`, `edits_off`, `remote`, `empty` and so on). Saving an empty text over a non-empty file needs `"allow_empty": true`. A save keeps a CRLF file's line endings and a byte order mark whether the text has them or not; a CRLF text saved over an LF file makes it CRLF.
+
+Edits are off under `--read-only`, for `--diff`, stdin and `--static`, and are taken only from loopback unless the config sets `remote_edits = true`. See [security.md](security.md#edits).
+
 ## Text files as code
 
 Open any text file as code: line numbers, syntax highlighting by name or `#!` line, and a Raw button, as on GitHub:

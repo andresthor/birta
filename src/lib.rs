@@ -3,6 +3,7 @@ pub mod annotations;
 pub mod config;
 pub mod diff_input;
 pub mod diff_tree;
+mod edit;
 pub mod options;
 pub mod render;
 pub mod safety;
