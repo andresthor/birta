@@ -145,6 +145,14 @@ fn check(ret: libc::c_int) -> io::Result<libc::c_int> {
     }
 }
 
+/// Opens a folder only to look names up in it, which needs search permission alone.
+#[cfg(target_os = "linux")]
+const SEARCH: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+#[cfg(target_os = "macos")]
+const SEARCH: libc::c_int = libc::O_SEARCH | libc::O_CLOEXEC;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const SEARCH: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+
 /// An open folder, and its path for messages only.
 struct Dir {
     fd: OwnedFd,
@@ -170,20 +178,22 @@ impl Dir {
             }
         }
         let leaf = names.pop().ok_or(WriteError::NotAFile)?;
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        // Only the file's own folder is read (to fsync it); those above need only search permission
+        let read = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        let flags_at = |depth: usize| if depth == names.len() { read } else { SEARCH };
         // SAFETY: a valid NUL-terminated path; the fd returned is owned below
-        let fd = check(unsafe { libc::open(c"/".as_ptr(), flags) })?;
+        let fd = check(unsafe { libc::open(c"/".as_ptr(), flags_at(0)) })?;
         // From `/`, so a folder above the root swapped for a symlink is refused too
         let mut dir = Dir {
             // SAFETY: `fd` was just opened and nothing else owns it
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             shown: PathBuf::from("/"),
         };
-        for name in names {
+        for (i, name) in names.iter().enumerate() {
             let c = c_name(name)?;
+            let flags = flags_at(i + 1) | libc::O_NOFOLLOW;
             // SAFETY: an open folder fd and a valid NUL-terminated name
-            let fd =
-                unsafe { libc::openat(dir.fd.as_raw_fd(), c.as_ptr(), flags | libc::O_NOFOLLOW) };
+            let fd = unsafe { libc::openat(dir.fd.as_raw_fd(), c.as_ptr(), flags) };
             let fd = check(fd).map_err(|e| match e.raw_os_error() {
                 Some(libc::ELOOP | libc::ENOTDIR) => WriteError::NotAFile,
                 _ => e.into(),
@@ -745,6 +755,20 @@ mod tests {
             fs::read(elsewhere.join("served/todo.md")).unwrap(),
             b"- [ ] one\n"
         );
+    }
+
+    #[test]
+    fn a_folder_above_that_can_only_be_searched_still_lets_the_file_toggle() {
+        let (dir, path) = file_with(b"- [ ] one\n");
+        let sub = root(&path).join("served");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("todo.md"), "- [ ] one\n").unwrap();
+        fs::set_permissions(root(&path), fs::Permissions::from_mode(0o311)).unwrap();
+        let base = rev_of(b"- [ ] one\n");
+        let result = write_source(&sub, &sub.join("todo.md"), &base, toggle(1, true));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert_eq!(fs::read(sub.join("todo.md")).unwrap(), b"- [x] one\n");
     }
 
     #[test]
