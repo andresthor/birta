@@ -46,6 +46,7 @@ async fn start_server(tmpfile: &NamedTempFile) -> u16 {
             keep_alive: false,
             read_only: false,
             allow_hidden: false,
+            allowed_hosts: Vec::new(),
         };
         birta::server::start(path, listener, opts).await.unwrap();
     });

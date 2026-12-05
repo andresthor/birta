@@ -740,4 +740,30 @@ mod tests {
         assert!(!page.contains("<img src=x"));
         assert!(page.contains("&lt;img src=x onerror=alert(1)&gt;.md"));
     }
+
+    #[test]
+    fn third_party_scripts_are_pinned_and_checked() {
+        let page = VIEWER_HTML;
+        let external: Vec<&str> = page
+            .split('<')
+            .filter(|tag| {
+                (tag.starts_with("script") || tag.starts_with("link")) && tag.contains("https://")
+            })
+            .collect();
+        assert_eq!(external.len(), 3);
+        for tag in external {
+            assert!(tag.contains("integrity=\"sha384-"), "{tag}");
+            assert!(tag.contains("crossorigin=\"anonymous\""), "{tag}");
+            let version = tag
+                .split('@')
+                .nth(1)
+                .and_then(|v| v.split('/').next())
+                .unwrap();
+            assert_eq!(
+                version.matches('.').count(),
+                2,
+                "{tag}: pin an exact version"
+            );
+        }
+    }
 }

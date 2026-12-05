@@ -104,14 +104,26 @@ impl Resolver for DirectoryResolver {
 /// target is recorded for the crawler.
 struct BundleResolver<'a> {
     refs: RefCell<References>,
+    links: BundleLinks<'a>,
+}
+
+/// How a bundle treats the files a page points at, decided by the exporter.
+#[derive(Clone, Copy)]
+pub struct BundleLinks<'a> {
     /// Whether a link, relative to the page, names a text file to export as a page.
-    is_text: &'a dyn Fn(&str) -> bool,
+    pub is_text: &'a dyn Fn(&str) -> bool,
+    /// An image, relative to the page, to embed in the page as a `data:` URL
+    /// instead of copying the file.
+    pub inline_image: &'a dyn Fn(&str) -> Option<String>,
 }
 
 impl Resolver for BundleResolver<'_> {
     fn image(&self, url: &str) -> String {
         let clean = url.strip_prefix("./").unwrap_or(url);
         let path_part = split_fragment(clean).0;
+        if let Some(data_url) = (self.links.inline_image)(path_part) {
+            return data_url;
+        }
         if !path_part.is_empty() {
             self.refs.borrow_mut().assets.push(path_part.to_string());
         }
@@ -128,7 +140,7 @@ impl Resolver for BundleResolver<'_> {
         if is_md_path(path_part) {
             self.refs.borrow_mut().md_links.push(path_part.to_string());
             format!("{}{fragment}", swap_md_to_html(path_part))
-        } else if (self.is_text)(path_part) {
+        } else if (self.links.is_text)(path_part) {
             self.refs
                 .borrow_mut()
                 .text_links
@@ -211,19 +223,24 @@ pub fn render_dir(markdown: &str, style: Style<'_>, file_relpath: &Path) -> Stri
 /// relative `.html`, images/assets stay relative. Returns the HTML and the set of
 /// relative URLs referenced (pages to crawl + assets to copy).
 pub fn render_bundle(markdown: &str, style: Style<'_>) -> (String, References) {
-    render_bundle_with(markdown, style, &|_| false)
+    let links = BundleLinks {
+        is_text: &|_| false,
+        inline_image: &|_| None,
+    };
+    render_bundle_with(markdown, style, links)
 }
 
-/// [`render_bundle`], with links that `is_text` accepts exported as code pages
-/// at `<path>.html` and recorded in [`References::text_links`].
+/// [`render_bundle`], with text-file links exported as code pages at
+/// `<path>.html` (recorded in [`References::text_links`]) and some images
+/// embedded rather than copied, as `links` decides.
 pub fn render_bundle_with(
     markdown: &str,
     style: Style<'_>,
-    is_text: &dyn Fn(&str) -> bool,
+    links: BundleLinks<'_>,
 ) -> (String, References) {
     let resolver = BundleResolver {
         refs: RefCell::default(),
-        is_text,
+        links,
     };
     let html = render_with(markdown, style, &resolver);
     (html, resolver.refs.into_inner())

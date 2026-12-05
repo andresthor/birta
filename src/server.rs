@@ -57,6 +57,9 @@ pub struct ServerOptions {
     pub read_only: bool,
     /// Serve hidden paths below the served folder; secrets stay refused.
     pub allow_hidden: bool,
+    /// Host names to answer to besides addresses, `localhost` and `*.ts.net`,
+    /// each as [`parse_allowed_host`] returns it.
+    pub allowed_hosts: Vec<String>,
 }
 
 /// One side of a diff. Pipes and devices (`<(git show ...)`, `/dev/null`) are
@@ -273,6 +276,8 @@ pub(crate) struct AppState {
     pub(crate) read_only: bool,
     /// Serve hidden paths below the served folder; secrets stay refused.
     pub(crate) allow_hidden: bool,
+    /// Host names to answer to besides addresses, `localhost` and `*.ts.net`.
+    pub(crate) allowed_hosts: Vec<String>,
     /// Text files a connected tab shows, with how many tabs show each. The
     /// watcher re-renders only these, not every text file under the folder.
     pub(crate) watched_text: std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
@@ -363,6 +368,7 @@ pub async fn run_stdin(markdown: &str, opts: ServerOptions) -> anyhow::Result<()
         keep_alive: opts.keep_alive,
         read_only: opts.read_only,
         allow_hidden: opts.allow_hidden,
+        allowed_hosts: opts.allowed_hosts.clone(),
         watched_text: Default::default(),
         last_request: AtomicU64::new(now_secs()),
     });
@@ -455,6 +461,7 @@ pub async fn start(
         keep_alive: opts.keep_alive,
         read_only: opts.read_only,
         allow_hidden: opts.allow_hidden,
+        allowed_hosts: opts.allowed_hosts.clone(),
         watched_text: Default::default(),
         last_request: AtomicU64::new(now_secs),
     });
@@ -574,6 +581,7 @@ fn diff_state(
         keep_alive: opts.keep_alive,
         read_only: opts.read_only,
         allow_hidden: opts.allow_hidden,
+        allowed_hosts: opts.allowed_hosts.clone(),
         watched_text: Default::default(),
         last_request: AtomicU64::new(now_secs()),
     });
@@ -687,8 +695,115 @@ fn router(state: Arc<AppState>) -> Router {
             .route("/local/{*path}", get(local_file_handler));
     }
     router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            reject_foreign_host,
+        ))
         .layer(middleware::map_response(harden_response))
         .with_state(state)
+}
+
+/// Refuses requests addressed to a host name birta wasn't reached by. A page on
+/// a name that resolves to 127.0.0.1 (DNS rebinding) is same-origin with that
+/// name, so the Origin check can't catch it; its Host header still names it.
+async fn reject_foreign_host(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // A Host header that can't be read is refused; only non-browser clients omit one
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .map(|h| h.to_str().unwrap_or(""));
+    if host.is_none_or(|host| host_allowed(host, &state.allowed_hosts)) {
+        return next.run(request).await;
+    }
+    let host = host.unwrap_or_default();
+    // Once only: a hostile page could otherwise flood the log
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!("birta: refused a request for Host {host:?}; allow it with --allow-host");
+    }
+    let hint = match host_name(host) {
+        Some(name) => format!(
+            "birta doesn't answer to the host name {name:?}. If you reached it through a proxy, start birta with --allow-host {name}\n"
+        ),
+        None => "birta doesn't answer to this Host header\n".to_string(),
+    };
+    (StatusCode::FORBIDDEN, hint).into_response()
+}
+
+/// The name in a Host header, lowercased and without port or trailing dot;
+/// `None` when it isn't a well-formed host.
+fn host_name(host: &str) -> Option<String> {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']')?;
+        let port_ok = after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+        if !port_ok || ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        return Some(ip.to_ascii_lowercase());
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                name
+            }
+            Some(_) => return None,
+            None => host,
+        }
+    };
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    let well_formed = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+    well_formed.then_some(name)
+}
+
+/// Whether `host` (a Host header, port included) is one birta answers to: an IP
+/// address, `localhost`, a Tailscale name (`*.ts.net`), or one of `allowed`,
+/// where an entry starting with `.` also allows every name below it.
+///
+/// Rebinding needs a name the attacker's DNS controls; an IP address isn't one,
+/// browsers resolve `.localhost` to loopback themselves, and Tailscale alone
+/// publishes `.ts.net` names, pointing them at its own addresses.
+fn host_allowed(host: &str, allowed: &[String]) -> bool {
+    let Some(name) = host_name(host) else {
+        return false;
+    };
+    name.parse::<std::net::IpAddr>().is_ok()
+        || name == "localhost"
+        || name.ends_with(".localhost")
+        || name.ends_with(".ts.net")
+        || allowed.iter().any(|entry| match entry.strip_prefix('.') {
+            Some(parent) => name == parent || name.ends_with(entry.as_str()),
+            None => name == *entry,
+        })
+}
+
+/// An `--allow-host` value as [`host_allowed`] compares it: lowercased, with
+/// any scheme, port, path and trailing dot dropped, and `*.example.org` as
+/// `.example.org`.
+pub fn parse_allowed_host(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    let value = value.split_once("://").map_or(value, |(_, rest)| rest);
+    let value = value.split('/').next().unwrap_or_default();
+    let (suffix, rest) = match value.strip_prefix("*.").or_else(|| value.strip_prefix('.')) {
+        Some(rest) => (true, rest),
+        None => (false, value),
+    };
+    let name = host_name(rest).ok_or_else(|| format!("not a host name: {value:?}"))?;
+    // A suffix as short as `.com` would let a whole TLD rebind
+    if suffix && !name.contains('.') {
+        return Err(format!(
+            "a suffix needs at least two labels, as .example.org: {value:?}"
+        ));
+    }
+    Ok(if suffix { format!(".{name}") } else { name })
 }
 
 /// Refuses requests a browser sent from another site's page. Browsers always
@@ -1394,6 +1509,7 @@ mod tests {
             keep_alive: false,
             read_only,
             allow_hidden: false,
+            allowed_hosts: Vec::new(),
             watched_text: Default::default(),
         })
     }
@@ -1718,6 +1834,7 @@ mod tests {
             keep_alive: false,
             read_only: false,
             allow_hidden,
+            allowed_hosts: Vec::new(),
             watched_text: Default::default(),
         });
         router(state)
@@ -1879,6 +1996,7 @@ mod tests {
             keep_alive: false,
             read_only: false,
             allow_hidden: false,
+            allowed_hosts: Vec::new(),
             watched_text: Default::default(),
         });
         let app = router(state);
@@ -2006,6 +2124,7 @@ mod tests {
             keep_alive: false,
             read_only: false,
             allow_hidden: false,
+            allowed_hosts: Vec::new(),
         }
     }
 
@@ -2622,7 +2741,12 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            !csp.contains("unsafe-inline") && !csp.contains("https:"),
+            !csp.contains("unsafe-inline")
+                && csp
+                    .split(';')
+                    .next()
+                    .is_some_and(|script| !script.contains("https:"))
+                && csp.contains("frame-src https:"),
             "{csp}"
         );
         let page = body_text(response).await;
@@ -2867,5 +2991,134 @@ mod tests {
         std::fs::write(base.join("NOTES.MD"), "# Loud\n").unwrap();
         let page = body_text(get(test_router_with_base_dir(base), "/view/NOTES.MD").await).await;
         assert!(page.contains("var TEXT_MODE = false;") && page.contains("<h1"));
+    }
+
+    #[test]
+    fn hosts_birta_answers_to() {
+        let allowed = vec!["notes.example.org".to_string()];
+        for host in [
+            "127.0.0.1:4200",
+            "127.0.0.1",
+            "[::1]:4200",
+            "localhost:3000",
+            "LOCALHOST",
+            "birta.localhost:8080",
+            "urdur.narwhal-halfbeak.ts.net:8445",
+            "urdur.narwhal-halfbeak.ts.net.",
+            "100.101.102.103:80",
+            "notes.example.org:443",
+        ] {
+            assert!(host_allowed(host, &allowed), "{host} should be allowed");
+        }
+        for host in [
+            "evil.example.com",
+            "evil.example.com:4200",
+            "127.0.0.1.nip.io",
+            "localhost.evil.com",
+            "ts.net.evil.com",
+            "evilts.net",
+            "[not-an-ip]:80",
+            "",
+        ] {
+            assert!(!host_allowed(host, &allowed), "{host} should be refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rebound_host_is_refused_on_every_route() {
+        let (_dir, base) = served_dir();
+        for uri in ["/", "/health", "/view/README.md", "/local/README.md", "/ws"] {
+            let response = test_router_with_base_dir(base.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(uri)
+                        .header(header::HOST, "attacker.example:4200")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        }
+        let response = test_router_with_base_dir(base)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/view/README.md")
+                    .header(header::HOST, "127.0.0.1:4200")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn malformed_hosts_are_refused_and_suffixes_allow_names_below() {
+        let allowed = vec![".tail1234.ts.net".to_string(), "box_1".to_string()];
+        for host in [
+            "[::1]junk",
+            "[::1]:",
+            "a b",
+            "a:b",
+            "host:80:80",
+            "\u{fffd}",
+        ] {
+            assert!(!host_allowed(host, &[]), "{host} should be refused");
+        }
+        let suffix = vec![".example.org".to_string()];
+        assert!(host_allowed("notes.example.org:443", &suffix));
+        assert!(host_allowed("example.org", &suffix));
+        assert!(!host_allowed("badexample.org", &suffix));
+        assert!(host_allowed("box_1:8080", &allowed));
+    }
+
+    #[test]
+    fn allow_host_values_are_normalised() {
+        for (value, parsed) in [
+            ("Notes.Example.org", "notes.example.org"),
+            ("notes.example.org:8443", "notes.example.org"),
+            ("https://notes.example.org/", "notes.example.org"),
+            ("notes.example.org.", "notes.example.org"),
+            ("*.tail1234.ts.net", ".tail1234.ts.net"),
+            (".example.org", ".example.org"),
+        ] {
+            assert_eq!(parse_allowed_host(value).as_deref(), Ok(parsed), "{value}");
+        }
+        assert!(parse_allowed_host("not a host").is_err());
+        assert!(parse_allowed_host(".com").is_err() && parse_allowed_host("*.org").is_err());
+    }
+
+    #[tokio::test]
+    async fn an_allowed_proxy_name_is_answered_and_others_get_a_hint() {
+        let (_dir, base) = served_dir();
+        let state = state_for(base, None, false);
+        let state = Arc::new(AppState {
+            allowed_hosts: vec!["notes.example.org".to_string()],
+            ..Arc::into_inner(state).unwrap()
+        });
+        let request = |host: &'static str| {
+            axum::http::Request::builder()
+                .uri("/health")
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let ok = router(state.clone())
+            .oneshot(request("notes.example.org:443"))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let refused = router(state)
+            .oneshot(request("other.example.org"))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(
+            body_text(refused)
+                .await
+                .contains("--allow-host other.example.org")
+        );
     }
 }
