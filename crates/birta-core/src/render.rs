@@ -607,6 +607,7 @@ fn render_nested(markdown: &str, opts: &RenderOptions<'_>, embedding: &[&str]) -
             }
             NodeValue::FrontMatter(raw) => front_matter = Some(raw.clone()),
             value => {
+                filter_raw_html(value);
                 if let NodeValue::WikiLink(link) = value
                     && !wikilinks.contains(&link.url)
                 {
@@ -921,6 +922,8 @@ pub(crate) fn comrak_options(opts: &RenderOptions<'_>) -> Options<'static> {
     options.extension.shortcodes = true;
     options.extension.header_ids = Some(String::new());
     options.extension.alerts = true;
+    // Kept with `filter_raw_html`, which also covers what this misses
+    options.extension.tagfilter = true;
     options.extension.math_dollars = true;
     options.extension.math_code = true;
     options.extension.highlight = opts.highlight;
@@ -953,6 +956,94 @@ pub(crate) fn is_relative(src: &str) -> bool {
 
 fn is_relative_link(url: &str) -> bool {
     is_relative(url) && !url.starts_with("mailto:") && !url.starts_with("tel:")
+}
+
+/// GFM's disallowed raw HTML, shown as text as on GitHub.
+const FILTERED_TAGS: [&str; 9] = [
+    "title",
+    "textarea",
+    "style",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+    "script",
+    "plaintext",
+];
+
+/// Tags that act on the whole page wherever they sit (a refresh, a base URL, a stylesheet),
+/// dropped as GitHub does.
+const PAGE_TAGS: [&str; 3] = ["meta", "link", "base"];
+
+/// Keep raw HTML from acting beyond its place in the note. comrak's tagfilter alone passes
+/// `<style/x>`, which a browser reads as `<style>`.
+fn filter_raw_html(value: &mut NodeValue) {
+    match value {
+        NodeValue::HtmlBlock(block) => block.literal = filtered_html(&block.literal),
+        NodeValue::HtmlInline(raw) => *raw = filtered_html(raw),
+        _ => {}
+    }
+}
+
+fn filtered_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(pos) = rest.find('<') {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        if tag_named(rest, &PAGE_TAGS).is_some() {
+            rest = &rest[tag_len(rest)..];
+            // `<<meta>style>` must not close up into `<style>`
+            for open in ["</", "<"] {
+                if out.ends_with(open) {
+                    out.truncate(out.len() - open.len());
+                    out.push_str("&lt;");
+                    out.push_str(&open[1..]);
+                    break;
+                }
+            }
+        } else {
+            out.push_str(if tag_named(rest, &FILTERED_TAGS).is_some() {
+                "&lt;"
+            } else {
+                "<"
+            });
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The name in `tags` that `html` opens or closes, as a browser reads the tag name.
+fn tag_named(html: &str, tags: &[&'static str]) -> Option<&'static str> {
+    let bytes = html.as_bytes();
+    let start = if bytes.get(1) == Some(&b'/') { 2 } else { 1 };
+    tags.iter().copied().find(|tag| {
+        let end = start + tag.len();
+        bytes
+            .get(start..end)
+            .is_some_and(|b| b.eq_ignore_ascii_case(tag.as_bytes()))
+            // `<linkage>` is another tag; text ending mid-tag takes its attributes from what follows
+            && bytes
+                .get(end)
+                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+    })
+}
+
+/// The length of the tag `html` starts with, up to its `>` outside quotes. A stray quote only
+/// makes it longer, so a tag is never cut short of where a browser ends it.
+fn tag_len(html: &str) -> usize {
+    let mut quote = None;
+    for (i, b) in html.bytes().enumerate() {
+        match (quote, b) {
+            (None, b'"' | b'\'') => quote = Some(b),
+            (Some(q), _) if b == q => quote = None,
+            (None, b'>') => return i + 1,
+            _ => {}
+        }
+    }
+    html.len()
 }
 
 /// Rewrite relative `src="..."` attributes in raw HTML `<img>` tags.
@@ -1036,6 +1127,75 @@ mod tests {
         let html = with_resolver("[a](b.md#s) ![c](d.png)");
         assert!(html.contains("href=\"/doc/b.md#s\""), "got: {html}");
         assert!(html.contains("src=\"/img/d.png\""), "got: {html}");
+    }
+
+    fn plain(markdown: &str) -> String {
+        render(markdown, &RenderOptions::default()).html
+    }
+
+    #[test]
+    fn page_tags_are_dropped() {
+        let html = plain(
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://example.com\">\n\n\
+             a <LINK rel=\"stylesheet\" href=\"https://x.example/a.css\"> b\n\n\
+             <div>\n<base href=\"https://e.example/\"/>\n<meta content='a>b' http-equiv=refresh>\n</div>\n",
+        );
+        let lower = html.to_lowercase();
+        for tag in ["<meta", "<link", "<base"] {
+            assert!(!lower.contains(tag), "{tag} in: {html}");
+        }
+        assert!(
+            !html.contains("b' http"),
+            "tag cut short at a quoted >: {html}"
+        );
+        assert!(html.contains(">a  b</p>"), "got: {html}");
+    }
+
+    #[test]
+    fn page_tag_names_need_a_delimiter() {
+        let html = plain("<div>\n<linkage>x</linkage>\n</div>\n");
+        assert!(html.contains("<linkage>x</linkage>"), "got: {html}");
+    }
+
+    #[test]
+    fn gfm_disallowed_tags_show_as_text() {
+        let html = plain(
+            "<style>h1{color:red}</style>\n\n<iframe src=\"https://example.com\"></iframe>\n\n\
+             <div>\n<style/x>h1{color:red}</style>\n<TITLE>t</TITLE>\n</div>\n",
+        );
+        let lower = html.to_lowercase();
+        for tag in ["<style", "<iframe", "<title", "</style", "</title"] {
+            assert!(!lower.contains(tag), "{tag} in: {html}");
+        }
+        assert!(
+            html.contains("&lt;style>h1{color:red}&lt;/style>"),
+            "got: {html}"
+        );
+    }
+
+    #[test]
+    fn dropping_a_tag_does_not_form_another() {
+        let html = plain("<div>\n<<meta>style>x</<link>style>\n</div>\n");
+        assert!(!html.to_lowercase().contains("<style"), "got: {html}");
+        assert!(!html.to_lowercase().contains("</style"), "got: {html}");
+    }
+
+    #[test]
+    fn page_tag_at_the_end_of_a_block_is_dropped() {
+        // The next block's attributes would otherwise complete it
+        let html =
+            plain("<div>\n<link\n\n<div rel=\"stylesheet\" href=\"https://x.example/a.css\">\n");
+        assert!(!html.to_lowercase().contains("<link"), "got: {html}");
+    }
+
+    #[test]
+    fn ordinary_raw_html_is_kept() {
+        let html = plain(
+            "<details><summary>s</summary>\n\n<b>ok</b> <img src=\"https://x.example/i.png\">\n\n</details>\n",
+        );
+        assert!(html.contains("<details>"), "got: {html}");
+        assert!(html.contains("<b>ok</b>"), "got: {html}");
+        assert!(html.contains("<img src="), "got: {html}");
     }
 
     #[test]
