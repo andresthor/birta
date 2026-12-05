@@ -493,7 +493,8 @@
     var themeDropdownMenu = document.getElementById('theme-dropdown-menu');
     var themeDropdownLabel = document.getElementById('theme-dropdown-label');
     var themeVarsEl = document.getElementById('theme-vars');
-    var sourceView = document.getElementById('source-view');
+    // Looked up by place: a heading in the content can carry any id
+    var sourceView = document.querySelector('main > #source-view');
     var currentWs = null;
     // Set when this page takes annotations; told of every content swap
     var annotator = null;
@@ -1582,18 +1583,23 @@
       // Answers after which no edit of this page can work
       var CLOSED = ['edits_off', 'remote', 'not_writable', 'not_served', 'gone'];
 
-      var button = document.getElementById('edit-btn');
-      var actions = document.getElementById('edit-actions');
-      var cancelBtn = document.getElementById('edit-cancel');
-      var saveBtn = document.getElementById('edit-save');
-      var view = document.getElementById('edit-view');
-      var flashBox = document.getElementById('edit-flash');
-      var flashText = document.getElementById('edit-flash-text');
-      var conflictActions = document.getElementById('edit-conflict-actions');
-      var copyMine = document.getElementById('edit-copy');
-      var textarea = document.getElementById('edit-text');
-      var dialog = document.getElementById('edit-dialog');
-      var status = document.getElementById('status');
+      // Found by place, never by id alone: rendered headings carry ids such as "edit-text"
+      var header = document.querySelector('main > .file-header');
+      var button = header.querySelector('#edit-btn');
+      var actions = header.querySelector('#edit-actions');
+      var cancelBtn = actions.querySelector('#edit-cancel');
+      var saveBtn = actions.querySelector('#edit-save');
+      var view = document.querySelector('main > #edit-view');
+      var flashBox = view.querySelector('#edit-flash');
+      var flashText = view.querySelector('#edit-flash-text');
+      var conflictActions = view.querySelector('#edit-conflict-actions');
+      var textarea = view.querySelector('#edit-text');
+      var dialog = document.querySelector('body > dialog#edit-dialog');
+      var dialogTitle = dialog.querySelector('#edit-dialog-title');
+      var dialogText = dialog.querySelector('#edit-dialog-text');
+      var dialogCancel = dialog.querySelector('#edit-dialog-cancel');
+      var dialogConfirm = dialog.querySelector('#edit-dialog-confirm');
+      var status = document.querySelector('body > #status');
 
       var isOpen = false;
       var opening = false;
@@ -1605,12 +1611,14 @@
       var saving = false;
       // The newest revision a live update named while a save was out
       var seenWhileSaving = null;
-      // Revisions this editor wrote: a late copy of one is no change on disk
+      // Revisions the editor stood on since it last took the disk's text: a late copy of one is no news
       var ownRevs = [];
       // The revision on disk the reader is told of, until they choose Reload or Overwrite
       var conflictRev = null;
-      // The newest copy of the page held back while the reader has unsaved text
+      // The newest copy of the page, held back while the editor is open
       var held = null;
+      // The rendered page, out of the document while the editor is open, so no styles in it reach the editor
+      var stash = null;
       var statusTimer = null;
       var api = {};
 
@@ -1675,11 +1683,6 @@
         var isDirty = dirty();
         saveBtn.disabled = !isDirty || saving;
         cancelBtn.textContent = isDirty ? 'Cancel changes' : 'Close';
-        if (!isDirty && !saving && conflictRev === null && held) {
-          var page = held;
-          held = null;
-          api.onRelease(page);
-        }
       }
 
       // The server's text in the textarea, which folds CRLF to LF; a save puts the CRLF and BOM back
@@ -1687,6 +1690,7 @@
         textarea.value = String(text).replace(/^\uFEFF/, '');
         baseline = textarea.value;
         baseRev = rev;
+        ownRevs = [rev];
         clearFlash();
         updateState();
       }
@@ -1712,7 +1716,7 @@
           if (!isOpen) return;
           if (!r.ok) { flash(message(r.data), 'danger'); return; }
           // Typing during the fetch makes the textarea the reader's again
-          if (quiet && textarea.value !== sent) { conflict(r.data.rev); return; }
+          if (textarea.value !== sent) { conflict(r.data.rev); return; }
           var at = textarea.selectionStart;
           setText(r.data.text, r.data.rev);
           textarea.setSelectionRange(Math.min(at, textarea.value.length), Math.min(at, textarea.value.length));
@@ -1722,12 +1726,14 @@
       // Answered from the buttons and Esc directly: a dialog's close event comes a task late
       var answer = null;
       function ask(title, text, confirm) {
-        document.getElementById('edit-dialog-title').textContent = title;
-        document.getElementById('edit-dialog-text').textContent = text;
-        document.getElementById('edit-dialog-confirm').textContent = confirm;
+        dialogTitle.textContent = title;
+        dialogText.textContent = text;
+        dialogConfirm.textContent = confirm;
         return new Promise(function(resolve) {
           answer = resolve;
           dialog.showModal();
+          // The safe answer has the focus, so Enter never discards
+          dialogCancel.focus();
         });
       }
       function reply(yes) {
@@ -1737,8 +1743,8 @@
         if (isOpen) textarea.focus();
         if (resolve) resolve(yes);
       }
-      document.getElementById('edit-dialog-cancel').addEventListener('click', function() { reply(false); });
-      document.getElementById('edit-dialog-confirm').addEventListener('click', function() { reply(true); });
+      dialogCancel.addEventListener('click', function() { reply(false); });
+      dialogConfirm.addEventListener('click', function() { reply(true); });
       dialog.addEventListener('cancel', function(e) { e.preventDefault(); reply(false); });
       dialog.addEventListener('close', function() { if (!dialog.open && answer) reply(false); });
 
@@ -1813,6 +1819,8 @@
           if (isReadingMode) toggleReadingMode(false);
           setViewMode('raw');
           isOpen = true;
+          stash = document.createDocumentFragment();
+          while (mdBody.firstChild) stash.appendChild(mdBody.firstChild);
           document.body.classList.add('editing');
           if (annotator) annotator.hideOverlays();
           sourceView.style.display = 'none';
@@ -1846,11 +1854,15 @@
         baseline = '';
         sourceView.style.display = '';
         showButton();
+        mdBody.appendChild(stash);
+        stash = null;
         if (held) {
           var page = held;
           held = null;
           api.onRelease(page);
         }
+        // A copy held back may be older than the last save
+        refreshPage();
         button.focus({ preventScroll: true });
       }
 
@@ -1865,11 +1877,11 @@
       cancelBtn.addEventListener('click', close);
       saveBtn.addEventListener('click', function() { save(true); });
       textarea.addEventListener('input', updateState);
-      document.getElementById('edit-reload').addEventListener('click', function() { reload(false); });
-      document.getElementById('edit-overwrite').addEventListener('click', function() {
+      view.querySelector('#edit-reload').addEventListener('click', function() { reload(false); });
+      view.querySelector('#edit-overwrite').addEventListener('click', function() {
         if (conflictRev !== null) save(false, conflictRev);
       });
-      copyMine.addEventListener('click', function() {
+      view.querySelector('#edit-copy').addEventListener('click', function() {
         copyText(textarea.value).then(
           function() { note('Your text is on the clipboard'); },
           function() { note('Copy failed: select the text and copy it yourself'); }
@@ -1916,15 +1928,12 @@
         var rev = typeof page.rev === 'string' ? page.rev : null;
         if (saving) {
           if (rev !== null) seenWhileSaving = rev;
-          held = page;
-          return true;
+        } else if (rev !== null) {
+          changedOnDisk(rev);
         }
-        if (rev !== null) changedOnDisk(rev);
-        if (dirty() || conflictRev !== null) {
-          held = page;
-          return true;
-        }
-        return false;
+        // A late copy of an earlier revision would undo a newer one already held
+        if (rev === null || rev === baseRev || ownRevs.indexOf(rev) === -1 || saving) held = page;
+        return true;
       };
       showButton();
       return api;
