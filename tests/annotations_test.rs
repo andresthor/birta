@@ -377,7 +377,8 @@ fn note_changes_marks_each_changed_range_since_the_snapshot() {
     assert_eq!(notes.len(), 2);
     assert_eq!(notes[0]["kind"], "note");
     assert_eq!(notes[0]["quote"], "red");
-    assert_eq!(notes[0]["rendered_quote"], "red");
+    assert_eq!(notes[0]["rendered_quote"], "");
+    assert_eq!(notes[0]["approximate"], serde_json::Value::Null);
     assert_eq!(notes[0]["status"], "anchored");
     let at = EDITED.find("red").unwrap();
     assert_eq!(
@@ -544,7 +545,7 @@ fn note_on_a_quote_a_range_or_lines() {
     ]);
     let a = &made["notes"][0];
     assert_eq!(a["quote"], "brown fox");
-    assert_eq!(a["rendered_quote"], "brown fox");
+    assert_eq!(a["rendered_quote"], "");
     assert_eq!(a["comment"], "why");
     assert_eq!(a["lines"], serde_json::json!({ "start": 3, "end": 3 }));
 
@@ -567,7 +568,7 @@ fn note_on_a_quote_a_range_or_lines() {
     assert_eq!(made["notes"][0]["quote"], "Title");
     let made = env.json(&["--annotations", note, "--note", "--lines", "1-3", "--json"]);
     assert_eq!(made["notes"][0]["quote"], NOTE.trim_end());
-    assert_eq!(made["notes"][0]["rendered_quote"], "");
+    assert_eq!(made["notes"][0]["approximate"], "lines");
 
     for (args, error) in [
         (&["--quote", "cat"][..], "not in"),
@@ -577,7 +578,7 @@ fn note_on_a_quote_a_range_or_lines() {
         (&["--range", "7-9"], "no text to mark"),
         (&["--lines", "4"], "the file has 3 lines"),
         (&["--lines", "3-1"], "expected A-B"),
-        (&[], "--note needs"),
+        (&[], "required arguments"),
     ] {
         env.birta()
             .args(["--annotations", note, "--note"])

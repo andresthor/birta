@@ -8,8 +8,8 @@ use anyhow::{Context, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Anchor, Annotation, Approx, Error, Kind, NewNote, Note, Span, Status, Store, Unplaced, VERSION,
-    changed_notes, reanchor,
+    Anchor, Annotation, Approx, Error, FileState, Kind, MAX_QUOTE, NewNote, Span, Status, Store,
+    Unplaced, VERSION, Why, changed_notes, reanchor,
 };
 use crate::render::TEXT_LIMIT;
 use crate::write::rev_of;
@@ -247,12 +247,12 @@ fn list_all(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let (notes, unreadable) = store.notes()?;
+    let (annotated, unreadable) = store.files()?;
     for e in unreadable {
         writeln!(err, "birta: {e}")?;
     }
     if json {
-        let files = notes
+        let files = annotated
             .into_iter()
             .map(|n| FileSummaryJson {
                 exists: n.path.exists(),
@@ -270,11 +270,11 @@ fn list_all(
         writeln!(out)?;
         return Ok(());
     }
-    if notes.is_empty() {
+    if annotated.is_empty() {
         writeln!(err, "birta: no annotated files")?;
     }
-    for note in notes {
-        let missing = if note.path.exists() {
+    for file in annotated {
+        let missing = if file.path.exists() {
             ""
         } else {
             "  (missing)"
@@ -282,8 +282,8 @@ fn list_all(
         writeln!(
             out,
             "{:>4}  {}{missing}",
-            note.count,
-            shown(&note.path.to_string_lossy(), usize::MAX)
+            file.count,
+            shown(&file.path.to_string_lossy(), usize::MAX)
         )?;
     }
     Ok(())
@@ -343,10 +343,10 @@ fn list_one(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let note = store.note(path)?;
+    let state = store.state(path)?;
     let source = read_source(path);
     let rev = source.as_deref().map(|s| rev_of(s.as_bytes()));
-    let annotations: &[Annotation] = note.as_ref().map_or(&[], |n: &Note| &n.annotations);
+    let annotations: &[Annotation] = state.as_ref().map_or(&[], |n: &FileState| &n.annotations);
     let anchored: Vec<(&Annotation, Anchor)> = annotations
         .iter()
         .map(|a| (a, reanchor(a, source.as_deref(), rev.as_deref())))
@@ -459,8 +459,8 @@ fn note_changes(
 
     // A block an open note already marks gets no second one, so a rerun adds nothing
     let rev = rev_of(source.as_bytes());
-    let note = store.note(path)?;
-    let marked: Vec<(Span, Option<&str>)> = note
+    let state = store.state(path)?;
+    let marked: Vec<(Span, Option<&str>)> = state
         .iter()
         .flat_map(|n| &n.annotations)
         .filter(|a| a.kind == Kind::Note)
@@ -484,11 +484,12 @@ fn note_changes(
             .add_notes(path, &source, &notes)
             .map_err(|e| match e {
                 Error::FileFull => anyhow!(
-                    "found {} changes, more notes than {} can hold ({} per file); \
+                    "found {} changes, more notes than {} can hold ({} per file, or {} MiB); \
                  none were added: mark the ones that matter with --note --quote",
                     notes.len(),
                     path.display(),
-                    super::MAX_PER_FILE
+                    super::MAX_PER_FILE,
+                    super::MAX_STATE_FILE / 1024 / 1024
                 ),
                 e => e.into(),
             })?
@@ -497,11 +498,15 @@ fn note_changes(
         for u in &unplaced {
             let lines = lines_label(u.lines);
             match u.why {
-                "deleted" => writeln!(
+                Why::Deleted => writeln!(
                     err,
                     "birta: no note for the deleted old {lines}: no text is left to mark"
                 )?,
-                _ => writeln!(err, "birta: no note for {lines}: the line is over 8 KiB")?,
+                Why::TooLong => writeln!(
+                    err,
+                    "birta: no note for {lines}: its text is over {} KiB without a line break",
+                    MAX_QUOTE / 1024
+                )?,
             }
         }
         if made.is_empty() && unplaced.is_empty() {
@@ -570,7 +575,7 @@ fn note(
     let new = NewNote {
         range,
         comment,
-        exact: !matches!(target, Target::Lines(_)),
+        whole_lines: matches!(target, Target::Lines(_)),
         removed: None,
     };
     let made = store

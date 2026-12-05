@@ -233,8 +233,10 @@ fn listing(store: &Store, file: &StdPath) -> Result<Response, Error> {
     let rev = source
         .as_deref()
         .map(|s| crate::write::rev_of(s.as_bytes()));
-    let note = store.note(file)?;
-    let stored = note.as_ref().map_or(&[][..], |note| &note.annotations[..]);
+    let state = store.state(file)?;
+    let stored = state
+        .as_ref()
+        .map_or(&[][..], |state| &state.annotations[..]);
     let anchors = annotations::reanchor_all(stored, source.as_deref(), rev.as_deref());
     // The page finds raw-view text by UTF-16 offsets, as JavaScript strings count
     let bytes: Vec<usize> = anchors

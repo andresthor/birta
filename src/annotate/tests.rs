@@ -473,7 +473,7 @@ async fn only_markdown_birta_serves_can_be_annotated() {
     }
     let store = Store::new(&f.store_dir);
     assert_eq!(
-        store.notes().unwrap().0,
+        store.files().unwrap().0,
         Vec::new(),
         "nothing was annotated"
     );
@@ -492,7 +492,7 @@ async fn a_subfolder_note_is_keyed_by_its_canonical_path() {
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let store = Store::new(&f.store_dir);
-    let note = store.note(&f.base.join("sub/deep.md")).unwrap().unwrap();
+    let note = store.state(&f.base.join("sub/deep.md")).unwrap().unwrap();
     assert_eq!(note.annotations.len(), 1);
 }
 

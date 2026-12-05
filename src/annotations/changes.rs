@@ -12,10 +12,19 @@ use super::{MAX_QUOTE, NewNote, Span, floor_boundary};
 /// A change that got no note, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Unplaced {
-    /// 1-based lines of the old text for a deletion, of the file now otherwise.
+    /// 1-based lines of the old text for a deletion with no text left, of the file now otherwise.
     pub lines: Span,
-    /// `deleted` (the file has no text left to mark) or `too_long` (a line over the note limit).
-    pub why: &'static str,
+    pub why: Why,
+}
+
+/// Why a change got no note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Why {
+    /// The file has no text left to mark.
+    Deleted,
+    /// The text to mark is over [`MAX_QUOTE`] bytes with no line break to split at.
+    TooLong,
 }
 
 /// One note per changed range of `new` against `old`, uncommented, in file order: see
@@ -26,18 +35,22 @@ pub fn changed_notes(old: &str, new: &str) -> (Vec<NewNote>, Vec<Unplaced>) {
     let mut unplaced = Vec::new();
     for change in changed_ranges(old, new, Some(Duration::from_secs(5))) {
         if change.new.is_empty() {
-            let removed = &old[change.old.clone()];
-            let removed = &removed[..floor_boundary(removed, removed.len().min(MAX_QUOTE))];
-            match word_near(new, change.new.start) {
-                Some(range) => notes.push(NewNote {
+            let removed = cut(&old[change.old.clone()]);
+            let at = change.new.start;
+            match word_near(new, at) {
+                Some(range) if range.len() <= MAX_QUOTE => notes.push(NewNote {
                     range,
                     comment: String::new(),
-                    exact: true,
-                    removed: Some(removed.to_string()),
+                    whole_lines: false,
+                    removed: Some(removed),
+                }),
+                Some(range) => unplaced.push(Unplaced {
+                    lines: line_span(new, &range),
+                    why: Why::TooLong,
                 }),
                 None => unplaced.push(Unplaced {
                     lines: line_span(old, &change.old),
-                    why: "deleted",
+                    why: Why::Deleted,
                 }),
             }
             continue;
@@ -55,7 +68,7 @@ pub fn changed_notes(old: &str, new: &str) -> (Vec<NewNote>, Vec<Unplaced>) {
                 let line_end = new[start..].find('\n').map_or(new.len(), |i| start + i);
                 unplaced.push(Unplaced {
                     lines: line_span(new, &(start..line_end)),
-                    why: "too_long",
+                    why: Why::TooLong,
                 });
                 start = line_end.min(change.new.end);
                 continue;
@@ -64,7 +77,7 @@ pub fn changed_notes(old: &str, new: &str) -> (Vec<NewNote>, Vec<Unplaced>) {
             notes.push(NewNote {
                 range: start..start + piece.len(),
                 comment: String::new(),
-                exact: true,
+                whole_lines: false,
                 removed: None,
             });
             start = end;
@@ -79,7 +92,8 @@ fn piece_end(text: &str, start: usize, end: usize) -> usize {
     if end - start <= MAX_QUOTE {
         return end;
     }
-    let window = &text[start..floor_boundary(text, start + MAX_QUOTE)];
+    // One byte past the limit, so a line of exactly MAX_QUOTE bytes still finds its newline
+    let window = &text[start..floor_boundary(text, start + MAX_QUOTE + 1)];
     window.rfind('\n').map_or(start, |i| start + i + 1)
 }
 
@@ -105,7 +119,16 @@ fn word_near(text: &str, at: usize) -> Option<Range<usize>> {
             from..end
         }
     };
-    Some(range).filter(|r| !r.is_empty() && r.len() <= MAX_QUOTE)
+    Some(range).filter(|r| !r.is_empty())
+}
+
+/// `text` within [`MAX_QUOTE`] bytes, ending in `…` when it was cut.
+fn cut(text: &str) -> String {
+    if text.len() <= MAX_QUOTE {
+        return text.to_string();
+    }
+    let end = floor_boundary(text, MAX_QUOTE - '…'.len_utf8());
+    format!("{}…", &text[..end])
 }
 
 fn line_span(text: &str, range: &Range<usize>) -> Span {
@@ -121,6 +144,24 @@ fn line_span(text: &str, range: &Range<usize>) -> Span {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_of_exactly_the_limit_is_kept() {
+        let line = "x".repeat(MAX_QUOTE);
+        let new = format!("{line}\nmore\n");
+        let (notes, unplaced) = changed_notes("", &new);
+        assert!(unplaced.is_empty(), "{unplaced:?}");
+        assert_eq!(notes[0].range, 0..MAX_QUOTE);
+    }
+
+    #[test]
+    fn long_deleted_text_is_cut_with_a_mark() {
+        let gone = "word ".repeat(MAX_QUOTE);
+        let old = format!("Keep.\n\n{gone}\n\nEnd.\n");
+        let (notes, _) = changed_notes(&old, "Keep.\n\nEnd.\n");
+        let removed = notes[0].removed.as_deref().unwrap();
+        assert!(removed.len() <= MAX_QUOTE && removed.ends_with('…'));
+    }
 
     fn quotes(old: &str, new: &str) -> Vec<String> {
         changed_notes(old, new)
@@ -162,7 +203,7 @@ mod tests {
             unplaced,
             [Unplaced {
                 lines: Span { start: 1, end: 2 },
-                why: "deleted"
+                why: Why::Deleted
             }]
         );
     }
@@ -184,7 +225,7 @@ mod tests {
         let new = format!("ok\n{}\n", "x".repeat(MAX_QUOTE + 1));
         let (_, unplaced) = changed_notes("", &new);
         assert_eq!(quotes("", &new), ["ok"]);
-        assert_eq!(unplaced[0].why, "too_long");
+        assert_eq!(unplaced[0].why, Why::TooLong);
         assert_eq!(unplaced[0].lines, Span { start: 2, end: 2 });
     }
 }

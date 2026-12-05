@@ -30,7 +30,7 @@ use birta_core::render::RenderOptions;
 use serde::{Deserialize, Serialize};
 
 pub use anchor::{Anchor, Status, reanchor, reanchor_all};
-pub use changes::{Unplaced, changed_notes};
+pub use changes::{Unplaced, Why, changed_notes};
 
 use crate::write::rev_of;
 
@@ -56,6 +56,9 @@ pub const MAX_STATE_FILE: u64 = 4 * 1024 * 1024;
 pub const MAX_SNAPSHOT: u64 = 4 * 1024 * 1024;
 /// State files with no annotations left are deleted once untouched this long.
 pub const PRUNE_AFTER: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+/// Snapshots are deleted once this old: one serves a single round of edits, and they share the
+/// store's space with readers' annotations.
+pub const SNAPSHOT_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 const LOCK_FILE: &str = ".lock";
 const STATE_EXT: &[u8] = b".json";
@@ -82,6 +85,8 @@ pub enum Approx {
     Missing,
     Ambiguous,
     Unmapped,
+    /// A note placed on whole lines by hand.
+    Lines,
 }
 
 impl From<Approximate> for Approx {
@@ -137,7 +142,7 @@ pub struct Annotation {
 
 /// The state of one annotated file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Note {
+pub struct FileState {
     pub version: u32,
     /// The annotated file's canonical path.
     pub path: PathBuf,
@@ -150,9 +155,9 @@ pub struct Note {
     extra: serde_json::Map<String, serde_json::Value>,
 }
 
-impl Note {
+impl FileState {
     fn new(path: &Path) -> Self {
-        Note {
+        FileState {
             version: STATE_VERSION,
             path: path.to_path_buf(),
             next_id: 1,
@@ -177,8 +182,8 @@ pub struct SnapshotRef {
 pub struct NewNote {
     pub range: Range<usize>,
     pub comment: String,
-    /// The agent placed it on exactly this text, rather than on changed lines.
-    pub exact: bool,
+    /// `range` is whole lines the agent named, not the changed text itself.
+    pub whole_lines: bool,
     /// The text deleted next to `range`, for a note that stands for a deletion.
     pub removed: Option<String>,
 }
@@ -324,9 +329,9 @@ impl Store {
     }
 
     /// The annotations on `path`, or `None` when it has never had any.
-    pub fn note(&self, path: &Path) -> Result<Option<Note>, Error> {
+    pub fn state(&self, path: &Path) -> Result<Option<FileState>, Error> {
         check_path(path)?;
-        read_note(&self.state_file(path), path)
+        read_state(&self.state_file(path), path)
     }
 
     /// Annotates the text `request.selection` names in `source`, the content of the canonical
@@ -383,12 +388,12 @@ impl Store {
             },
         };
 
-        self.update(path, None, |note| {
-            if note.annotations.len() >= MAX_PER_FILE {
+        self.update(path, None, |state| {
+            if state.annotations.len() >= MAX_PER_FILE {
                 return Err(Error::FileFull);
             }
             let annotation = Annotation {
-                id: note.next_id,
+                id: state.next_id,
                 kind: request.kind,
                 comment: request.comment.to_string(),
                 quote: quote.to_string(),
@@ -403,8 +408,8 @@ impl Store {
                 removed: None,
                 extra: Default::default(),
             };
-            note.next_id += 1;
-            note.annotations.push(annotation.clone());
+            state.next_id += 1;
+            state.annotations.push(annotation.clone());
             Ok(annotation)
         })
     }
@@ -449,27 +454,24 @@ impl Store {
                 suffix: source[r.end..after].to_string(),
                 range: Some(span),
                 lines: Some(anchor::lines_of(&starts, span)),
-                rendered_quote: if new.exact {
-                    quote.to_string()
-                } else {
-                    String::new()
-                },
+                // No page showed this text
+                rendered_quote: String::new(),
                 rev: rev.clone(),
-                approximate: None,
+                approximate: new.whole_lines.then_some(Approx::Lines),
                 created: now(),
                 removed: new.removed.clone(),
                 extra: Default::default(),
             });
         }
-        self.update(path, None, |note| {
-            if note.annotations.len() + made.len() > MAX_PER_FILE {
+        self.update(path, None, |state| {
+            if state.annotations.len() + made.len() > MAX_PER_FILE {
                 return Err(Error::FileFull);
             }
             for a in &mut made {
-                a.id = note.next_id;
-                note.next_id += 1;
+                a.id = state.next_id;
+                state.next_id += 1;
             }
-            note.annotations.extend(made.iter().cloned());
+            state.annotations.extend(made.iter().cloned());
             Ok(made)
         })
     }
@@ -490,10 +492,10 @@ impl Store {
         {
             return Err(Error::NoSuchId(*id));
         }
-        self.update(path, None, |note| {
+        self.update(path, None, |state| {
             let mut changed = Vec::with_capacity(comments.len());
             for (id, comment) in comments {
-                let a = note
+                let a = state
                     .annotations
                     .iter_mut()
                     .find(|a| a.id == *id)
@@ -504,7 +506,7 @@ impl Store {
                 a.comment.clone_from(comment);
                 changed.push(a.id);
             }
-            Ok(note
+            Ok(state
                 .annotations
                 .iter()
                 .filter(|a| changed.contains(&a.id))
@@ -524,8 +526,8 @@ impl Store {
             });
         }
         let rev = rev_of(source.as_bytes());
-        self.update(path, Some(source), |note| {
-            note.snapshot = Some(SnapshotRef {
+        self.update(path, Some(source), |state| {
+            state.snapshot = Some(SnapshotRef {
                 rev: rev.clone(),
                 taken: now(),
             });
@@ -541,8 +543,8 @@ impl Store {
             return Err(Error::NoSnapshot);
         }
         let _lock = self.lock()?;
-        let record = read_note(&file, path)?
-            .and_then(|note| note.snapshot)
+        let record = read_state(&file, path)?
+            .and_then(|state| state.snapshot)
             .ok_or(Error::NoSnapshot)?;
         let mut bytes = Vec::new();
         match File::open(snapshot_file(&file)) {
@@ -562,17 +564,17 @@ impl Store {
         &self,
         path: &Path,
         snapshot: Option<&str>,
-        change: impl FnOnce(&mut Note) -> Result<T, Error>,
+        change: impl FnOnce(&mut FileState) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let _lock = self.lock()?;
         self.prune_locked(SystemTime::now())?;
         let file = self.state_file(path);
-        let old = read_note(&file, path)?;
+        let old = read_state(&file, path)?;
         let is_new = old.is_none();
         let old_len = if is_new { 0 } else { file_len(&file) };
-        let mut note = old.unwrap_or_else(|| Note::new(path));
-        let result = change(&mut note)?;
-        let bytes = encode(&note)?;
+        let mut state = old.unwrap_or_else(|| FileState::new(path));
+        let result = change(&mut state)?;
+        let bytes = encode(&state)?;
         if bytes.len() as u64 > MAX_STATE_FILE {
             return Err(Error::FileFull);
         }
@@ -608,14 +610,14 @@ impl Store {
             });
         }
         let _lock = self.lock()?;
-        let Some(mut note) = read_note(&file, path)? else {
+        let Some(mut state) = read_state(&file, path)? else {
             return Ok(Cleared {
                 missing: ids.map(<[u64]>::to_vec).unwrap_or_default(),
                 ..Cleared::default()
             });
         };
         let mut cleared = Vec::new();
-        note.annotations.retain(|a| {
+        state.annotations.retain(|a| {
             let drop = ids.is_none_or(|ids| ids.contains(&a.id));
             if drop {
                 cleared.push(a.id);
@@ -629,24 +631,24 @@ impl Store {
             .copied()
             .collect();
         if !cleared.is_empty() {
-            self.replace(&file, &encode(&note)?)?;
+            self.replace(&file, &encode(&state)?)?;
         }
         Ok(Cleared {
             cleared,
             missing,
-            remaining: note.annotations.len(),
+            remaining: state.annotations.len(),
         })
     }
 
     /// Every file with open annotations, by path, and the state files that couldn't be read.
-    pub fn notes(&self) -> Result<(Vec<Summary>, Vec<Error>), Error> {
+    pub fn files(&self) -> Result<(Vec<Summary>, Vec<Error>), Error> {
         let mut notes = Vec::new();
         let mut unreadable = Vec::new();
         for file in self.state_files()? {
             match parse(&file) {
-                Ok(note) if !note.annotations.is_empty() => notes.push(Summary {
-                    path: note.path,
-                    count: note.annotations.len(),
+                Ok(state) if !state.annotations.is_empty() => notes.push(Summary {
+                    path: state.path,
+                    count: state.annotations.len(),
                 }),
                 Ok(_) => {}
                 Err(e) => unreadable.push(e),
@@ -668,21 +670,31 @@ impl Store {
 
     fn prune_locked(&self, now: SystemTime) -> Result<usize, Error> {
         self.remove_temp_files()?;
-        let mut pruned = 0;
-        for file in self.state_files()? {
-            let old = fs::metadata(&file)
+        let older_than = |file: &Path, limit: Duration| {
+            fs::metadata(file)
                 .and_then(|m| m.modified())
-                .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > PRUNE_AFTER));
-            if old && parse(&file).is_ok_and(|note| note.annotations.is_empty()) {
+                .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > limit))
+        };
+        let mut pruned = 0;
+        for snap in self.files_with(SNAPSHOT_EXT)? {
+            let file = snap.with_extension("json");
+            if file.exists() && !older_than(&snap, SNAPSHOT_AFTER) {
+                continue;
+            }
+            fs::remove_file(&snap)?;
+            // A state file that only ever held this snapshot has no ids to keep
+            if parse(&file).is_ok_and(|state| state.next_id == 1) {
                 fs::remove_file(&file)?;
-                remove_if_there(&snapshot_file(&file))?;
                 pruned += 1;
             }
         }
-        // A snapshot whose state file never got written, or is gone
-        for snap in self.files_with(SNAPSHOT_EXT)? {
-            if !snap.with_extension("json").exists() {
-                fs::remove_file(&snap)?;
+        for file in self.state_files()? {
+            if older_than(&file, PRUNE_AFTER)
+                && parse(&file).is_ok_and(|state| state.annotations.is_empty())
+            {
+                fs::remove_file(&file)?;
+                remove_if_there(&snapshot_file(&file))?;
+                pruned += 1;
             }
         }
         Ok(pruned)
@@ -833,28 +845,28 @@ fn file_len(file: &Path) -> u64 {
     fs::metadata(file).map_or(0, |m| m.len())
 }
 
-fn encode(note: &Note) -> Result<Vec<u8>, Error> {
-    let mut bytes = serde_json::to_vec_pretty(note).map_err(io::Error::other)?;
+fn encode(state: &FileState) -> Result<Vec<u8>, Error> {
+    let mut bytes = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
     bytes.push(b'\n');
     Ok(bytes)
 }
 
 /// The note in `file`, if there is one, checked to be `path`'s.
-fn read_note(file: &Path, path: &Path) -> Result<Option<Note>, Error> {
-    let note = match parse(file) {
+fn read_state(file: &Path, path: &Path) -> Result<Option<FileState>, Error> {
+    let state = match parse(file) {
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,
     };
-    if note.path != path {
+    if state.path != path {
         return Err(Error::Corrupt {
             file: file.to_path_buf(),
-            why: format!("it holds {}", note.path.display()),
+            why: format!("it holds {}", state.path.display()),
         });
     }
-    Ok(Some(note))
+    Ok(Some(state))
 }
 
-fn parse(file: &Path) -> Result<Note, Error> {
+fn parse(file: &Path) -> Result<FileState, Error> {
     let corrupt = |why: String| Error::Corrupt {
         file: file.to_path_buf(),
         why,
@@ -866,11 +878,11 @@ fn parse(file: &Path) -> Result<Note, Error> {
     if bytes.len() as u64 > MAX_STATE_FILE {
         return Err(corrupt(format!("over {MAX_STATE_FILE} bytes")));
     }
-    let note: Note = serde_json::from_slice(&bytes).map_err(|e| corrupt(e.to_string()))?;
-    if note.version != STATE_VERSION {
-        return Err(corrupt(format!("unknown version {}", note.version)));
+    let state: FileState = serde_json::from_slice(&bytes).map_err(|e| corrupt(e.to_string()))?;
+    if state.version != STATE_VERSION {
+        return Err(corrupt(format!("unknown version {}", state.version)));
     }
-    Ok(note)
+    Ok(state)
 }
 
 fn floor_boundary(s: &str, mut at: usize) -> usize {

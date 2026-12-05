@@ -24,6 +24,7 @@ pub struct Change {
 /// changed only inside, such as a URL, is narrowed to the characters that changed. Ranges never
 /// start or end in white space, and changes to white space alone, line endings included, are
 /// left out. When `deadline` passes, the rest is compared more coarsely, but still correctly.
+/// How changes are grouped into ranges may change between minor versions.
 ///
 /// ```
 /// use birta_core::diff::changed_ranges;

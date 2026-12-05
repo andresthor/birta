@@ -28,6 +28,12 @@ use clap::Parser;
   ~/.config/birta/config.toml            Persistent settings
   ~/.config/birta/themes/<name>.toml     Custom themes"
 )]
+#[command(group(
+    clap::ArgGroup::new("annotation_action")
+        .args(["clear", "snapshot", "note_changes", "note_comment", "note"])
+        .multiple(false)
+))]
+#[command(group(clap::ArgGroup::new("note_target").args(["quote", "range", "lines"]).multiple(false)))]
 struct Cli {
     /// Markdown file to preview, or "-" for stdin
     file: Option<PathBuf>,
@@ -80,22 +86,12 @@ struct Cli {
 
     /// With --annotations FILE, keep its text as it is now, for --note-changes to compare
     /// with. Run it before editing the file
-    #[arg(
-        long,
-        requires = "annotations",
-        conflicts_with_all = ["clear", "note_changes", "note_comment", "note"],
-        help_heading = "Annotations"
-    )]
+    #[arg(long, requires = "annotations", help_heading = "Annotations")]
     snapshot: bool,
 
     /// With --annotations FILE, add a note on each text range changed since --snapshot, and
     /// print the new notes. A note marks a change for the reader to review
-    #[arg(
-        long,
-        requires = "annotations",
-        conflicts_with_all = ["clear", "note_comment", "note"],
-        help_heading = "Annotations"
-    )]
+    #[arg(long, requires = "annotations", help_heading = "Annotations")]
     note_changes: bool,
 
     /// With --note-changes, compare with the file at this git revision instead
@@ -114,7 +110,6 @@ struct Cli {
         num_args = 1..=2,
         value_names = ["ID", "TEXT"],
         requires = "annotations",
-        conflicts_with_all = ["clear", "note"],
         help_heading = "Annotations"
     )]
     note_comment: Option<Vec<String>>,
@@ -122,8 +117,7 @@ struct Cli {
     /// With --annotations FILE, add one note on the text --quote, --range or --lines names
     #[arg(
         long,
-        requires = "annotations",
-        conflicts_with = "clear",
+        requires_all = ["annotations", "note_target"],
         help_heading = "Annotations"
     )]
     note: bool,
@@ -133,7 +127,6 @@ struct Cli {
         long,
         value_name = "TEXT",
         requires = "note",
-        conflicts_with_all = ["range", "lines"],
         help_heading = "Annotations"
     )]
     quote: Option<String>,
@@ -152,7 +145,6 @@ struct Cli {
         long,
         value_name = "START-END",
         requires = "note",
-        conflicts_with = "lines",
         help_heading = "Annotations"
     )]
     range: Option<String>,
@@ -344,7 +336,7 @@ async fn main() -> anyhow::Result<()> {
             } else if let Some(lines) = &cli.lines {
                 annotations::Target::Lines(annotations::parse_lines(lines)?)
             } else {
-                anyhow::bail!("--note needs --quote TEXT, --range START-END or --lines A-B");
+                unreachable!("clap requires one of --quote, --range and --lines with --note")
             };
             Action::Note {
                 target,
