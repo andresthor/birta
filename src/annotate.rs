@@ -63,7 +63,7 @@ struct Removal {
 pub(crate) async fn list(Path(path): Path<String>, State(state): State<Arc<AppState>>) -> Response {
     let (store, file) = match target(&state, &path).await {
         Ok(target) => target,
-        Err(response) => return response,
+        Err(refused) => return refused.into_response(),
     };
     blocking(move || listing(&store, &file)).await
 }
@@ -77,11 +77,11 @@ pub(crate) async fn add(
 ) -> Response {
     let (store, file) = match target(&state, &path).await {
         Ok(target) => target,
-        Err(response) => return response,
+        Err(refused) => return refused.into_response(),
     };
     let new: NewAnnotation = match json_body(&headers, body).await {
         Ok(new) => new,
-        Err(response) => return response,
+        Err(refused) => return refused.into_response(),
     };
     if new.lines.start == 0 || new.lines.end < new.lines.start {
         return refusal(
@@ -131,11 +131,11 @@ pub(crate) async fn remove(
 ) -> Response {
     let (store, file) = match target(&state, &path).await {
         Ok(target) => target,
-        Err(response) => return response,
+        Err(refused) => return refused.into_response(),
     };
     let removal: Removal = match json_body(&headers, body).await {
         Ok(removal) => removal,
-        Err(response) => return response,
+        Err(refused) => return refused.into_response(),
     };
     if removal.ids.is_empty() || removal.ids.len() > MAX_IDS {
         return refusal(
@@ -173,17 +173,17 @@ pub(crate) fn watch(store: &Store, tx: broadcast::Sender<()>) -> anyhow::Result<
 }
 
 /// The store and the canonical markdown file `relpath` names, or the refusal to send.
-async fn target(state: &AppState, relpath: &str) -> Result<(Store, PathBuf), Response> {
+async fn target(state: &AppState, relpath: &str) -> Result<(Store, PathBuf), Refusal> {
     let store = match &state.annotations {
         Some(store) if state.diff.is_none() && state.source_file.is_some() => store.clone(),
         _ => {
-            return Err(refusal(
+            return Err(Refusal(
                 StatusCode::FORBIDDEN,
                 "annotations are off: start birta with --annotate",
             ));
         }
     };
-    let not_served = || refusal(StatusCode::NOT_FOUND, "not a markdown file birta serves");
+    let not_served = || Refusal(StatusCode::NOT_FOUND, "not a markdown file birta serves");
     let canonical = resolve_safe_path(state, relpath)
         .await
         .map_err(|_| not_served())?;
@@ -201,23 +201,23 @@ async fn target(state: &AppState, relpath: &str) -> Result<(Store, PathBuf), Res
 async fn json_body<T: serde::de::DeserializeOwned>(
     headers: &HeaderMap,
     body: Body,
-) -> Result<T, Response> {
+) -> Result<T, Refusal> {
     let is_json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next())
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
     if !is_json {
-        return Err(refusal(
+        return Err(Refusal(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "send application/json",
         ));
     }
     let bytes: Bytes = axum::body::to_bytes(body, BODY_LIMIT)
         .await
-        .map_err(|_| refusal(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large"))?;
+        .map_err(|_| Refusal(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large"))?;
     serde_json::from_slice(&bytes)
-        .map_err(|_| refusal(StatusCode::BAD_REQUEST, "not a valid annotation request"))
+        .map_err(|_| Refusal(StatusCode::BAD_REQUEST, "not a valid annotation request"))
 }
 
 /// Runs store work off the runtime: it locks a file and may wait for another process.
@@ -293,6 +293,15 @@ fn error_response(e: Error) -> Response {
         }
     };
     refusal(status, &e.to_string())
+}
+
+/// A request turned away before any store work, with the reason the page shows.
+struct Refusal(StatusCode, &'static str);
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        refusal(self.0, self.1)
+    }
 }
 
 fn refusal(status: StatusCode, message: &str) -> Response {
