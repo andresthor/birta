@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/hugvit/birta/compare/birta-core-v0.3.7...birta-core-v0.4.0) - 2026-12-05
+
+### Added
+
+- *(core)* highlight with bat's syntax set, in code blocks and code views
+- show text files as a GitHub-style code view
+
+### Fixed
+
+- match cached highlighters by theme content and test the new claims
+- [**breaking**] follow text files per tab and bound what one file can cost
+
 ## [0.3.7](https://github.com/hugvit/birta/compare/birta-core-v0.3.6...birta-core-v0.3.7) - 2026-11-27
 
 ### Fixed
