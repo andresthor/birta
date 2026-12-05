@@ -20,6 +20,8 @@ use clap::Parser;
   birta --diff docs                      Uncommitted changes in a folder
   birta --diff HEAD~1:docs docs          What the last commit changed in a folder
   birta --list-themes                    Show available themes
+  birta --annotations notes.md --json    Annotations left on notes.md, as JSON
+  birta --annotations notes.md --clear=3 Remove annotation #3
   cat notes.md | birta -                 Preview from stdin
 
 \x1b[1;4mConfig:\x1b[0m
@@ -47,6 +49,34 @@ struct Cli {
     /// Diff layout; auto is side by side when the window is wide enough [default: auto]
     #[arg(long, value_enum, help_heading = "Diff")]
     diff_layout: Option<DiffLayout>,
+
+    // -- Annotations ----------------------------------------------------------
+    /// List the annotations on FILE, or with no FILE every annotated file, and exit.
+    /// Annotations are kept in birta's state directory, never beside the file
+    #[arg(
+        long,
+        num_args = 0..=1,
+        value_name = "FILE",
+        conflicts_with_all = ["diff", "static_mode", "list_themes"],
+        help_heading = "Annotations"
+    )]
+    annotations: Option<Option<PathBuf>>,
+
+    /// Print --annotations as JSON (documented in docs/annotations.md)
+    #[arg(long, requires = "annotations", help_heading = "Annotations")]
+    json: bool,
+
+    /// With --annotations FILE, remove all its annotations, or with =IDS only those
+    /// (--clear=3,4)
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        value_name = "IDS",
+        requires = "annotations",
+        help_heading = "Annotations"
+    )]
+    clear: Option<Option<String>>,
 
     // -- Server ---------------------------------------------------------------
     /// Port to serve on [default: auto-assign]
@@ -181,6 +211,25 @@ impl From<DiffLayout> for birta_core::diff::Layout {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    // Before anything else, so a listing writes nothing outside the state directory
+    if let Some(annotated) = &cli.annotations {
+        let file = annotated.as_deref().or(cli.file.as_deref());
+        let clear = cli
+            .clear
+            .as_ref()
+            .map(|ids| birta::annotations::cli::Clear::parse(ids.as_deref()))
+            .transpose()?;
+        let store = birta::annotations::Store::open_default()?;
+        return birta::annotations::cli::run(
+            &store,
+            file,
+            cli.json,
+            clear,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        );
+    }
 
     // Auto-install bundled themes to ~/.local/share/birta/themes/ on first run
     birta::theme::ensure_bundled_themes();

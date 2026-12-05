@@ -1,6 +1,6 @@
 # Usage
 
-Run `birta --help` for the full flag reference. Diffs have their own page: [diff.md](diff.md). What birta serves and refuses is in [security.md](security.md).
+Run `birta --help` for the full flag reference. Diffs have their own page: [diff.md](diff.md), and so do annotations: [annotations.md](annotations.md). What birta serves and refuses is in [security.md](security.md).
 
 ## Viewing
 
