@@ -97,6 +97,10 @@ const DROPPED_ATTRIBUTES: [&str; 6] = [
     "interestfor",
 ];
 
+/// Attributes that make a note's element act as one of the page's: focus taken at load, which
+/// the page's keys would then type into, and the line a task checkbox writes to.
+const PAGE_ROLE_ATTRIBUTES: [&str; 2] = ["autofocus", "data-sourcepos"];
+
 /// Attributes naming an element by its id, or by its name for `name`.
 const ID_ATTRIBUTES: [&str; 5] = ["id", "name", "form", "list", "anchor"];
 
@@ -439,11 +443,43 @@ fn write_tag(out: &mut String, raw: &str, tag: &Tag) {
 /// The part of `raw` to replace for `attribute`, and what with, or `None` to keep it as it is.
 fn rewrite(raw: &str, tag: &str, attribute: &Attribute) -> Option<(Range<usize>, String)> {
     let name = attribute.name.as_str();
-    if DROPPED_ATTRIBUTES.contains(&name) {
-        return Some((attribute.span.clone(), String::new()));
+    let dropped = Some((attribute.span.clone(), String::new()));
+    if DROPPED_ATTRIBUTES.contains(&name) || PAGE_ROLE_ATTRIBUTES.contains(&name) {
+        return dropped;
+    }
+    // The page enables and wires up every disabled checkbox as a task toggle
+    if tag == "input" && name == "disabled" {
+        return dropped;
+    }
+    // Only the page's own controls come before it in tab order
+    if name == "tabindex" {
+        let value = attribute.value.clone().map_or("", |v| &raw[v]);
+        return value
+            .trim()
+            .parse::<i64>()
+            .map_or(true, |n| n > 0)
+            .then_some((attribute.span.clone(), String::new()));
     }
     let range = attribute.value.clone().filter(|v| !v.is_empty())?;
     let value = &raw[range.clone()];
+    // A window the link opens must not be able to navigate this one
+    if name == "rel" {
+        if value.contains('&') {
+            return dropped;
+        }
+        let tokens: Vec<&str> = value
+            .split(|c: char| c.is_ascii() && is_space(c as u8))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !tokens.iter().any(|t| t.eq_ignore_ascii_case("opener")) {
+            return None;
+        }
+        let kept: Vec<&str> = tokens
+            .into_iter()
+            .filter(|t| !t.eq_ignore_ascii_case("opener"))
+            .collect();
+        return Some((range, kept.join(" ")));
+    }
     let prefixed_at = |at: usize| Some((range.start + at..range.start + at, ID_PREFIX.to_string()));
     if ID_ATTRIBUTES.contains(&name) {
         return prefixed_at(0);
@@ -538,6 +574,30 @@ mod tests {
                 r#"<button commandfor="edit-dialog" command="show-modal" interestfor='x'>x</button>"#
             ),
             "<button   >x</button>"
+        );
+    }
+
+    #[test]
+    fn a_note_element_takes_no_role_of_the_pages() {
+        assert_eq!(
+            attrs(
+                r#"<li data-sourcepos="4:1-4:20"><input type="checkbox" disabled autofocus></li>"#
+            ),
+            r#"<li ><input type="checkbox"  ></li>"#
+        );
+        // `disabled` stays where the page doesn't look for it
+        assert_eq!(attrs("<button disabled>"), "<button disabled>");
+        assert_eq!(
+            attrs(
+                r#"<a tabindex="1">a</a><a tabindex=" 0">b</a><a tabindex=-1>c</a><a tabindex=x>d</a>"#
+            ),
+            r#"<a >a</a><a tabindex=" 0">b</a><a tabindex=-1>c</a><a >d</a>"#
+        );
+        assert_eq!(
+            attrs(
+                r#"<a rel="noreferrer OPENER" target=_blank><a rel=opener><a rel="&#111;pener"><a rel=nofollow>"#
+            ),
+            r#"<a rel="noreferrer" target=_blank><a rel=><a ><a rel=nofollow>"#
         );
     }
 

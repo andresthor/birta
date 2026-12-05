@@ -41,7 +41,10 @@ const INVOKERS =
   '<button id="modal" commandfor="edit-dialog" command="show-modal">dialog</button>\n\n' +
   '<svg width="10" height="10"><set href=" #icon-sun" attributeName="width" to="300"/>' +
   '<set href="&#35;icon-moon" attributeName="width" to="300"/></svg>\n\n' +
-  "## Edit dialog title\n";
+  "## Edit dialog title\n\n" +
+  "```\n- [ ] in a fence\n```\n\n" +
+  '<ul><li data-sourcepos="12:1-12:16"><input id="forged" type="checkbox" disabled></li></ul>\n\n' +
+  '- [ ] a task <input id="inner" type="checkbox" disabled>\n';
 
 const ANCHORS =
   "# Anchors\n\n[To status](#status) [To named](#named)\n\n" +
@@ -300,6 +303,12 @@ test("a note can't open a popover or reach the page's controls by id", async ({ 
     await label.click();
   }
   await page.locator("#content #user-content-modal").click();
+  // A note's own checkbox is no task toggle
+  for (const id of ["forged", "inner"]) {
+    await page.locator(`#content #user-content-${id}`).click();
+  }
+  await page.waitForTimeout(500);
+  expect(fs.readFileSync(path.join(dir, "invokers.md"), "utf8")).toBe(INVOKERS);
   // An SVG animation can't reach the page's icons
   for (const icon of ["#icon-sun", "#icon-moon"]) {
     expect(await page.locator(`body > header ${icon}`).evaluate((svg: SVGSVGElement) => svg.width.animVal.value)).toBe(16);
