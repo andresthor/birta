@@ -133,7 +133,7 @@ test("a CRLF file with a byte order mark keeps both through a save", async ({ pa
 
 test("one byte order mark or two survive a save", async ({ page }) => {
   // Written here, as formatters and git can strip a BOM from a checked-in file
-  for (const [name, boms] of [["one-bom.md", "﻿"], ["two-boms.md", "﻿﻿"]]) {
+  for (const [name, boms] of [["one-bom.md", "\uFEFF"], ["two-boms.md", "\uFEFF\uFEFF"]]) {
     const bom = path.join(dir, name);
     fs.writeFileSync(bom, boms + "# BOM\n");
     const { text } = await edit(page, name);
