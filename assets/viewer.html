@@ -1395,6 +1395,8 @@
       // Capture phase, so the same press doesn't also leave reading mode
       document.addEventListener('keydown', function(e) {
         if (e.key !== 'Escape' || e.isComposing) return;
+        // The editor owns Esc while it is open
+        if (editor && editor.isOpen()) return;
         if (!form.hidden || !toolbar.hidden) hideOverlays();
         else if (activeId !== null) deselect();
         else return;

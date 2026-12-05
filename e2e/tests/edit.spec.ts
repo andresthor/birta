@@ -418,6 +418,27 @@ test("annotation controls hide while the editor is open", async ({ page }) => {
   await expect(page.locator("#annotate-toolbar")).toBeHidden();
   await page.locator("#edit-cancel").click();
   await expect(page.locator("#annotations-btn")).toBeVisible();
+
+  // Esc reaches the editor even with an annotation selected behind it
+  await page.evaluate(() =>
+    fetch("/api/annotations/notes.md").then((r) => r.json()).then((d) =>
+      fetch("/api/annotations/notes.md", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "comment", comment: "c", lines: { start: 1, end: 1 }, quote: "Notes", rev: d.rev }),
+      })
+    )
+  );
+  await expect(page.locator("#annotations-count")).toHaveText("1");
+  await page.locator("#annotations-btn").click();
+  await page.locator(".annotation-item").click();
+  await expect(page.locator(".annotation-item.active")).toHaveCount(1);
+  // The side list covers the button at this width
+  await page.keyboard.press("e");
+  const editText = page.locator("main > #edit-view #edit-text");
+  await expect(editText).toBeVisible();
+  await editText.press("Escape");
+  await expect(editText).toBeHidden();
 });
 
 test("a link to a heading still scrolls there on load", async ({ page }) => {
