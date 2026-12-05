@@ -295,8 +295,9 @@ impl Store {
             (None, "", "", "")
         } else {
             let r = located.range;
-            let before = floor_boundary(source, r.start.saturating_sub(CONTEXT_BYTES));
-            let after = ceil_boundary(source, (r.end + CONTEXT_BYTES).min(source.len()));
+            // Rounded inward, so the context never passes CONTEXT_BYTES
+            let before = ceil_boundary(source, r.start.saturating_sub(CONTEXT_BYTES));
+            let after = floor_boundary(source, (r.end + CONTEXT_BYTES).min(source.len()));
             let span = Span {
                 start: r.start,
                 end: r.end,

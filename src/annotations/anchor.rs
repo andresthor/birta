@@ -61,9 +61,10 @@ pub fn reanchor(annotation: &Annotation, source: Option<&str>, rev: Option<&str>
     }
     let hint = annotation.lines.map_or(1, |l| l.start);
     let with_context = format!("{}{quote}{}", annotation.prefix, annotation.suffix);
-    let found = nearest(source, &starts, &with_context, hint)
-        .map(|start| start + annotation.prefix.len())
-        .or_else(|| nearest(source, &starts, quote, hint));
+    let skip = annotation.prefix.len();
+    let found = nearest(source, &starts, &with_context, skip, hint)
+        .map(|start| start + skip)
+        .or_else(|| nearest(source, &starts, quote, 0, hint));
     match found {
         Some(start) => {
             let range = Span {
@@ -81,12 +82,19 @@ pub fn reanchor(annotation: &Annotation, source: Option<&str>, rev: Option<&str>
     }
 }
 
-/// The start of the match of `needle` whose line is nearest `hint`, unless two are equally near.
-fn nearest(source: &str, starts: &[usize], needle: &str, hint: usize) -> Option<usize> {
+/// The start of the match of `needle` whose line `skip` bytes in is nearest `hint`, unless two
+/// are equally near.
+fn nearest(
+    source: &str,
+    starts: &[usize],
+    needle: &str,
+    skip: usize,
+    hint: usize,
+) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None;
     let mut tied = false;
     for start in find_all(source, needle) {
-        let distance = line_of(starts, start).abs_diff(hint);
+        let distance = line_of(starts, start + skip).abs_diff(hint);
         match best {
             Some((d, _)) if distance > d => {}
             Some((d, _)) if distance == d => tied = true,

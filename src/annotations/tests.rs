@@ -83,6 +83,11 @@ fn context_is_cut_to_32_bytes_on_char_boundaries() {
     let a = add(&store, &path, &source, 1..=1, "target").unwrap();
     assert_eq!(a.prefix, "é".repeat(16));
     assert_eq!(a.suffix, "ü".repeat(16));
+    // Odd offsets round inward
+    let source = format!("{}target{}\n", "é".repeat(40), "ü".repeat(40)).replacen('é', "e", 1);
+    let source = format!("x{source}");
+    let a = add(&store, &path, &source, 1..=1, "target").unwrap();
+    assert!(a.prefix.len() <= CONTEXT_BYTES && a.suffix.len() <= CONTEXT_BYTES);
 }
 
 #[test]
@@ -601,4 +606,14 @@ fn prune_removes_temp_files_left_by_a_failed_write() {
     store.prune().unwrap();
     assert!(!temp.exists());
     assert!(other.exists());
+}
+
+#[test]
+fn reanchor_by_context_measures_from_the_quote_line() {
+    let (_tmp, store, path) = setup();
+    let block = "a\nb\nc\nd\nkey fox\n";
+    let a = add(&store, &path, block, 5..=5, "fox").unwrap();
+    // Quotes on lines 5 and 10; the second copy's prefix starts on line 6, nearer the hint (5)
+    let edited = format!("{block}{block}");
+    assert_eq!(at(&edited, &a).lines, Some(Span { start: 5, end: 5 }));
 }
