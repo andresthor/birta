@@ -15,7 +15,7 @@ let dir: string;
 let file: string;
 
 async function serve(port: number, args: string[]) {
-  const proc = spawn("cargo", ["run", "--", "--no-open", "--light", "--port", String(port), ...args], {
+  const proc = spawn("cargo", ["run", "--", "--no-open", "--keep-alive", "--light", "--port", String(port), ...args], {
     cwd,
     stdio: "pipe",
     env: birtaEnv(),
@@ -129,6 +129,21 @@ test("a CRLF file with a byte order mark keeps both through a save", async ({ pa
   await text.pressSequentially("Two.\n");
   await text.press("ControlOrMeta+s");
   await expect.poll(() => fs.readFileSync(crlf, "utf8")).toBe("\uFEFF# CRLF\r\n\r\nOne.\r\nTwo.\r\n");
+});
+
+test("one byte order mark or two survive a save", async ({ page }) => {
+  // Written here, as formatters and git can strip a BOM from a checked-in file
+  for (const [name, boms] of [["one-bom.md", "\uFEFF"], ["two-boms.md", "\uFEFF\uFEFF"]]) {
+    const bom = path.join(dir, name);
+    fs.writeFileSync(bom, boms + "# BOM\n");
+    const { text } = await edit(page, name);
+    await toEnd(text);
+    await text.pressSequentially("More.\n");
+    await text.press("ControlOrMeta+s");
+    await expect.poll(() => fs.readFileSync(bom).toString("hex")).toBe(
+      Buffer.from(boms + "# BOM\nMore.\n", "utf8").toString("hex")
+    );
+  }
 });
 
 test("Esc asks before discarding changes, and closes at once when there are none", async ({ page }) => {

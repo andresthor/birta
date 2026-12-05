@@ -1,0 +1,231 @@
+import { test, expect, Page } from "@playwright/test";
+import { spawn, execFileSync, ChildProcess } from "child_process";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { birtaEnv } from "../birta-env";
+
+// A note can carry any id, through a heading or raw HTML, and any raw HTML GFM allows.
+// None of it may stand in for the page's own elements or act on the page.
+
+const LIVE = 3495;
+const READ_ONLY = 3496;
+const cwd = path.resolve(__dirname, "..");
+
+const procs: ChildProcess[] = [];
+let dir: string;
+// Every id the page's own elements carry, read from a page with all its controls
+let chromeIds: string[] = [];
+
+const REFRESH =
+  "# Refresh\n\n" +
+  '<meta http-equiv="refresh" content="1;url=/health">\n\n' +
+  'Inline <META HTTP-EQUIV=refresh content="1;url=/health"> too.\n\n' +
+  '<link rel="stylesheet" href="data:text/css,body{display:none}">\n\n' +
+  '<base href="https://example.com/">\n\n' +
+  "<style>body { display: none }</style>\n\n" +
+  "<div>\n<style/x>body { display: none }</style>\n</div>\n\n" +
+  "<title>Retitled</title>\n\n" +
+  "[A link](notes.md)\n";
+
+async function serve(port: number, args: string[]) {
+  const proc = spawn("cargo", ["run", "--", "--no-open", "--keep-alive", "--light", "--port", String(port), ...args], {
+    cwd,
+    stdio: "pipe",
+    env: birtaEnv(),
+  });
+  procs.push(proc);
+  for (let i = 0; i < 240; i++) {
+    try {
+      if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) return;
+    } catch {
+      // not ready yet
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error("birta did not start");
+}
+
+/** A heading and a raw HTML element for each id, both of which the note keeps. */
+function clashNote(ids: string[]): string {
+  const headings = ids.map((id) => `## ${id.replace(/-/g, " ")}\n`).join("\n");
+  // The view toggle's copy holds a button shaped like the page's own view buttons
+  const inner = (id: string) => (id === "view-toggle" ? '<button class="view-btn" data-view="raw"></button>' : "");
+  const raw = ids.map((id) => `<span id="${id}">${id}${inner(id)}</span>`).join("\n");
+  return `# Clash\n\nSome text to select.\n\n${headings}\n<div>\n${raw}\n</div>\n`;
+}
+
+test.beforeAll(async () => {
+  dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "birta-chrome-")));
+  fs.writeFileSync(path.join(dir, "notes.md"), "# Notes\n\nPlain.\n");
+  fs.writeFileSync(path.join(dir, "refresh.md"), REFRESH);
+  await serve(LIVE, ["--annotate", path.join(dir, "notes.md")]);
+
+  const browser = (await import("@playwright/test")).chromium;
+  const b = await browser.launch();
+  const page = await b.newPage();
+  await page.goto(`http://127.0.0.1:${LIVE}/view/notes.md`);
+  chromeIds = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("[id]"))
+      // Source lines (L1, L2, ...) are numbered per file, not fixed controls
+      .filter((el) => !document.getElementById("content")!.contains(el) && el.id !== "content" && !/^L\d+$/.test(el.id))
+      .map((el) => el.id)
+  );
+  await b.close();
+  fs.writeFileSync(path.join(dir, "clash.md"), clashNote(chromeIds));
+  await serve(READ_ONLY, ["--read-only", path.join(dir, "notes.md")]);
+});
+
+test.beforeEach(() => {
+  fs.writeFileSync(path.join(dir, "clash.md"), clashNote(chromeIds));
+});
+
+test.afterAll(() => {
+  for (const proc of procs) proc.kill("SIGTERM");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function catchErrors(page: Page): string[] {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  return errors;
+}
+
+/** Ids whose note copies were moved, removed, restyled, hidden or written to by the page. */
+async function touchedNoteIds(page: Page, ids: string[]): Promise<string[]> {
+  return page.evaluate((ids) => {
+    const content = document.getElementById("content")!;
+    return ids.filter((id) => {
+      const copies = Array.from(content.querySelectorAll(`[id="${id}"]`));
+      const span = copies.find((el) => el.tagName === "SPAN");
+      return (
+        copies.length !== 2 ||
+        !span ||
+        span.textContent !== id ||
+        copies.some((el) => el.hasAttribute("style") || el.hasAttribute("hidden") || el.className.includes("visible"))
+      );
+    });
+  }, ids);
+}
+
+test("the page found every one of its controls", () => {
+  for (const id of ["status", "source-view", "edit-view", "edit-dialog", "reading-progress", "annotate-toolbar", "annotations-panel"]) {
+    expect(chromeIds).toContain(id);
+  }
+});
+
+test("a live note reusing the page's ids leaves its controls working", async ({ page }) => {
+  const errors = catchErrors(page);
+  await page.goto(`http://127.0.0.1:${LIVE}/view/clash.md`);
+  await expect(page.locator("#content h1")).toHaveText("Clash");
+  expect(await touchedNoteIds(page, chromeIds)).toEqual([]);
+
+  // Reading mode shows its own progress bar
+  await page.locator("body > header #reading-toggle").click();
+  await expect(page.locator("body")).toHaveClass(/reading-mode/);
+  await expect(page.locator("body > #reading-progress")).toHaveCSS("display", "block");
+  await page.keyboard.press("Escape");
+  await expect(page.locator("body")).not.toHaveClass(/reading-mode/);
+
+  // Selecting text shows the annotation toolbar
+  await page.evaluate(() => {
+    const p = Array.from(document.querySelectorAll("#content p")).find((el) => el.textContent!.includes("Some text"))!;
+    const range = document.createRange();
+    range.selectNodeContents(p.firstChild!);
+    getSelection()!.removeAllRanges();
+    getSelection()!.addRange(range);
+  });
+  await expect(page.locator("body > #annotate-toolbar")).toBeVisible();
+  await page.evaluate(() => getSelection()!.removeAllRanges());
+  await expect(page.locator("body > #annotate-toolbar")).toBeHidden();
+
+  // A note's button with the view toggle's class is not one of its buttons
+  const noteButton = page.locator("#content #view-toggle .view-btn");
+  await noteButton.dispatchEvent("click");
+  await expect(page.locator("main > #source-view")).toBeHidden();
+
+  // The editor opens on the file's text and reports a save in the page's own status
+  await page.locator('main > .file-header #view-toggle [data-view="raw"]').click();
+  await expect(page.locator("main > #source-view")).toBeVisible();
+  await page.keyboard.press("e");
+  const text = page.locator("main > #edit-view #edit-text");
+  await expect(text).toHaveValue(clashNote(chromeIds));
+  await text.press("End");
+  await text.pressSequentially(" Typed.");
+  await text.press("ControlOrMeta+s");
+  await expect(page.locator("body > #status")).toHaveText("Saved");
+  await page.keyboard.press("Escape");
+  await expect(text).toBeHidden();
+  await expect(noteButton).not.toHaveClass(/active/);
+
+  expect(await touchedNoteIds(page, chromeIds)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("a page without editor or annotations removes only its own controls", async ({ page }) => {
+  const errors = catchErrors(page);
+  await page.goto(`http://127.0.0.1:${READ_ONLY}/view/clash.md`);
+  await expect(page.locator("#content h1")).toHaveText("Clash");
+  expect(await touchedNoteIds(page, chromeIds)).toEqual([]);
+  const left = await page.evaluate(() =>
+    ["edit-view", "edit-dialog", "annotations-panel", "annotate-toolbar"].filter(
+      (id) => document.querySelectorAll(`body > [id="${id}"], main > [id="${id}"]`).length > 0
+    )
+  );
+  expect(left).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+function exportStatic(name: string): string {
+  const out = path.join(dir, `out-${name}`);
+  execFileSync("cargo", ["run", "-q", "--", "--static", "--light", "--no-open", "--out", out, path.join(dir, name)], {
+    cwd,
+    stdio: "pipe",
+    env: birtaEnv(),
+  });
+  const page = name.replace(/\.md$/, ".html");
+  expect(fs.existsSync(path.join(out, page))).toBe(true);
+  return "file://" + path.join(out, page);
+}
+
+test("a static note reusing the page's ids leaves its controls working", async ({ page }) => {
+  const url = exportStatic("clash.md");
+  const errors = catchErrors(page);
+  await page.goto(url);
+  await expect(page.locator("#content h1")).toHaveText("Clash");
+  const ids = chromeIds.filter((id) => !id.startsWith("edit-") && !id.startsWith("annotat"));
+  expect(await touchedNoteIds(page, ids)).toEqual([]);
+
+  await page.locator("body > header #reading-toggle").click();
+  await expect(page.locator("body > #reading-progress")).toHaveCSS("display", "block");
+  await page.keyboard.press("Escape");
+  await page.locator('main > .file-header #view-toggle [data-view="raw"]').click();
+  await expect(page.locator("main > #source-view")).toBeVisible();
+
+  expect(await touchedNoteIds(page, ids)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+async function expectInert(page: Page, url: string) {
+  await page.goto(url);
+  await expect(page.locator("#content h1")).toHaveText("Refresh");
+  await page.waitForTimeout(2500);
+  expect(page.url()).toBe(url);
+  await expect(page.locator("#content")).toBeVisible();
+  expect(await page.title()).not.toBe("Retitled");
+  const tags = await page.evaluate(() => document.querySelectorAll("#content :is(meta, link, base, style, title)").length);
+  expect(tags).toBe(0);
+  // GFM's disallowed tags show as text, as on GitHub
+  await expect(page.locator("#content")).toContainText("<style>body { display: none }</style>");
+  // No base URL: a relative link still points beside the note
+  const href = await page.locator("#content a", { hasText: "A link" }).evaluate((a: HTMLAnchorElement) => a.href);
+  expect(href).not.toContain("example.com");
+}
+
+test("a live note's page tags don't refresh, restyle or rebase the page", async ({ page }) => {
+  await expectInert(page, `http://127.0.0.1:${LIVE}/view/refresh.md`);
+});
+
+test("a static note's page tags don't refresh, restyle or rebase the page", async ({ page }) => {
+  await expectInert(page, exportStatic("refresh.md"));
+});

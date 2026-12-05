@@ -252,8 +252,9 @@ test("served content can't post annotations", async ({ page }) => {
   cli("--annotations", hostile, "--clear");
 
   await page.goto(`${BASE}/view/hostile.md`);
-  // The renderer keeps the script; the page's policy is what stops it
-  await expect(page.locator("#content script")).toHaveCount(1);
+  // The renderer shows the script as text but keeps the handler; the page's policy is what stops it
+  await expect(page.locator("#content script")).toHaveCount(0);
+  await expect(page.locator("#content img[onerror]")).toHaveCount(1);
   await page.goto(`${BASE}/local/hostile.svg`);
 
   // A page on another origin, which only a preflight-free request could reach
