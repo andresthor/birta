@@ -21,6 +21,7 @@ use crate::diff_input::{DiffInput, DiffSpec, labels_and_title, mixed_kinds};
 use crate::diff_tree::{FolderDiff, Job, SyntaxId};
 use crate::render::{Features, Loaded, Style};
 use crate::theme::{ResolvedTheme, ThemeRegistry, Variant};
+use crate::write::{WriteError, toggle_task, write_source};
 use crate::{render, safety, template, watcher};
 
 /// A content update broadcast from the watcher or theme change.
@@ -30,8 +31,11 @@ pub(crate) struct ContentUpdate {
     pub(crate) rendered_html: String,
     pub(crate) source_html: String,
     pub(crate) file_stats: String,
+    /// The revision rendered; empty for a diff.
+    pub(crate) rev: String,
 }
 
+const REV_HEADER: &str = "x-birta-rev";
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
 const FAVICON: &[u8] = include_bytes!("../assets/favicon.png");
 
@@ -253,6 +257,8 @@ pub(crate) struct AppState {
     pub(crate) current_source_html: RwLock<String>,
     /// Formatted file stats string (e.g. "215 lines (154 loc) · 5.25 KB") for the raw-mode header.
     pub(crate) current_file_stats: RwLock<String>,
+    /// The revision of the initial file as last rendered, for a new tab's greeting.
+    pub(crate) current_rev: RwLock<String>,
     /// Sends content updates from the watcher.
     pub(crate) tx: broadcast::Sender<ContentUpdate>,
     /// Sends ready-to-send JSON strings (theme_update messages).
@@ -351,6 +357,7 @@ pub async fn run_stdin(markdown: &str, opts: ServerOptions) -> anyhow::Result<()
         current_html: RwLock::new(content_html),
         current_source_html: RwLock::new(source_html),
         current_file_stats: RwLock::new(file_stats),
+        current_rev: RwLock::new(String::new()),
         tx,
         theme_tx,
         scroll_tx,
@@ -413,7 +420,8 @@ pub async fn start(
             render::LINE_LIMIT
         ),
     };
-    let (content_html, source_html, file_stats) = (initial.html, initial.source, initial.stats);
+    let (content_html, source_html, file_stats, rev) =
+        (initial.html, initial.source, initial.stats, initial.rev);
 
     let filename = file
         .file_name()
@@ -444,6 +452,7 @@ pub async fn start(
         current_html: RwLock::new(content_html),
         current_source_html: RwLock::new(source_html),
         current_file_stats: RwLock::new(file_stats),
+        current_rev: RwLock::new(rev),
         tx: tx.clone(),
         theme_tx,
         scroll_tx,
@@ -471,9 +480,12 @@ pub async fn start(
     tokio::spawn(async move {
         while let Ok(update) = rx.recv().await {
             if state_for_task.initial_relpath.as_deref() == Some(&update.relpath) {
-                *state_for_task.current_html.write().await = update.rendered_html;
+                // Held while the rest is written, so a greeting pairs a page with its own rev
+                let mut html = state_for_task.current_html.write().await;
+                *html = update.rendered_html;
                 *state_for_task.current_source_html.write().await = update.source_html;
                 *state_for_task.current_file_stats.write().await = update.file_stats;
+                *state_for_task.current_rev.write().await = update.rev;
             }
         }
     });
@@ -564,6 +576,7 @@ fn diff_state(
         current_html: RwLock::new(content_html),
         current_source_html: RwLock::new(String::new()),
         current_file_stats: RwLock::new(String::new()),
+        current_rev: RwLock::new(String::new()),
         tx: tx.clone(),
         theme_tx,
         scroll_tx,
@@ -615,6 +628,7 @@ fn publish_to(state: &Arc<AppState>) -> impl Fn(String) + Send + 'static {
             rendered_html: html,
             source_html: String::new(),
             file_stats: String::new(),
+            rev: String::new(),
         });
     }
 }
@@ -879,6 +893,7 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
         read_only: state.read_only,
         keybindings_json: &state.keybindings_json,
         current_path: None,
+        rev: "",
         diff: state.diff.as_ref().map(DiffSource::page_kind),
         text: false,
         raw_url: None,
@@ -1043,6 +1058,7 @@ async fn view_handler(Path(path): Path<String>, State(state): State<Arc<AppState
         read_only: state.read_only,
         keybindings_json: &state.keybindings_json,
         current_path: Some(&path),
+        rev: &file.rev,
         diff: None,
         text: file.text,
         raw_url: file.text.then(|| download_url(&path)).as_deref(),
@@ -1075,14 +1091,20 @@ async fn render_handler(
         Ok(Loaded::Download) => return StatusCode::NOT_FOUND.into_response(),
         Err(status) => return status.into_response(),
     };
-    Html(if source { file.source } else { file.html }).into_response()
+    let mut response = Html(if source { file.source } else { file.html }).into_response();
+    // The page names this revision when it toggles a checkbox in what it just fetched
+    if let Ok(rev) = header::HeaderValue::from_str(&file.rev) {
+        response.headers_mut().insert(REV_HEADER, rev);
+    }
+    response
 }
 
-/// Handle incoming WebSocket JSON messages from the browser.
-async fn handle_ws_message(text: &str, state: &AppState) {
+/// Handle incoming WebSocket JSON messages from the browser, answering with
+/// a message for that tab alone when there is one.
+async fn handle_ws_message(text: &str, state: &Arc<AppState>) -> Option<String> {
     let msg: serde_json::Value = match serde_json::from_str(text) {
         Ok(v) => v,
-        Err(_) => return,
+        Err(_) => return None,
     };
 
     match msg.get("type").and_then(|t| t.as_str()) {
@@ -1093,9 +1115,8 @@ async fn handle_ws_message(text: &str, state: &AppState) {
                 .and_then(|c| c.as_bool())
                 .unwrap_or(false);
             let relpath = msg.get("path").and_then(|p| p.as_str()).unwrap_or("");
-            if let Err(e) = toggle_checkbox(state, line, checked, relpath) {
-                eprintln!("birta: checkbox toggle failed: {e}");
-            }
+            let rev = msg.get("rev").and_then(|r| r.as_str()).unwrap_or("");
+            return handle_checkbox(state, line, checked, relpath, rev).await;
         }
         Some("theme_change") => {
             if let Some(theme_name) = msg.get("theme").and_then(|t| t.as_str()) {
@@ -1111,6 +1132,56 @@ async fn handle_ws_message(text: &str, state: &AppState) {
         }
         _ => {}
     }
+    None
+}
+
+/// Toggles a checkbox, then answers the tab with the file as it now is: the
+/// new revision after a write, or what changed under a stale page.
+async fn handle_checkbox(
+    state: &Arc<AppState>,
+    line: usize,
+    checked: bool,
+    relpath: &str,
+    rev: &str,
+) -> Option<String> {
+    let path = match checkbox_target(state, relpath) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("birta: checkbox toggle failed: {e}");
+            return None;
+        }
+    };
+    let (root, target, rev) = (state.base_dir.clone(), path.clone(), rev.to_string());
+    let written = tokio::task::spawn_blocking(move || {
+        write_source(&root, &target, &rev, |text| {
+            toggle_task(text, line, checked)
+        })
+    })
+    .await;
+    match written {
+        Ok(Ok(_)) => {}
+        Ok(Err(WriteError::Changed { .. })) => {
+            eprintln!("birta: checkbox not toggled: the file changed since the page showed it");
+        }
+        Ok(Err(e)) => eprintln!("birta: checkbox toggle failed: {e}"),
+        Err(e) => eprintln!("birta: checkbox toggle failed: {e}"),
+    }
+    let relpath = match relpath {
+        "" => state.initial_relpath.clone().unwrap_or_default(),
+        relpath => relpath.to_string(),
+    };
+    let Ok(Loaded::Page(page)) = load_file(state, path, &relpath, render::Parts::Both).await else {
+        return None;
+    };
+    let msg = serde_json::json!({
+        "type": "content",
+        "html": page.html,
+        "source": page.source,
+        "file_stats": page.stats,
+        "path": relpath,
+        "rev": page.rev,
+    });
+    Some(msg.to_string())
 }
 
 /// Re-render and broadcast a theme update to all clients.
@@ -1124,12 +1195,12 @@ async fn broadcast_theme_update(state: &AppState) {
         Some(DiffSource::Folders(folder)) => Some(folder),
         _ => None,
     };
-    let (html, source) = if let Some(folder) = folder {
+    let (html, source, rev) = if let Some(folder) = folder {
         // The worker re-renders off the runtime and publishes the result as content
-        (folder.page(), String::new())
+        (folder.page(), String::new(), String::new())
     } else if let Some(diff) = &state.diff {
         match diff.render(active.syntax.as_ref()) {
-            Ok(html) => (html, String::new()),
+            Ok(html) => (html, String::new(), String::new()),
             Err(e) => {
                 eprintln!("birta: {e:#}");
                 return;
@@ -1151,7 +1222,7 @@ async fn broadcast_theme_update(state: &AppState) {
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e)));
         match loaded {
-            Ok(Loaded::Page(page)) => (page.html, page.source),
+            Ok(Loaded::Page(page)) => (page.html, page.source, page.rev),
             Ok(Loaded::Download) => {
                 eprintln!("birta: the file can no longer be shown; keeping the last version");
                 return;
@@ -1165,7 +1236,7 @@ async fn broadcast_theme_update(state: &AppState) {
         // stdin mode — use current HTML since we can't re-render
         let html = state.current_html.read().await.clone();
         let source = state.current_source_html.read().await.clone();
-        (html, source)
+        (html, source, String::new())
     };
 
     let (css_vars, theme_attr) = if theme.is_github() {
@@ -1182,6 +1253,7 @@ async fn broadcast_theme_update(state: &AppState) {
         "html": html,
         "source": source,
         "path": state.initial_relpath.as_deref().unwrap_or(""),
+        "rev": rev,
         "theme_name": theme.name,
         "theme_attr": theme_attr,
         "variants": theme.variant_names(),
@@ -1196,9 +1268,12 @@ async fn broadcast_theme_update(state: &AppState) {
         return;
     }
 
-    // Update stored content
-    *state.current_html.write().await = html;
+    // Update stored content, holding the page while its revision is written
+    let mut stored = state.current_html.write().await;
+    *stored = html;
     *state.current_source_html.write().await = source;
+    *state.current_rev.write().await = rev;
+    drop(stored);
 
     let _ = state.theme_tx.send(msg.to_string());
 }
@@ -1223,13 +1298,9 @@ async fn handle_variant_change(state: &AppState, variant: Variant) {
     }
 }
 
-/// Toggle a checkbox in a source file at the given line.
-fn toggle_checkbox(
-    state: &AppState,
-    line: usize,
-    checked: bool,
-    relpath: &str,
-) -> anyhow::Result<()> {
+/// The served markdown file a checkbox toggle may write, under every rule
+/// that keeps writes to the files birta serves.
+fn checkbox_target(state: &AppState, relpath: &str) -> anyhow::Result<PathBuf> {
     if state.read_only {
         anyhow::bail!("serving read-only");
     }
@@ -1253,35 +1324,7 @@ fn toggle_checkbox(
             .clone()
             .ok_or_else(|| anyhow::anyhow!("no source file (stdin mode)"))?
     };
-    let path = &path;
-
-    let content = std::fs::read_to_string(path)?;
-    let mut lines: Vec<&str> = content.lines().collect();
-
-    if line == 0 || line > lines.len() {
-        anyhow::bail!("line {line} out of range");
-    }
-
-    let target = lines[line - 1];
-    let new_line = if checked {
-        target.replacen("[ ]", "[x]", 1)
-    } else {
-        target.replacen("[x]", "[ ]", 1)
-    };
-
-    if new_line == target {
-        return Ok(());
-    }
-
-    lines[line - 1] = &new_line;
-
-    let mut output = lines.join("\n");
-    if content.ends_with('\n') {
-        output.push('\n');
-    }
-
-    std::fs::write(path, output)?;
-    Ok(())
+    Ok(path)
 }
 
 async fn local_file_handler(
@@ -1329,15 +1372,20 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     let mut watching: Option<PathBuf> = None;
 
     // Send initial content as JSON
-    let current = state.current_html.read().await.clone();
+    // Held while the rest is read, so the page and its revision come from one version
+    let html = state.current_html.read().await;
+    let current = html.clone();
     let current_source = state.current_source_html.read().await.clone();
     let current_file_stats = state.current_file_stats.read().await.clone();
+    let current_rev = state.current_rev.read().await.clone();
+    drop(html);
     let init_msg = serde_json::json!({
         "type": "content",
         "html": current,
         "source": current_source,
         "file_stats": current_file_stats,
         "path": state.initial_relpath.as_deref().unwrap_or(""),
+        "rev": current_rev,
     });
     if socket
         .send(Message::Text(init_msg.to_string().into()))
@@ -1373,6 +1421,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                             "source": update.source_html,
                             "file_stats": update.file_stats,
                             "path": update.relpath,
+                            "rev": update.rev,
                         });
                         if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
                             break;
@@ -1400,7 +1449,11 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                             }
                             watching = next;
                         } else {
-                            handle_ws_message(&text, &state).await;
+                            if let Some(reply) = handle_ws_message(&text, &state).await
+                                && socket.send(Message::Text(reply.into())).await.is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                     Some(Ok(_)) => {}
@@ -1491,6 +1544,7 @@ mod tests {
             current_html: RwLock::new("<p>hello</p>".to_string()),
             current_source_html: RwLock::new(String::new()),
             current_file_stats: RwLock::new(String::new()),
+            current_rev: RwLock::new(String::new()),
             tx,
             theme_tx,
             scroll_tx,
@@ -1647,18 +1701,87 @@ mod tests {
         (dir, file, state)
     }
 
-    #[test]
-    fn toggle_checkbox_writes_the_source_line() {
+    /// What a page showing revision `rev` sends to check the box on `line`, and the reply.
+    async fn check(
+        state: &Arc<AppState>,
+        line: usize,
+        relpath: &str,
+        rev: &str,
+    ) -> Option<serde_json::Value> {
+        let msg = serde_json::json!({
+            "type": "checkbox", "line": line, "checked": true, "path": relpath, "rev": rev,
+        });
+        let reply = handle_ws_message(&msg.to_string(), state).await?;
+        Some(serde_json::from_str(&reply).unwrap())
+    }
+
+    fn disk_rev(path: &StdPath) -> String {
+        crate::write::rev_of(&std::fs::read(path).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_toggle_writes_the_line_and_answers_the_new_revision() {
         let (_dir, file, state) = checklist(false);
-        toggle_checkbox(&state, 2, true, "todo.md").unwrap();
+        let reply = check(&state, 2, "todo.md", &disk_rev(&file)).await.unwrap();
         assert_eq!(
-            std::fs::read_to_string(file).unwrap(),
+            std::fs::read_to_string(&file).unwrap(),
             "- [ ] one\n- [x] two\n"
+        );
+        assert_eq!(reply["type"], "content");
+        assert_eq!(reply["path"], "todo.md");
+        assert_eq!(reply["rev"], disk_rev(&file));
+    }
+
+    #[tokio::test]
+    async fn rapid_toggles_each_land_on_the_revision_the_last_one_answered() {
+        let (_dir, file, state) = checklist(false);
+        let first = check(&state, 1, "todo.md", &disk_rev(&file)).await.unwrap();
+        let rev = first["rev"].as_str().unwrap();
+        check(&state, 2, "todo.md", rev).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "- [x] one\n- [x] two\n"
         );
     }
 
-    #[test]
-    fn checkboxes_only_toggle_in_files_birta_serves() {
+    #[tokio::test]
+    async fn a_stale_page_is_refused_and_sent_the_file_as_it_is() {
+        let (_dir, file, state) = checklist(false);
+        let stale = disk_rev(&file);
+        let now = "- [ ] added\n- [ ] one\n- [ ] two\n";
+        std::fs::write(&file, now).unwrap();
+        let reply = check(&state, 2, "todo.md", &stale).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), now);
+        assert_eq!(reply["type"], "content");
+        assert_eq!(reply["rev"], disk_rev(&file));
+        assert!(reply["html"].as_str().unwrap().contains("added"));
+    }
+
+    #[tokio::test]
+    async fn a_toggle_naming_no_revision_writes_nothing() {
+        let (_dir, file, state) = checklist(false);
+        let msg = r#"{"type":"checkbox","line":1,"checked":true,"path":"todo.md"}"#;
+        let reply = handle_ws_message(msg, &state).await;
+        assert!(reply.is_some());
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "- [ ] one\n- [ ] two\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_toggle_keeps_crlf_line_endings() {
+        let (_dir, file, state) = checklist(false);
+        std::fs::write(&file, "- [ ] one\r\n- [ ] two\r\n").unwrap();
+        check(&state, 2, "todo.md", &disk_rev(&file)).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "- [ ] one\r\n- [x] two\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkboxes_only_toggle_in_files_birta_serves() {
         let (_dir, _file, state) = checklist(false);
         let base = state.base_dir.clone();
         let list = "- [ ] one\n";
@@ -1684,7 +1807,9 @@ mod tests {
             "alias.md",
             "../todo.md",
         ] {
-            assert!(toggle_checkbox(&state, 1, true, name).is_err(), "{name}");
+            assert!(checkbox_target(&state, name).is_err(), "{name}");
+            let rev = crate::write::rev_of(list.as_bytes());
+            assert!(check(&state, 1, name, &rev).await.is_none(), "{name}");
         }
         for name in [
             ".hidden/x.md",
@@ -1749,9 +1874,12 @@ mod tests {
     #[tokio::test]
     async fn read_only_refuses_checkbox_messages() {
         let (_dir, file, state) = checklist(true);
-        let msg = r#"{"type":"checkbox","line":1,"checked":true,"path":"todo.md"}"#;
-        handle_ws_message(msg, &state).await;
-        assert!(toggle_checkbox(&state, 1, true, "").is_err());
+        assert!(
+            check(&state, 1, "todo.md", &disk_rev(&file))
+                .await
+                .is_none()
+        );
+        assert!(checkbox_target(&state, "").is_err());
         assert_eq!(
             std::fs::read_to_string(file).unwrap(),
             "- [ ] one\n- [ ] two\n"
@@ -1816,6 +1944,7 @@ mod tests {
             current_html: RwLock::new("<p>hello</p>".to_string()),
             current_source_html: RwLock::new(String::new()),
             current_file_stats: RwLock::new(String::new()),
+            current_rev: RwLock::new(String::new()),
             tx,
             theme_tx,
             scroll_tx,
@@ -1978,6 +2107,7 @@ mod tests {
             current_html: RwLock::new("<p>hello</p>".to_string()),
             current_source_html: RwLock::new(String::new()),
             current_file_stats: RwLock::new(String::new()),
+            current_rev: RwLock::new(String::new()),
             tx,
             theme_tx,
             scroll_tx,
@@ -2090,6 +2220,7 @@ mod tests {
             rendered_html: "<p>published</p>".to_string(),
             source_html: String::new(),
             file_stats: String::new(),
+            rev: String::new(),
         });
         drop(snapshot);
 

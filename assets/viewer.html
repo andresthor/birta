@@ -139,6 +139,8 @@
     var variants = {{VARIANTS_JSON}};
     var KEYBINDINGS = {{KEYBINDINGS_JSON}};
     var CURRENT_PATH = {{CURRENT_PATH_JSON}};
+    // The revision of the file shown; a toggle names it, so the server refuses one from a stale page
+    var currentRev = {{CURRENT_REV_JSON}};
     var INITIAL_VIEW = '{{INITIAL_VIEW}}';
     var DIFF_MODE = {{DIFF_MODE}};
     var FOLDER_DIFF = {{FOLDER_DIFF}};
@@ -513,7 +515,7 @@
           if (!li || !currentWs || currentWs.readyState !== WebSocket.OPEN) return;
           var line = parseInt(li.getAttribute('data-sourcepos'), 10);
           currentWs.send(JSON.stringify({
-            type: 'checkbox', line: line, checked: e.target.checked, path: CURRENT_PATH
+            type: 'checkbox', line: line, checked: e.target.checked, path: CURRENT_PATH, rev: currentRev
           }));
         });
       });
@@ -738,6 +740,7 @@
                 break;
               }
               catchingUp = false;
+              if (typeof msg.rev === 'string') currentRev = msg.rev;
               var content = msg.html + '\u0000' + (msg.source || '');
               if (content === shownContent) break;
               shownContent = content;
@@ -774,6 +777,7 @@
                 mermaidReady = false;
                 refreshCurrentPage();
               } else {
+                if (typeof msg.rev === 'string') currentRev = msg.rev;
                 setContent(msg.html);
                 if (msg.source) sourceView.innerHTML = msg.source;
                 renderMath();
@@ -819,13 +823,18 @@
       function refreshCurrentPage() {
         var url = '/render/' + CURRENT_PATH.split('/').map(encodeURIComponent).join('/');
         var text = function(r) { return r.ok ? r.text() : null; };
+        var freshRev = null;
         Promise.all([
-          fetch(url).then(text),
+          fetch(url).then(function(r) {
+            freshRev = r.headers.get('x-birta-rev');
+            return text(r);
+          }),
           fetch(url + '?mode=source').then(text)
         ]).then(function(parts) {
           var freshHtml = parts[0], freshSource = parts[1];
           // A failed fetch is null; an empty body is a real page (a text file has no rendered view)
           if (freshHtml === null) return;
+          if (freshRev !== null) currentRev = freshRev;
           var content = freshHtml + '\u0000' + (freshSource || '');
           if (content === shownContent) return;
           shownContent = content;
