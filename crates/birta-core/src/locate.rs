@@ -26,9 +26,12 @@ pub struct Selection<'a> {
     /// The selected text as the page shows it.
     pub quote: &'a str,
     /// Rendered text just before the selection, used to tell repeats of the
-    /// quote apart. Any length; empty when unknown.
+    /// quote apart; empty when unknown. Only its last [`CONTEXT`] characters
+    /// count. Source text here (`**`, straight quotes) matches nothing, so a
+    /// stored source anchor is re-found by searching the source, not here.
     pub prefix: &'a str,
-    /// Rendered text just after the selection, as `prefix`.
+    /// Rendered text just after the selection, as `prefix`; only its first
+    /// [`CONTEXT`] characters count.
     pub suffix: &'a str,
 }
 
@@ -41,10 +44,29 @@ pub struct Located {
     /// its first and last character. When the selection takes in all of an
     /// emphasis, link or code span, the range takes in its delimiters too.
     pub range: Range<usize>,
-    /// The selection could not be mapped exactly, so `range` is all of the
-    /// selection's lines, without the last line ending.
-    pub approximate: bool,
+    /// Why the selection could not be mapped exactly, in which case `range`
+    /// is all of the selection's lines, without the last line ending.
+    pub approximate: Option<Approximate>,
 }
+
+/// Why [`locate`] fell back to a selection's whole lines.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approximate {
+    /// The quote is empty or only white space.
+    Empty,
+    /// The quote is not on the selection's lines.
+    Missing,
+    /// The quote is there more than once, and the context doesn't choose one.
+    Ambiguous,
+    /// The quote is there once, but its source range can't be told exactly:
+    /// it crosses table cells, or text whose source the map lost.
+    Unmapped,
+}
+
+/// How many characters of [`Selection::prefix`] and [`Selection::suffix`]
+/// are compared, white space aside.
+pub const CONTEXT: usize = 64;
 
 /// Find the source behind text selected on a page that [`render`] built from
 /// `markdown` with the same `opts`.
@@ -52,8 +74,8 @@ pub struct Located {
 /// Returns `None` only when `selection.lines` names no line of `markdown`.
 /// A quote that can't be pinned to one place in those lines (not there,
 /// empty, repeated without context to choose, across table cells, or through
-/// text the map can't follow) gives the lines' whole range, flagged
-/// [`Located::approximate`]. A quote copied from the source itself, such as
+/// text the map can't follow) gives the lines' whole range, with the reason
+/// in [`Located::approximate`]. A quote copied from the source itself, such as
 /// one selected in the raw view, is found too.
 ///
 /// [`render`]: crate::render::render
@@ -72,20 +94,18 @@ pub struct Located {
 /// let found = locate(markdown, &RenderOptions::default(), &selection).unwrap();
 ///
 /// assert_eq!(&markdown[found.range], "**bold** \"claim\"");
-/// assert!(!found.approximate);
+/// assert_eq!(found.approximate, None);
 /// ```
 pub fn locate(
     markdown: &str,
     opts: &RenderOptions<'_>,
     selection: &Selection<'_>,
 ) -> Option<Located> {
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(markdown.match_indices('\n').map(|(i, _)| i + 1))
-        .collect();
-    let block = block_span(markdown, &line_starts, &selection.lines)?;
-    let approximate = Located {
+    let lines = Lines::new(markdown);
+    let block = block_span(markdown, &lines.starts, &selection.lines)?;
+    let approximate = |why| Located {
         range: block.clone(),
-        approximate: true,
+        approximate: Some(why),
     };
 
     let quote: Vec<char> = normalize(selection.quote.chars())
@@ -94,28 +114,35 @@ pub fn locate(
         .collect();
     let quote = trim(&quote);
     if quote.is_empty() {
-        return Some(approximate);
+        return Some(approximate(Approximate::Empty));
     }
-    let prefix: Vec<char> = selection
+    // Capped, as each occurrence of the quote is scored against them
+    let mut prefix: Vec<char> = selection
         .prefix
         .chars()
+        .rev()
         .filter(|c| !c.is_whitespace())
+        .take(CONTEXT)
         .collect();
+    prefix.reverse();
     let suffix: Vec<char> = selection
         .suffix
         .chars()
         .filter(|c| !c.is_whitespace())
+        .take(CONTEXT)
         .collect();
 
     let options = comrak_options(opts);
     let arena = Arena::new();
     let root = parse_document(&arena, markdown, &options);
-    let text = rendered_text(root, markdown, &line_starts, &selection.lines, &block);
+    let text = rendered_text(root, markdown, &lines, &selection.lines, &block);
 
     let norm = normalize(text.chars.iter().map(|c| c.c));
     let found = match pick(&norm, quote, &prefix, &suffix) {
-        Pick::One(at) => text.source_range(markdown, &norm, at, quote.len()),
-        Pick::Tie => None,
+        Pick::One(at) => text
+            .source_range(markdown, &norm, at, quote.len())
+            .ok_or(Approximate::Unmapped),
+        Pick::Tie => Err(Approximate::Ambiguous),
         // Not in the rendered text: it may be the source itself (raw view, code)
         Pick::None => {
             let source: Vec<(usize, char)> = markdown[block.clone()]
@@ -127,18 +154,25 @@ pub fn locate(
                 Pick::One(at) => {
                     let (first, _) = source[norm[at].1];
                     let (last, c) = source[norm[at + quote.len() - 1].1];
-                    Some(first..last + c.len_utf8())
+                    Ok(first..last + c.len_utf8())
                 }
-                _ => None,
+                Pick::Tie => Err(Approximate::Ambiguous),
+                Pick::None => Err(Approximate::Missing),
             }
         }
     };
     Some(match found {
-        Some(range) if block.start <= range.start && range.end <= block.end => Located {
-            range,
-            approximate: false,
-        },
-        _ => approximate,
+        // Rendered order can differ from source order (footnotes come last)
+        Ok(range)
+            if block.start <= range.start && range.start <= range.end && range.end <= block.end =>
+        {
+            Located {
+                range,
+                approximate: None,
+            }
+        }
+        Ok(_) => approximate(Approximate::Unmapped),
+        Err(why) => approximate(why),
     })
 }
 
@@ -178,7 +212,7 @@ struct RenderedChar {
 /// Inline markup around part of the rendered text, which a selection of all
 /// of that part takes in.
 struct Container {
-    /// Indices into [`Rendered::chars`].
+    /// Indices into [`RenderedText::chars`].
     chars: Range<usize>,
     depth: usize,
     kind: Kind,
@@ -193,13 +227,13 @@ enum Kind {
     Link,
     WikiLink,
     /// A code span, whose whole source range is known.
-    Span(Range<usize>),
+    Code(Range<usize>),
 }
 
 /// The rendered text of the blocks on a range of lines, as a selection on
 /// the page reads it.
 #[derive(Default)]
-struct Rendered {
+struct RenderedText {
     chars: Vec<RenderedChar>,
     containers: Vec<Container>,
 }
@@ -215,15 +249,15 @@ enum NodeSource {
 fn rendered_text<'a>(
     root: &'a AstNode<'a>,
     source: &str,
-    line_starts: &[usize],
+    text_lines: &Lines<'_>,
     lines: &RangeInclusive<usize>,
     block: &Range<usize>,
-) -> Rendered {
+) -> RenderedText {
     let mut walker = Walker {
         lines: lines.clone(),
         block: block.clone(),
-        sources: node_sources(root, source, line_starts, lines),
-        text: Rendered::default(),
+        sources: node_sources(root, source, text_lines, lines),
+        text: RenderedText::default(),
         cell: None,
         cells: 0,
     };
@@ -237,7 +271,7 @@ fn rendered_text<'a>(
 fn node_sources<'a>(
     root: &'a AstNode<'a>,
     source: &str,
-    line_starts: &[usize],
+    text_lines: &Lines<'_>,
     lines: &RangeInclusive<usize>,
 ) -> HashMap<usize, NodeSource> {
     let mut nodes: Vec<_> = root
@@ -258,24 +292,23 @@ fn node_sources<'a>(
         let pos = node.data.borrow().sourcepos.start;
         (pos.line, pos.column)
     });
-    let text_lines = Lines::new(source);
     let blocks = obsidian::literal_blocks(root, source);
     let mut cursor = 0;
     let mut sources = HashMap::new();
     for node in nodes {
         let data = node.data.borrow();
-        let earliest = obsidian::earliest_start(line_starts, data.sourcepos);
+        let earliest = obsidian::earliest_start(&text_lines.starts, data.sourcepos);
         let found = match &data.value {
             NodeValue::Text(literal) => {
                 let found = obsidian::source_of(
-                    &text_lines,
+                    text_lines,
                     node,
                     literal,
                     data.sourcepos,
                     cursor.max(earliest),
                 )
                 .or_else(|| {
-                    obsidian::source_of(&text_lines, node, literal, data.sourcepos, earliest)
+                    obsidian::source_of(text_lines, node, literal, data.sourcepos, earliest)
                 });
                 let chars = match found {
                     Some((raw, Some(map))) => {
@@ -340,7 +373,7 @@ struct Walker {
     lines: RangeInclusive<usize>,
     block: Range<usize>,
     sources: HashMap<usize, NodeSource>,
-    text: Rendered,
+    text: RenderedText,
     cell: Option<usize>,
     cells: usize,
 }
@@ -446,7 +479,7 @@ impl Walker {
             self.text.containers.push(Container {
                 chars: start..self.text.chars.len(),
                 depth: usize::MAX,
-                kind: Kind::Span(span),
+                kind: Kind::Code(span),
             });
         }
     }
@@ -476,7 +509,7 @@ impl Walker {
     }
 }
 
-impl Rendered {
+impl RenderedText {
     /// The source range of `len` normalized chars from `at`, widened over the
     /// delimiters of markup the selection takes in whole.
     fn source_range(
@@ -508,10 +541,7 @@ impl Rendered {
             .collect();
         closing.sort_by_key(|c| std::cmp::Reverse(c.depth));
         for container in closing {
-            match close(source, end, &container.kind) {
-                Some(after) => end = after,
-                None => break,
-            }
+            end = close(source, end, &container.kind)?;
         }
         let mut opening: Vec<_> = self
             .containers
@@ -520,10 +550,7 @@ impl Rendered {
             .collect();
         opening.sort_by_key(|c| std::cmp::Reverse(c.depth));
         for container in opening {
-            match open(source, start, &container.kind) {
-                Some(before) => start = before,
-                None => break,
-            }
+            start = open(source, start, &container.kind)?;
         }
         Some(start..end)
     }
@@ -553,7 +580,7 @@ fn open(source: &str, start: usize, kind: &Kind) -> Option<usize> {
             (before.ends_with('|')).then_some(())?;
             before[line..].rfind("[[").map(|i| line + i)
         }
-        Kind::Span(span) => (span.start <= start).then_some(span.start),
+        Kind::Code(span) => (span.start <= start).then_some(span.start),
     }
 }
 
@@ -575,36 +602,72 @@ fn close(source: &str, end: usize, kind: &Kind) -> Option<usize> {
                 return Some(end);
             };
             let tail = match rest.as_bytes().first() {
-                Some(b'(') => balanced(rest)?,
+                Some(b'(') => destination(rest)?,
                 Some(b'[') => rest.find(']')? + 1,
                 _ => 0,
             };
             Some(end + 1 + tail)
         }
         Kind::WikiLink => after.starts_with("]]").then_some(end + 2),
-        Kind::Span(span) => (end <= span.end).then_some(span.end),
+        Kind::Code(span) => (end <= span.end).then_some(span.end),
     }
 }
 
-/// The length of the parenthesized link destination opening `text`.
-fn balanced(text: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut escaped = false;
-    for (i, b) in text.bytes().enumerate() {
-        match b {
-            _ if escaped => escaped = false,
-            b'\\' => escaped = true,
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i + 1);
-                }
+/// The length of the `(destination "title")` opening `text`, as CommonMark
+/// reads it: a `<…>` or paren-balanced destination, then an optional title
+/// in `"…"`, `'…'` or `(…)`.
+fn destination(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let skip_space = |mut at: usize| {
+        while bytes.get(at).is_some_and(|b| b.is_ascii_whitespace()) {
+            at += 1;
+        }
+        at
+    };
+    // The index of the first unescaped byte in `stops` from `at`
+    let until = |mut at: usize, stops: &[u8]| {
+        while let Some(&b) = bytes.get(at) {
+            if b == b'\\' {
+                at += 2;
+            } else if stops.contains(&b) {
+                return Some(at);
+            } else {
+                at += 1;
             }
-            _ => {}
+        }
+        None
+    };
+    let mut at = skip_space(1);
+    if bytes.get(at) == Some(&b'<') {
+        at = until(at + 1, b"<>\n")?;
+        (bytes[at] == b'>').then_some(())?;
+        at += 1;
+    } else {
+        let mut depth = 0usize;
+        while let Some(&b) = bytes.get(at) {
+            match b {
+                b'\\' => at += 1,
+                b'(' => depth += 1,
+                b')' if depth == 0 => break,
+                b')' => depth -= 1,
+                _ if b.is_ascii_whitespace() || b.is_ascii_control() => break,
+                _ => {}
+            }
+            at += 1;
         }
     }
-    None
+    at = skip_space(at);
+    let close = match bytes.get(at) {
+        Some(b'"') => Some(b'"'),
+        Some(b'\'') => Some(b'\''),
+        Some(b'(') => Some(b')'),
+        _ => None,
+    };
+    if let Some(close) = close {
+        at = until(at + 1, &[close])? + 1;
+        at = skip_space(at);
+    }
+    (bytes.get(at) == Some(&b')')).then_some(at + 1)
 }
 
 /// `chars` with each run of white space as one space, paired with the index
@@ -639,14 +702,7 @@ fn pick(text: &[(char, usize)], quote: &[char], prefix: &[char], suffix: &[char]
     }
     let mut best: Option<(usize, usize)> = None;
     let mut tied = false;
-    for at in 0..=text.len() - quote.len() {
-        if !text[at..at + quote.len()]
-            .iter()
-            .map(|&(c, _)| c)
-            .eq(quote.iter().copied())
-        {
-            continue;
-        }
+    for at in occurrences(text, quote) {
         let before = text[..at]
             .iter()
             .rev()
@@ -672,6 +728,37 @@ fn pick(text: &[(char, usize)], quote: &[char], prefix: &[char], suffix: &[char]
         Some(_) if tied => Pick::Tie,
         Some((at, _)) => Pick::One(at),
     }
+}
+
+/// Where `quote` starts in `text`, overlaps included, in linear time (KMP),
+/// as both come from the page and may be long.
+fn occurrences(text: &[(char, usize)], quote: &[char]) -> Vec<usize> {
+    let mut fail = vec![0; quote.len()];
+    let mut k = 0;
+    for i in 1..quote.len() {
+        while k > 0 && quote[i] != quote[k] {
+            k = fail[k - 1];
+        }
+        if quote[i] == quote[k] {
+            k += 1;
+        }
+        fail[i] = k;
+    }
+    let mut found = Vec::new();
+    k = 0;
+    for (i, &(c, _)) in text.iter().enumerate() {
+        while k > 0 && c != quote[k] {
+            k = fail[k - 1];
+        }
+        if c == quote[k] {
+            k += 1;
+        }
+        if k == quote.len() {
+            found.push(i + 1 - k);
+            k = fail[k - 1];
+        }
+    }
+    found
 }
 
 fn trim(chars: &[char]) -> &[char] {
@@ -708,7 +795,10 @@ mod tests {
             suffix,
         };
         let found = locate(markdown, opts, &selection).expect("lines are in the document");
-        (markdown[found.range].to_string(), found.approximate)
+        (
+            markdown[found.range].to_string(),
+            found.approximate.is_some(),
+        )
     }
 
     fn found(markdown: &str, lines: RangeInclusive<usize>, quote: &str) -> (String, bool) {
@@ -846,7 +936,7 @@ mod tests {
         };
         let at = locate(md, &opts, &selection).unwrap();
         assert_eq!(&md[at.range], "\"world\"");
-        assert!(!at.approximate);
+        assert_eq!(at.approximate, None);
         // Without the option the block is a heading, still found by its lines
         assert_eq!(found(md, 5..=5, "“world”"), exact("\"world\""));
     }
@@ -909,7 +999,7 @@ mod tests {
     fn lines_outside_the_document_give_none() {
         let md = "one\ntwo";
         let opts = RenderOptions::default();
-        for lines in [0..=1, 2..=1, 3..=3] {
+        for lines in [0..=1, RangeInclusive::new(2, 1), 3..=3] {
             let selection = Selection {
                 lines,
                 quote: "one",
@@ -952,6 +1042,64 @@ mod tests {
         assert_eq!(found(md, 3..=4, "“item” next"), exact("\"item\"\n> - next"));
     }
 
+    fn why(markdown: &str, lines: RangeInclusive<usize>, quote: &str) -> Option<Approximate> {
+        let selection = Selection {
+            lines,
+            quote,
+            prefix: "",
+            suffix: "",
+        };
+        locate(markdown, &RenderOptions::default(), &selection)
+            .unwrap()
+            .approximate
+    }
+
+    #[test]
+    fn the_reason_for_an_approximate_range() {
+        let md = "the cat and the cat\n\n| a | b |\n|---|---|\n";
+        assert_eq!(why(md, 1..=1, "cat and"), None);
+        assert_eq!(why(md, 1..=1, " "), Some(Approximate::Empty));
+        assert_eq!(why(md, 1..=1, "dog"), Some(Approximate::Missing));
+        assert_eq!(why(md, 1..=1, "cat"), Some(Approximate::Ambiguous));
+        assert_eq!(why(md, 3..=3, "a b"), Some(Approximate::Unmapped));
+    }
+
+    #[test]
+    fn footnote_definitions_render_last_but_never_invert_the_range() {
+        let md = "Para one[^1].\n\n[^1]: Note body.\n\nPara two.\n";
+        assert_eq!(found(md, 3..=3, "Note body."), exact("Note body."));
+        assert_eq!(why(md, 1..=5, "two. Note"), Some(Approximate::Unmapped));
+    }
+
+    #[test]
+    fn link_titles_and_angle_destinations_may_hold_parens() {
+        let md = "see [a](u \"t)\") [b](<x y)>) [c](u 'q)') [k](u (p)) [m](f(g)h) end\n";
+        assert_eq!(found(md, 1..=1, "a"), exact("[a](u \"t)\")"));
+        assert_eq!(found(md, 1..=1, "b"), exact("[b](<x y)>)"));
+        assert_eq!(found(md, 1..=1, "c"), exact("[c](u 'q)')"));
+        assert_eq!(found(md, 1..=1, "k"), exact("[k](u (p))"));
+        assert_eq!(found(md, 1..=1, "m"), exact("[m](f(g)h)"));
+    }
+
+    #[test]
+    fn long_inputs_on_repetitive_text_stay_fast() {
+        let md = "a".repeat(100_000);
+        let quote = format!("{}b", "a".repeat(50_000));
+        let context = "a".repeat(100_000);
+        let started = std::time::Instant::now();
+        assert_eq!(why(&md, 1..=1, &quote), Some(Approximate::Missing));
+        let selection = Selection {
+            lines: 1..=usize::MAX,
+            quote: "a",
+            prefix: &context,
+            suffix: &context,
+        };
+        let at = locate(&md, &RenderOptions::default(), &selection).unwrap();
+        assert_eq!(at.approximate, Some(Approximate::Ambiguous));
+        // Quadratic matching takes tens of seconds here
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+
     proptest! {
         #[test]
         fn never_panics_and_stays_in_the_block(
@@ -970,7 +1118,7 @@ mod tests {
                 None => prop_assert!(block.is_none()),
                 Some(at) => {
                     let block = block.unwrap();
-                    prop_assert!(block.start <= at.range.start && at.range.end <= block.end, "{at:?} outside {block:?}");
+                    prop_assert!(block.start <= at.range.start && at.range.start <= at.range.end && at.range.end <= block.end, "{at:?} outside {block:?}");
                     prop_assert!(md.is_char_boundary(at.range.start) && md.is_char_boundary(at.range.end));
                 }
             }
