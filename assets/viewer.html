@@ -714,6 +714,8 @@
           // The server follows only the text files a connected tab shows
           if (TEXT_MODE && CURRENT_PATH) {
             ws.send(JSON.stringify({ type: 'watch', path: CURRENT_PATH }));
+            // An edit between the page load and the watch would otherwise wait for the next one
+            refreshCurrentPage();
           }
           // Sync client variant preference to server (OS/session may differ from server default)
           if (activeVariant !== '{{ACTIVE_VARIANT}}') {

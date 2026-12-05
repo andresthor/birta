@@ -271,7 +271,7 @@ fn read_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::with_capacity(len as usize);
     // Bounded, as the file may have grown since its size was read
     file.take(TEXT_LIMIT + 1).read_to_end(&mut bytes)?;
-    let too_long = bytes.iter().filter(|&&b| b == b'\n').count() >= LINE_LIMIT;
+    let too_long = bytes.iter().filter(|&&b| b == b'\n').count() > LINE_LIMIT;
     Ok((bytes.len() as u64 <= TEXT_LIMIT && !too_long).then_some(bytes))
 }
 

@@ -136,7 +136,7 @@ birta Cargo.toml
 birta LICENSE
 ```
 
-The same view opens when a page links to a file that isn't markdown. birta treats a file as text when its first 8 KiB are UTF-8 with no NUL byte, and never runs it: HTML and SVG show as source. Files up to 256 KiB are highlighted, and larger ones up to 5 MiB and 100,000 lines show as plain text; the same limits apply to a markdown file's raw view. Bigger or binary files download, and images open as images. A text file reloads live while a tab shows it, like a markdown page.
+The same view opens when a page links to a file that isn't markdown. birta treats a file as text when its first 8 KiB are UTF-8 with no NUL byte, and never runs it: HTML and SVG show as source. Files up to 256 KiB are highlighted, and larger ones up to 5 MiB and 100,000 lines show as plain text. Bigger or binary files download, and images open as images. Markdown keeps the same bounds: its raw view is plain above 256 KiB, and a markdown file over 5 MiB or 100,000 lines downloads rather than renders. A text file reloads live while a tab shows it, like a markdown page.
 
 Preview from stdin:
 

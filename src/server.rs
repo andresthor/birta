@@ -2808,7 +2808,7 @@ mod tests {
     async fn too_many_lines_download_and_large_markdown_shows_plain() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
-        std::fs::write(base.join("lines.txt"), "\n".repeat(render::LINE_LIMIT)).unwrap();
+        std::fs::write(base.join("lines.txt"), "\n".repeat(render::LINE_LIMIT + 1)).unwrap();
         let response = get(test_router_with_base_dir(base.clone()), "/view/lines.txt").await;
         assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
 
