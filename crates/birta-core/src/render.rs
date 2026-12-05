@@ -582,10 +582,7 @@ fn render_nested(markdown: &str, opts: &RenderOptions<'_>, embedding: &[&str]) -
         options.render.sourcepos = false;
         options.extension.header_ids = None;
     }
-    let adapter = match opts.syntax_theme {
-        Some(st) => highlight::adapter_with_theme(st),
-        None => highlight::adapter(),
-    };
+    let adapter = highlight::cached_adapter(opts.syntax_theme);
     let plugins = plugins(&adapter);
 
     let arena = Arena::new();
