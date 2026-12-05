@@ -2,7 +2,7 @@
 
 birta serves files from your disk to a browser. This page covers what it serves, what it refuses, and how to share it safely.
 
-## What birta serves
+## Hidden and secret paths
 
 birta serves the folder of the file you open, so its links and images work. It refuses (404) anything below that folder with a hidden name, such as `.github/` or `.gitignore`. The file you named is served even when it is hidden, and the folder itself may sit inside a hidden one: `birta .context/plan.md` works. To open hidden paths up, use `--allow-hidden`. It is a flag only, with no config key, so serving hidden files is always a choice made for one run:
 

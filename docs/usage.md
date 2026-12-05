@@ -24,8 +24,6 @@ birta --reading-mode --no-header README.md
 
 ## Text files as code
 
-A link to `LICENSE`, `Cargo.toml` or a script opens as a GitHub-style code view with line numbers; binary files download.
-
 Open any text file as code: line numbers, syntax highlighting by name or `#!` line, and a Raw button, as on GitHub:
 
 ```bash
@@ -45,7 +43,7 @@ cat notes.md | birta -
 
 ## Static export
 
-Render a self-contained, portable HTML bundle of a file and everything it links to, with assets copied in — no server required. It crawls relative `.md` links and copies assets:
+Render a self-contained, portable HTML bundle of a file and everything it links to — no server required. It crawls relative `.md` links and copies assets:
 
 ```bash
 birta --static README.md                 # writes a temp birta-README/ folder and opens it
