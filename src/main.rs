@@ -320,12 +320,9 @@ async fn main() -> anyhow::Result<()> {
     if !file.exists() {
         anyhow::bail!("file not found: {}", file.display());
     }
-    // Named on the command line, so a hidden file is fine; a secret never is
-    if file
-        .file_name()
-        .is_some_and(|name| birta::safety::is_refused(std::path::Path::new(name), true))
-    {
-        anyhow::bail!("refusing to serve a secret-shaped file: {}", file.display());
+    // Named on the command line, so hidden is fine; a secret, or a file in a secret folder, never is
+    if birta::safety::is_refused(&file.canonicalize()?, true) {
+        anyhow::bail!("refusing to serve a secret-shaped path: {}", file.display());
     }
 
     if let Some(ext) = file.extension().and_then(|e| e.to_str())

@@ -506,16 +506,21 @@ fn diff_of_a_folder_with_crlf_checkout_shows_no_line_ending_noise() {
 fn a_secret_shaped_file_is_refused_at_startup() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    for name in [".env.md", "id_rsa"] {
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    // A harmless name that resolves to a secret is judged by its target
+    std::os::unix::fs::symlink(dir.path().join(".env.md"), dir.path().join("notes.md")).unwrap();
+    for name in [".env.md", "id_rsa", ".git/notes.md", "notes.md"] {
         let file = dir.path().join(name);
-        std::fs::write(&file, "# x\n").unwrap();
+        if !file.is_symlink() {
+            std::fs::write(&file, "# x\n").unwrap();
+        }
         birta(home.path())
             .args(["--no-open", "--static"])
             .arg(&file)
             .assert()
             .failure()
             .stderr(predicate::str::contains(
-                "refusing to serve a secret-shaped file",
+                "refusing to serve a secret-shaped path",
             ));
     }
 }

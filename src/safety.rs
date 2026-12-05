@@ -17,10 +17,10 @@ const SECRET_NAMES: &[&str] = &[
     ".pgpass",
     ".vault-token",
     ".htpasswd",
-    "credentials",
-    "credentials.json",
-    "credentials.toml",
 ];
+
+/// File names that hold tokens: cargo's and other tools' `credentials` files.
+const SECRET_FILE_NAMES: &[&str] = &["credentials", "credentials.json", "credentials.toml"];
 
 /// Extensions of key, certificate and password-store files.
 const SECRET_EXTENSIONS: &[&str] = &[
@@ -46,7 +46,7 @@ pub fn is_secret_file(name: &str) -> bool {
     let ssh_key = lower
         .strip_prefix("id_")
         .is_some_and(|rest| !rest.contains('.') || rest.ends_with(".pub"));
-    ssh_key || is_secret(name)
+    ssh_key || SECRET_FILE_NAMES.contains(&lower.as_str()) || is_secret(name)
 }
 
 /// Whether birta refuses to serve `relative`, a path inside the served folder.
@@ -160,6 +160,7 @@ mod tests {
             "id_badge.png",
             "id_cards/list.md",
             "docs/gh/notes.md",
+            "docs/credentials/rotation.md",
             "sub/../README.md",
         ] {
             assert!(

@@ -782,7 +782,9 @@ fn is_refused(state: &AppState, relative: &str, canonical: &StdPath) -> bool {
     };
     // The file named on the command line was asked for, even when hidden
     let allow_hidden = state.allow_hidden || state.source_file.as_deref() == Some(canonical);
-    safety::is_refused(StdPath::new(relative), allow_hidden)
+    // Above the served folder only secrets count: `.context/` may hold it, `.git/` may not
+    safety::is_refused(canonical, true)
+        || safety::is_refused(StdPath::new(relative), allow_hidden)
         || safety::is_refused(inside, allow_hidden)
 }
 
@@ -1503,6 +1505,29 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_served_folder_inside_a_secret_one_serves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap().join(".git");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("notes.md"), "# x\n").unwrap();
+        std::fs::write(base.join("config"), "[core]\n").unwrap();
+        for uri in ["/local/config", "/view/notes.md", "/render/notes.md"] {
+            let response = get(test_router_with(base.clone(), true), uri).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secret_folder_pair_above_the_served_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap().join(".config");
+        std::fs::create_dir_all(base.join("gh")).unwrap();
+        std::fs::write(base.join("gh/hosts.yml"), "token: x\n").unwrap();
+        let response = get(test_router_with(base, true), "/local/gh/hosts.yml").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
