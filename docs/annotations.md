@@ -150,7 +150,7 @@ A tie for nearest counts as no match.
 - Every change takes a lock on the folder, re-reads the file and replaces it with one atomic rename. The viewer and `--clear` can therefore run at the same time without losing changes.
 - A state file that doesn't parse is reported and left as it is, never overwritten. Fields a later birta adds are kept when this one rewrites the file.
 - A snapshot is kept beside the state file and replaced on each `--snapshot`. `--clear` leaves it. It is deleted after 7 days, and with its state file.
-- A state file with an annotation of a kind this birta doesn't know is read and listed, and the annotation is kept as it is when the file is rewritten. birta before 0.23 can't read a state file that holds a note.
+- An annotation with a `kind` or `approximate` value this birta doesn't know is read and listed, and kept as it is when the file is rewritten. birta before 0.23 can't read a state file that holds a note.
 - When the last annotation on a file is cleared, its state file stays, so that ids aren't reused. Once such a file has been untouched for 90 days, the next new annotation or `--annotations` run deletes it.
 
 ## Limits

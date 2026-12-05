@@ -1334,7 +1334,7 @@
         var item = el('li', 'annotation-item' + (a.id === activeId ? ' active' : ''));
         item.setAttribute('data-id', String(a.id));
         var meta = el('div', 'annotation-meta');
-        meta.appendChild(el('span', 'annotation-label kind-' + a.kind, isKnown(a.kind) ? KIND_LABELS[a.kind] : a.kind + ' (unknown kind)'));
+        meta.appendChild(el('span', 'annotation-label' + (isKnown(a.kind) ? ' kind-' + a.kind : ''), isKnown(a.kind) ? KIND_LABELS[a.kind] : a.kind + ' (unknown kind)'));
         if (a.lines) {
           meta.appendChild(el('span', 'annotation-line',
             a.lines.start === a.lines.end ? 'L' + a.lines.start : 'L' + a.lines.start + '–' + a.lines.end));
