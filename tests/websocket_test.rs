@@ -253,3 +253,120 @@ async fn ws_rejects_cross_origin_upgrades() {
         .expect_err("foreign origin must be refused");
     assert_eq!(err, "HTTP 403");
 }
+
+async fn next_content(
+    ws: &mut (impl StreamExt<Item = Result<Message, impl std::fmt::Debug>> + Unpin),
+) -> serde_json::Value {
+    let msg = timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out")
+        .expect("stream ended")
+        .expect("ws error");
+    let Message::Text(text) = msg else {
+        panic!("expected text message, got {msg:?}");
+    };
+    serde_json::from_str(&text).expect("expected JSON")
+}
+
+#[tokio::test]
+async fn a_text_file_opens_as_code_and_reloads_live() {
+    let mut tmpfile = TempBuilder::new()
+        .prefix("conf")
+        .suffix(".toml")
+        .tempfile()
+        .unwrap();
+    writeln!(tmpfile, "name = \"before\"").unwrap();
+    tmpfile.flush().unwrap();
+
+    let port = start_server(&tmpfile).await;
+    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws"))
+        .await
+        .expect("failed to connect");
+
+    let initial = next_content(&mut ws).await;
+    assert_eq!(initial["html"], "", "a text file has no rendered view");
+    assert!(initial["source"].as_str().unwrap().contains("before"));
+
+    std::fs::write(tmpfile.path(), "name = \"<script>after</script>\"\n").unwrap();
+    let update = next_content(&mut ws).await;
+    let source = update["source"].as_str().unwrap();
+    assert!(
+        source.contains("after") && !source.contains("<script"),
+        "{source}"
+    );
+}
+
+/// Content messages for `path` until `quiet` passes.
+async fn updates_for(
+    ws: &mut (impl StreamExt<Item = Result<Message, impl std::fmt::Debug>> + Unpin),
+    path: &str,
+    quiet: Duration,
+) -> Vec<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + quiet;
+    let mut found = Vec::new();
+    while let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout_at(deadline, ws.next()).await
+    {
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        if parsed["type"] == "content" && parsed["path"] == path {
+            found.push(parsed);
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn a_text_file_reloads_only_while_a_tab_watches_it() {
+    use futures_util::SinkExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut entry = TempBuilder::new()
+        .prefix("entry")
+        .suffix(".md")
+        .tempfile_in(dir.path())
+        .unwrap();
+    write!(entry, "# Entry").unwrap();
+    entry.flush().unwrap();
+    let text = dir.path().join("notes.txt");
+    std::fs::write(&text, "one\n").unwrap();
+
+    let port = start_server(&entry).await;
+    let url = format!("ws://127.0.0.1:{port}/ws");
+
+    // Nobody shows notes.txt yet, so its edits wake nothing
+    let (mut idle, _) = connect_async(&url).await.unwrap();
+    let _ = next_content(&mut idle).await;
+    std::fs::write(&text, "two\n").unwrap();
+    assert!(
+        updates_for(&mut idle, "notes.txt", Duration::from_millis(1500))
+            .await
+            .is_empty()
+    );
+
+    let (mut tab, _) = connect_async(&url).await.unwrap();
+    let _ = next_content(&mut tab).await;
+    tab.send(Message::Text(
+        r#"{"type":"watch","path":"notes.txt"}"#.into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(&text, "three\n").unwrap();
+    let seen = updates_for(&mut tab, "notes.txt", Duration::from_secs(3)).await;
+    assert!(
+        seen.iter()
+            .any(|u| u["source"].as_str().unwrap().contains("three")),
+        "{seen:?}"
+    );
+
+    // Once the tab is gone, edits wake nothing again
+    tab.close(None).await.unwrap();
+    drop(tab);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = updates_for(&mut idle, "notes.txt", Duration::from_millis(300)).await;
+    std::fs::write(&text, "four\n").unwrap();
+    assert!(
+        updates_for(&mut idle, "notes.txt", Duration::from_millis(1500))
+            .await
+            .is_empty()
+    );
+}

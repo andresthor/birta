@@ -37,6 +37,10 @@ pub struct PageOptions<'a> {
     pub current_path: Option<&'a str>,
     /// Set when `content_html` is a diff page rather than rendered markdown.
     pub diff: Option<DiffPage>,
+    /// A text file shown as code only, with no rendered view.
+    pub text: bool,
+    /// Where a text page's Raw button points; none hides it.
+    pub raw_url: Option<&'a str>,
     /// Marks the page's own scripts; nothing else on the page may run.
     pub nonce: &'a str,
 }
@@ -210,6 +214,8 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
                 &script_json(opts.current_path.unwrap_or("")),
             ),
             ("NONCE", opts.nonce),
+            ("TEXT_MODE", if opts.text { "true" } else { "false" }),
+            ("RAW_URL", &escape_html(opts.raw_url.unwrap_or(""))),
             ("CSP", &crate::safety::page_csp(opts.nonce)),
             ("SOURCE_HTML", opts.source_html.unwrap_or("")),
             ("CONTENT", content_html),
@@ -302,6 +308,8 @@ mod tests {
             keybindings_json: "{}",
             current_path: None,
             diff: None,
+            text: false,
+            raw_url: None,
             nonce: "testnonce",
         })
     }
@@ -369,6 +377,8 @@ mod tests {
             keybindings_json: "{}",
             current_path: None,
             diff: None,
+            text: false,
+            raw_url: None,
             nonce: "testnonce",
         })
     }
@@ -501,6 +511,8 @@ mod tests {
             keybindings_json: "{}",
             current_path: None,
             diff: None,
+            text: false,
+            raw_url: None,
             nonce: "testnonce",
         })
     }
@@ -622,6 +634,8 @@ mod tests {
             keybindings_json: "{}",
             current_path: None,
             diff: None,
+            text: false,
+            raw_url: None,
             nonce: "testnonce",
         })
     }
@@ -719,6 +733,8 @@ mod tests {
             keybindings_json: "{}",
             current_path: None,
             diff: None,
+            text: false,
+            raw_url: None,
             nonce: "testnonce",
         });
         assert!(!page.contains("<img src=x"));

@@ -176,6 +176,8 @@ pub fn export_bundle(
             keybindings_json: opts.keybindings_json,
             current_path: None,
             diff: None,
+            text: false,
+            raw_url: None,
             nonce: &nonce,
         });
 

@@ -191,6 +191,7 @@ dependencies = [
  "http-body-util",
  "ignore",
  "insta",
+ "libc",
  "notify",
  "notify-debouncer-mini",
  "open",

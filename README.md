@@ -51,6 +51,7 @@
 - **Reading mode** — distraction-free viewing with scroll progress indicator
 - **Single binary** — no runtime dependencies, no Node.js, no Python
 - **Directory navigation** — relative markdown links are clickable, letting you browse across files in a project
+- **Text files as code** — a link to `LICENSE`, `Cargo.toml` or a script opens as a GitHub-style code view with line numbers; binary files download
 - **Static export** — render a self-contained, portable HTML bundle of a file and everything it links to, with assets copied in — no server required
 - **Interactive checkboxes** — click task list items in the browser to toggle them in the source file (off with `--read-only`)
 - **Obsidian syntax** — `![[image.png]]` embeds (with `|300` sizing) render as images; `#tags` render as tags with `--tags`
@@ -127,6 +128,15 @@ Distraction-free reading:
 ```bash
 birta --reading-mode --no-header README.md
 ```
+
+Open any text file as code: line numbers, syntax highlighting by name or `#!` line, and a Raw button, as on GitHub:
+
+```bash
+birta Cargo.toml
+birta LICENSE
+```
+
+The same view opens when a page links to a file that isn't markdown. birta treats a file as text when its first 8 KiB are UTF-8 with no NUL byte, and never runs it: HTML and SVG show as source. Files up to 256 KiB are highlighted, and larger ones up to 5 MiB and 100,000 lines show as plain text. Bigger or binary files download, and images open as images. Markdown keeps the same bounds: its raw view is plain above 256 KiB, and a markdown file over 5 MiB or 100,000 lines downloads rather than renders. A text file reloads live while a tab shows it, like a markdown page.
 
 Preview from stdin:
 

@@ -82,10 +82,10 @@ pub(crate) fn watch_dir(
                 ) {
                     continue;
                 }
-                if !matches!(
-                    path.extension().and_then(|e| e.to_str()),
-                    Some("md" | "markdown")
-                ) {
+                let markdown = render::is_md_path(&path.to_string_lossy());
+                let watched = state.source_file.as_deref() == Some(path.as_path())
+                    || crate::server::lock(&state.watched_text).contains_key(&path);
+                if !markdown && !watched {
                     continue;
                 }
                 let Some(current) = stamp(&path) else {
@@ -117,26 +117,22 @@ pub(crate) fn watch_dir(
                     .to_string_lossy()
                     .into_owned();
 
-                let markdown = match std::fs::read_to_string(&path) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("birta: could not read {relpath}: {e}");
-                        continue;
-                    }
-                };
-
-                let html = render::render_dir(
-                    &markdown,
-                    render::Style::new(syntax_theme.as_ref(), state.features),
-                    std::path::Path::new(&relpath),
-                );
-                let source = render::render_source(&markdown, syntax_theme.as_ref());
-                let file_stats = render::format_file_stats(&markdown);
+                let style = render::Style::new(syntax_theme.as_ref(), state.features);
+                let page =
+                    match render::load(&path, Path::new(&relpath), style, render::Parts::Both) {
+                        Ok(render::Loaded::Page(page)) => page,
+                        // Grown past the size limit or turned binary: the page keeps its last version
+                        Ok(render::Loaded::Download) => continue,
+                        Err(e) => {
+                            eprintln!("birta: could not read {relpath}: {e}");
+                            continue;
+                        }
+                    };
                 let _ = tx.send(ContentUpdate {
                     relpath,
-                    rendered_html: html,
-                    source_html: source,
-                    file_stats,
+                    rendered_html: page.html,
+                    source_html: page.source,
+                    file_stats: page.stats,
                 });
             }
         },
