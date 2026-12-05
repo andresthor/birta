@@ -767,26 +767,31 @@ async fn resolve_safe_path(state: &AppState, relative: &str) -> Result<PathBuf, 
     let canonical = tokio::fs::canonicalize(&joined)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    if !canonical.starts_with(base_dir) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    // The file named on the command line was asked for, even when hidden
-    let allow_hidden =
-        state.allow_hidden || state.source_file.as_deref() == Some(canonical.as_path());
     // 404 rather than 403, so a refusal doesn't confirm the file exists
-    let inside = canonical.strip_prefix(base_dir).unwrap_or(&canonical);
-    if safety::is_refused(StdPath::new(relative), allow_hidden)
-        || safety::is_refused(inside, allow_hidden)
-    {
+    if is_refused(state, relative, &canonical) {
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(canonical)
 }
 
+/// Whether `canonical`, reached by asking for `relative`, lies outside the served
+/// folder or is a path birta refuses there.
+fn is_refused(state: &AppState, relative: &str, canonical: &StdPath) -> bool {
+    let Ok(inside) = canonical.strip_prefix(&state.base_dir) else {
+        return true;
+    };
+    // The file named on the command line was asked for, even when hidden
+    let allow_hidden = state.allow_hidden || state.source_file.as_deref() == Some(canonical);
+    safety::is_refused(StdPath::new(relative), allow_hidden)
+        || safety::is_refused(inside, allow_hidden)
+}
+
 /// One of birta's own pages, whose scripts carry `nonce`.
 fn page_response(page: String, nonce: &str) -> Response {
     let mut response = Html(page).into_response();
-    if let Ok(csp) = header::HeaderValue::from_str(&safety::page_csp(nonce)) {
+    // frame-ancestors only works as a header; it stops other sites framing a page to click its checkboxes
+    let csp = format!("{}; frame-ancestors 'none'", safety::page_csp(nonce));
+    if let Ok(csp) = header::HeaderValue::from_str(&csp) {
         response
             .headers_mut()
             .insert(header::CONTENT_SECURITY_POLICY, csp);
@@ -1083,8 +1088,10 @@ fn toggle_checkbox(
         let canonical = joined
             .canonicalize()
             .map_err(|e| anyhow::anyhow!("invalid path: {e}"))?;
-        if !canonical.starts_with(&state.base_dir) {
-            anyhow::bail!("path traversal not allowed");
+        let markdown = crate::render::is_md_path(relpath)
+            && crate::render::is_md_path(&canonical.to_string_lossy());
+        if !markdown || is_refused(state, relpath, &canonical) {
+            anyhow::bail!("not a file birta serves: {relpath}");
         }
         canonical
     } else {
@@ -1452,6 +1459,72 @@ mod tests {
             std::fs::read_to_string(file).unwrap(),
             "- [ ] one\n- [x] two\n"
         );
+    }
+
+    #[test]
+    fn checkboxes_only_toggle_in_files_birta_serves() {
+        let (_dir, _file, state) = checklist(false);
+        let base = state.base_dir.clone();
+        let list = "- [ ] one\n";
+        std::fs::create_dir_all(base.join(".hidden")).unwrap();
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        for name in [
+            ".hidden/x.md",
+            ".git/x.md",
+            ".env.md",
+            "notes.txt",
+            "LICENSE",
+        ] {
+            std::fs::write(base.join(name), list).unwrap();
+        }
+        // A markdown name that resolves to a file that is not markdown
+        std::os::unix::fs::symlink(base.join("notes.txt"), base.join("alias.md")).unwrap();
+        for name in [
+            ".hidden/x.md",
+            ".git/x.md",
+            ".env.md",
+            "notes.txt",
+            "LICENSE",
+            "alias.md",
+            "../todo.md",
+        ] {
+            assert!(toggle_checkbox(&state, 1, true, name).is_err(), "{name}");
+        }
+        for name in [
+            ".hidden/x.md",
+            ".git/x.md",
+            ".env.md",
+            "notes.txt",
+            "LICENSE",
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(base.join(name)).unwrap(),
+                list,
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_cannot_be_framed_by_other_sites() {
+        let (_dir, base) = served_dir();
+        let response = get(test_router_with_base_dir(base), "/view/README.md").await;
+        let csp = response.headers()["content-security-policy"]
+            .to_str()
+            .unwrap();
+        assert!(csp.ends_with("; frame-ancestors 'none'"), "{csp}");
+    }
+
+    #[tokio::test]
+    async fn a_path_outside_the_folder_is_not_found_like_any_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(outer.join("served")).unwrap();
+        std::fs::write(outer.join("beside.md"), "# Beside\n").unwrap();
+        for uri in ["/local/..%2Fbeside.md", "/view/..%2Fbeside.md"] {
+            let response = get(test_router_with_base_dir(outer.join("served")), uri).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
     }
 
     #[tokio::test]
@@ -2453,8 +2526,9 @@ mod tests {
             "{csp}"
         );
         let page = body_text(response).await;
+        let meta = csp.trim_end_matches("; frame-ancestors 'none'");
         assert!(
-            page.contains(&format!("content=\"{csp}\"")),
+            page.contains(&format!("content=\"{meta}\"")),
             "meta must match the header"
         );
         // Every script birta wrote carries the nonce; the file's own does not

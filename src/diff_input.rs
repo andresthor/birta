@@ -8,7 +8,7 @@ use anyhow::{Context, bail};
 
 use crate::diff_tree::{
     FNV_OFFSET, MAX_FILE_BYTES, MAX_FILES, RelPath, RevisionFile, Side, TreeFiles, classify,
-    fnv1a_from, is_markdown, too_many_files,
+    fnv1a_from, is_comparable, too_many_files,
 };
 
 /// One side of a diff as given on the command line.
@@ -432,7 +432,7 @@ fn list_tree(out: &[u8]) -> Listing {
         let Some(rel) = RelPath::from_git(path) else {
             continue;
         };
-        if is_markdown(rel.as_path()) {
+        if is_comparable(rel.as_path()) {
             listing
                 .files
                 .push((rel, String::from_utf8_lossy(id).into_owned()));

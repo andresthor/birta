@@ -5,6 +5,7 @@ use std::path::{Component, Path};
 /// Folders and files that are never served, compared case-insensitively.
 const SECRET_NAMES: &[&str] = &[
     ".git",
+    ".git-credentials",
     ".ssh",
     ".gnupg",
     ".aws",
@@ -13,23 +14,39 @@ const SECRET_NAMES: &[&str] = &[
     ".netrc",
     ".npmrc",
     ".pypirc",
+    ".pgpass",
+    ".vault-token",
     ".htpasswd",
+    "credentials",
+    "credentials.json",
+    "credentials.toml",
 ];
 
-/// Name prefixes that are never served: `.env`, `.env.local`, `.envrc`, `id_rsa`, ...
-const SECRET_PREFIXES: &[&str] = &[".env", "id_"];
+/// Extensions of key, certificate and password-store files.
+const SECRET_EXTENSIONS: &[&str] = &[
+    "pem", "key", "p12", "pfx", "p8", "ppk", "jks", "keystore", "kdbx",
+];
 
-/// Extensions of key and certificate files.
-const SECRET_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx"];
+/// Folder pairs that hold tokens: `.config/gh/hosts.yml`.
+const SECRET_FOLDERS: &[(&str, &str)] = &[(".config", "gh")];
 
-/// Whether one file or folder name is secret-shaped: `.env*`, `.git`, keys.
-pub fn is_secret(name: &str) -> bool {
+/// Whether a file or folder name is secret-shaped: `.env*`, `.git`, keys.
+fn is_secret(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
+    let extension = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty());
     SECRET_NAMES.contains(&name.as_str())
-        || SECRET_PREFIXES.iter().any(|p| name.starts_with(p))
-        || name
-            .rsplit_once('.')
-            .is_some_and(|(stem, ext)| !stem.is_empty() && SECRET_EXTENSIONS.contains(&ext))
+        || name.starts_with(".env")
+        || extension.is_some_and(|(_, ext)| SECRET_EXTENSIONS.contains(&ext))
+}
+
+/// Whether a file name is secret-shaped, ssh keys included.
+pub fn is_secret_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    // ssh keys have no extension, or `.pub`; `id_mapping.md` is not one
+    let ssh_key = lower
+        .strip_prefix("id_")
+        .is_some_and(|rest| !rest.contains('.') || rest.ends_with(".pub"));
+    ssh_key || is_secret(name)
 }
 
 /// Whether birta refuses to serve `relative`, a path inside the served folder.
@@ -38,13 +55,22 @@ pub fn is_secret(name: &str) -> bool {
 /// refused unless `allow_hidden`. Only components below the served folder
 /// count, so the folder itself may sit inside a hidden one.
 pub fn is_refused(relative: &Path, allow_hidden: bool) -> bool {
-    relative.components().any(|component| match component {
-        Component::Normal(name) => {
-            let name = name.to_string_lossy();
-            is_secret(&name) || (!allow_hidden && name.starts_with('.'))
-        }
-        _ => false,
-    })
+    let names: Vec<String> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let secret_folder = names
+        .windows(2)
+        .any(|pair| SECRET_FOLDERS.contains(&(pair[0].as_str(), pair[1].as_str())));
+    let secret_file = names.last().is_some_and(|name| is_secret_file(name));
+    secret_folder
+        || secret_file
+        || names
+            .iter()
+            .any(|name| is_secret(name) || (!allow_hidden && name.starts_with('.')))
 }
 
 /// A fresh nonce for one page's scripts.
@@ -130,6 +156,10 @@ mod tests {
             "keyboard.md",
             "monkey.png",
             "key",
+            "id_mapping.md",
+            "id_badge.png",
+            "id_cards/list.md",
+            "docs/gh/notes.md",
             "sub/../README.md",
         ] {
             assert!(

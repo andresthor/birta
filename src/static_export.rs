@@ -220,8 +220,6 @@ pub fn export_bundle(
             );
             continue;
         };
-        // Only copy regular files — a link/image pointing at a directory (e.g.
-        // `[x](docs/)`) is not a copyable asset and must not abort the export.
         if crate::safety::is_refused(&rel, opts.allow_hidden)
             || crate::safety::is_refused(safe_rel, opts.allow_hidden)
         {
@@ -231,6 +229,8 @@ pub fn export_bundle(
             );
             continue;
         }
+        // Only copy regular files — a link/image pointing at a directory (e.g.
+        // `[x](docs/)`) is not a copyable asset and must not abort the export.
         if !canonical.is_file() {
             eprintln!("birta: warning: skipping non-file asset: {}", rel.display());
             continue;
