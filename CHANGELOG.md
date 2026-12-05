@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0](https://github.com/hugvit/birta/compare/v0.19.0...v0.20.0) - 2026-12-05
+
+### Added
+
+- add --annotate to leave annotations from the viewer
+- add --annotations to list and clear annotations
+- add annotation state store with re-anchoring and limits
+
+### Fixed
+
+- quiet empty removals and read the source once per paint
+- address review of the annotation viewer
+- keep annotation route refusals small for clippy
+- measure re-anchor distance from the quote line and keep context within 32 bytes
+- cap encoded state size and keep unknown fields in annotation store
+
+### Other
+
+- introduce annotations in the README
+- make the served-content annotation test able to fail
+- describe annotating in the viewer and what --annotate opens
+
 ## [0.19.0](https://github.com/hugvit/birta/compare/v0.18.1...v0.19.0) - 2026-12-05
 
 ### Fixed
