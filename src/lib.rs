@@ -9,5 +9,6 @@ pub mod static_export;
 pub mod template;
 pub mod theme;
 pub mod watcher;
+pub mod write;
 
 pub use birta_core::highlight;
