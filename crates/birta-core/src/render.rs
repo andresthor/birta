@@ -1020,10 +1020,11 @@ fn tag_named(html: &str, tags: &[&'static str]) -> Option<&'static str> {
         bytes
             .get(start..end)
             .is_some_and(|b| b.eq_ignore_ascii_case(tag.as_bytes()))
-            // `<linkage>` is another tag; text ending mid-tag takes its attributes from what follows
+            // `<linkage>` is another tag; text ending mid-tag takes its attributes from what follows,
+            // and `<meta<link>` would become `<meta` once the inner tag is dropped
             && bytes
                 .get(end)
-                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/' | b'<'))
     })
 }
 
@@ -1197,6 +1198,20 @@ mod tests {
         );
         let lower = html.to_lowercase();
         for tag in ["<style", "<iframe", "<meta", "<link", "<base"] {
+            assert!(!lower.contains(tag), "{tag} in: {html}");
+        }
+    }
+
+    #[test]
+    fn a_whole_name_before_a_dropped_tag_does_not_come_back() {
+        let html = plain(
+            "<div>\n<meta<link> http-equiv=\"refresh\" content=\"0;url=https://example.com\">\n\
+             <base<meta> href=\"https://e.example/\">\n\
+             <link<meta> rel=stylesheet href=\"https://x.example/a.css\">\n\
+             <style<meta>/x>body{display:none}</style>\n</div>\n",
+        );
+        let lower = html.to_lowercase();
+        for tag in ["<meta", "<link", "<base", "<style"] {
             assert!(!lower.contains(tag), "{tag} in: {html}");
         }
     }
