@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/hugvit/birta/compare/v0.17.1...v0.18.0) - 2026-12-05
+
+### Added
+
+- export linked text files as code pages in --static
+- *(core)* highlight with bat's syntax set, in code blocks and code views
+- show text files as a GitHub-style code view
+
+### Fixed
+
+- [**breaking**] copy an asset only when its first bytes are binary
+- [**breaking**] copy only inert files into bundles and fail closed on odd Host headers
+- refuse requests for host names birta wasn't reached by
+- keep files that could run script out of --static bundles
+- pin mermaid and check KaTeX and mermaid with subresource integrity
+- match cached highlighters by theme content and test the new claims
+- [**breaking**] show files of exactly the line limit and catch edits made before a tab's watch
+- [**breaking**] follow text files per tab and bound what one file can cost
+- refuse secrets above the served folder and behind a symlinked entry
+- apply the refusal rule to checkbox writes and widen the secret list
+- [**breaking**] stop served files from running code or exposing hidden paths
+
+### Other
+
+- skip each visual test on its own baseline and skip no-op theme switches
+- iterate wikilink spans directly in extract_test
+- update stale e2e specs to the current viewer
+
 ## [0.17.1](https://github.com/hugvit/birta/compare/v0.17.0...v0.17.1) - 2026-12-04
 
 ### Fixed
