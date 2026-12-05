@@ -176,13 +176,13 @@ fn scan<'a>(
 }
 
 /// The source split into lines, with each line's byte offset.
-struct Lines<'s> {
+pub(crate) struct Lines<'s> {
     lines: Vec<&'s str>,
-    starts: Vec<usize>,
+    pub(crate) starts: Vec<usize>,
 }
 
 impl<'s> Lines<'s> {
-    fn new(source: &'s str) -> Self {
+    pub(crate) fn new(source: &'s str) -> Self {
         let lines: Vec<&str> = source.split('\n').collect();
         let starts = lines
             .iter()
@@ -198,12 +198,12 @@ impl<'s> Lines<'s> {
 
 /// The source text behind a single-line node, and where it sits in its line.
 #[derive(Clone, Copy)]
-struct Raw<'s> {
+pub(crate) struct Raw<'s> {
     line: &'s str,
     start: usize,
-    text: &'s str,
+    pub(crate) text: &'s str,
     /// Byte offset of `text` in the whole source.
-    offset: usize,
+    pub(crate) offset: usize,
 }
 
 impl Raw<'_> {
@@ -244,7 +244,7 @@ fn raw_text<'s>(lines: &Lines<'s>, sourcepos: Sourcepos) -> Option<Raw<'s>> {
 /// comrak's columns drift inside tables (each `\|` shifts later text left, and a
 /// table on the first line of a file with a BOM is shifted right), so the source
 /// is found by aligning `literal` at the offsets nearest the reported column.
-fn source_of<'s, 'a>(
+pub(crate) fn source_of<'s, 'a>(
     lines: &Lines<'s>,
     node: &'a AstNode<'a>,
     literal: &str,

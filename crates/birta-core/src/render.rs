@@ -908,7 +908,7 @@ fn plugins(adapter: &SyntectAdapter) -> options::Plugins<'_> {
     plugins
 }
 
-fn comrak_options(opts: &RenderOptions<'_>) -> Options<'static> {
+pub(crate) fn comrak_options(opts: &RenderOptions<'_>) -> Options<'static> {
     let mut options = Options::default();
 
     // GFM extensions
