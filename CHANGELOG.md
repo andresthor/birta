@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1](https://github.com/hugvit/birta/compare/v0.18.0...v0.18.1) - 2026-12-05
+
+### Fixed
+
+- keep code tokens from picking up tag, anchor and page chrome styles
+
+### Other
+
+- count source-view spans in the source view token check
+- give the hidden-paths section its own anchor and drop two repeats
+- cut the README back to a landing page and move reference to docs/
+
 ## [0.18.0](https://github.com/hugvit/birta/compare/v0.17.1...v0.18.0) - 2026-12-05
 
 ### Added

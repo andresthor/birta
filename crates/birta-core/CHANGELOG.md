@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/hugvit/birta/compare/birta-core-v0.4.0...birta-core-v0.4.1) - 2026-12-05
+
+### Fixed
+
+- keep code tokens from picking up tag, anchor and page chrome styles
+
 ## [0.4.0](https://github.com/hugvit/birta/compare/birta-core-v0.3.7...birta-core-v0.4.0) - 2026-12-05
 
 ### Added
