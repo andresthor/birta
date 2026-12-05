@@ -649,7 +649,8 @@
       document.addEventListener('keydown', function(e) {
         if (e.key === 'Escape' && themeDropdown.classList.contains('open')) {
           themeDropdown.classList.remove('open');
-          e.stopPropagation();
+          // Also stops the annotator's Esc on this node, so one press closes one thing
+          e.stopImmediatePropagation();
         }
       }, true);
       // Theme item click
@@ -1257,6 +1258,9 @@
         var id = hitAt(e);
         if (id !== null) { focus(id, 'page'); return; }
         if (activeId === null) return;
+        // A drag or double-click that selects text isn't a click away from the annotation
+        var sel = window.getSelection();
+        if (sel && !sel.isCollapsed) return;
         if ([panel, button, toolbar, form].some(function(node) { return node.contains(e.target); })) return;
         deselect();
       });

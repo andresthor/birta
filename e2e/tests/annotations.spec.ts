@@ -380,3 +380,28 @@ test("the comment box takes the first key and real line breaks", async ({ page, 
   await expect(page.locator("#annotations-count")).toHaveText("1");
   expect(stored()).toMatchObject([{ comment: "One\n\ntwo\n\nthree" }]);
 });
+
+test("selecting text keeps the active annotation, and Esc closes the theme menu alone", async ({ page }) => {
+  await open(page);
+  await select(page, "#content p", "lazy");
+  await page.locator("#annotate-delete").click();
+  await expect(page.locator("#annotations-count")).toHaveText("1");
+
+  // A double-click selects the word: the second click is a selection, not a click away
+  await clickText(page, "#content p", "lazy");
+  const box = (await page.locator("#content p strong").boundingBox())!;
+  await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
+  expect(await activeRanges(page)).toBe(2);
+  await expect(page.locator("#annotations-panel")).toBeVisible();
+
+  await page.mouse.click(5, 5);
+  await page.evaluate(() => getSelection()!.removeAllRanges());
+  await clickText(page, "#content p", "lazy");
+  await page.keyboard.press("t");
+  await expect(page.locator("#theme-dropdown")).toHaveClass(/open/);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#theme-dropdown")).not.toHaveClass(/open/);
+  expect(await activeRanges(page)).toBe(2);
+  await page.keyboard.press("Escape");
+  expect(await activeRanges(page)).toBe(0);
+});
