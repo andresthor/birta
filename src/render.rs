@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use birta_core::render::{RenderOptions, Resolver, front_matter_table};
-pub use birta_core::render::{format_file_stats, render_source};
+pub use birta_core::render::{format_file_stats, render_code, render_source};
 
 use crate::theme::SyntaxTheme;
 
@@ -88,7 +88,7 @@ impl Resolver for DirectoryResolver {
     fn link(&self, url: &str) -> String {
         let clean = url.strip_prefix("./").unwrap_or(url);
         let (path_part, fragment) = split_fragment(clean);
-        if path_part.ends_with(".md") || path_part.ends_with(".markdown") {
+        if is_md_path(path_part) {
             let normalized = normalize_path(&self.file_dir.join(path_part));
             format!("/view/{}{fragment}", normalized.display())
         } else {
@@ -204,6 +204,82 @@ pub fn render_bundle(markdown: &str, style: Style<'_>) -> (String, References) {
     let resolver = BundleResolver::default();
     let html = render_with(markdown, style, &resolver);
     (html, resolver.refs.into_inner())
+}
+
+/// Text files up to this size are highlighted; syntect's HTML runs to ~30x its input.
+pub const HIGHLIGHT_LIMIT: u64 = 256 * 1024;
+
+/// Text files up to this size are shown as a page at all; larger ones download.
+pub const TEXT_LIMIT: u64 = 5 * 1024 * 1024;
+
+/// A file ready to show: rendered markdown, or a text file as code.
+pub struct Page {
+    /// Shown as code only, with no rendered view.
+    pub text: bool,
+    /// Rendered markdown; empty for a text file.
+    pub html: String,
+    /// The source view: line numbers and highlighted source.
+    pub source: String,
+    pub stats: String,
+}
+
+/// What a file is, as far as showing it goes.
+pub enum Loaded {
+    Page(Page),
+    /// Binary or too large to show: it downloads instead.
+    Download,
+}
+
+/// Read and render `path` for display. `relpath` is its path below the served
+/// folder, which places markdown's relative links.
+///
+/// Markdown renders by extension; any other file shows as code when its first
+/// bytes are UTF-8 text with no NUL, and is a [`Loaded::Download`] otherwise.
+pub fn load(path: &Path, relpath: &Path, style: Style<'_>) -> std::io::Result<Loaded> {
+    use std::io::Read;
+
+    let meta = std::fs::metadata(path)?;
+    // A FIFO or device would block the read, and a folder has nothing to show
+    if !meta.is_file() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    if is_md_path(&relpath.to_string_lossy()) {
+        let markdown = std::fs::read_to_string(path)?;
+        return Ok(Loaded::Page(Page {
+            text: false,
+            html: render_dir(&markdown, style, relpath),
+            source: if markdown.len() as u64 <= HIGHLIGHT_LIMIT {
+                render_source(&markdown, style.syntax_theme)
+            } else {
+                render_code(&markdown, "", None, false)
+            },
+            stats: format_file_stats(&markdown),
+        }));
+    }
+    if meta.len() > TEXT_LIMIT {
+        return Ok(Loaded::Download);
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    // Bounded, as the file may have grown since the size was read
+    std::fs::File::open(path)?
+        .take(TEXT_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    let head = &bytes[..bytes.len().min(birta_core::text::SNIFF_LEN)];
+    if bytes.len() as u64 > TEXT_LIMIT || !birta_core::text::looks_like_text(head) {
+        return Ok(Loaded::Download);
+    }
+    let source = String::from_utf8_lossy(&bytes);
+    let file_name = relpath
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let highlight = bytes.len() as u64 <= HIGHLIGHT_LIMIT;
+    Ok(Loaded::Page(Page {
+        text: true,
+        html: String::new(),
+        source: render_code(&source, &file_name, style.syntax_theme, highlight),
+        stats: format_file_stats(&source),
+    }))
 }
 
 #[cfg(test)]

@@ -524,3 +524,18 @@ fn a_secret_shaped_file_is_refused_at_startup() {
             ));
     }
 }
+
+#[test]
+fn a_binary_file_is_refused_at_startup() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("photo.png");
+    std::fs::write(&file, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+    birta(home.path())
+        .args(["--no-open", "--port", "0"])
+        .arg(&file)
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not a markdown or text file"));
+}

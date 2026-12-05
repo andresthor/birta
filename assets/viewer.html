@@ -90,6 +90,7 @@
         <span class="file-stats" id="file-stats" style="display:none">{{FILE_STATS}}</span>
       </div>
       <div class="file-header-right">
+        <a class="copy-btn raw-btn" id="raw-link" title="View the file as it is" href="{{RAW_URL}}" style="display:none">Raw</a>
         <button class="copy-btn" id="copy-md-btn" title="Copy markdown">
           <svg class="icon-copy" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
             <path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/>
@@ -141,6 +142,7 @@
     var INITIAL_VIEW = '{{INITIAL_VIEW}}';
     var DIFF_MODE = {{DIFF_MODE}};
     var FOLDER_DIFF = {{FOLDER_DIFF}};
+    var TEXT_MODE = {{TEXT_MODE}};
 
     var html = document.documentElement;
     var mdBody = document.getElementById('content');
@@ -167,8 +169,19 @@
       document.getElementById('copy-md-btn').style.display = 'none';
     }
 
+    // A text file has only its source: no rendered view, no reading mode
+    if (TEXT_MODE) {
+      document.getElementById('view-toggle').style.display = 'none';
+      document.getElementById('reading-toggle').style.display = 'none';
+      document.getElementById('copy-md-btn').title = 'Copy file';
+      document.body.classList.remove('reading-mode');
+      var rawLink = document.getElementById('raw-link');
+      if (rawLink.getAttribute('href')) rawLink.style.display = '';
+    }
+
     function setViewMode(mode) {
       if (DIFF_MODE) mode = 'preview';
+      if (TEXT_MODE) mode = 'raw';
       viewMode = mode;
       var isRaw = mode === 'raw';
       mdBody.style.display = isRaw ? 'none' : '';
@@ -179,11 +192,13 @@
       for (var i = 0; i < btns.length; i++) {
         btns[i].classList.toggle('active', btns[i].getAttribute('data-view') === mode);
       }
+      // Only a choice between views is remembered, so the next markdown page isn't forced raw
+      if (TEXT_MODE) return;
       try { sessionStorage.setItem('birta-view-mode', mode); } catch(e) {}
     }
 
     // Restore view mode on page load
-    if (viewMode === 'raw') setViewMode('raw');
+    if (viewMode === 'raw' || TEXT_MODE) setViewMode('raw');
 
     // Toggle button clicks
     (function() {
@@ -225,7 +240,7 @@
       clearTimeout(copyResetTimer);
       copyResetTimer = setTimeout(function() {
         copyBtn.classList.remove('copied');
-        copyBtn.title = 'Copy markdown';
+        copyBtn.title = TEXT_MODE ? 'Copy file' : 'Copy markdown';
       }, 2000);
     }
 
@@ -246,12 +261,13 @@
     var readingExitBtn = document.getElementById('reading-exit-btn');
     var storedReading = null;
     try { storedReading = sessionStorage.getItem('birta-reading-mode'); } catch(e) {}
-    var isReadingMode = storedReading !== null
+    var isReadingMode = !TEXT_MODE && (storedReading !== null
       ? storedReading === '1'
-      : document.body.classList.contains('reading-mode');
+      : document.body.classList.contains('reading-mode'));
     if (isReadingMode) document.body.classList.add('reading-mode');
 
     function toggleReadingMode(force) {
+      if (TEXT_MODE) return;
       isReadingMode = typeof force === 'boolean' ? force : !isReadingMode;
       document.body.classList.toggle('reading-mode', isReadingMode);
       readingProgress.style.display = isReadingMode ? 'block' : 'none';
@@ -462,6 +478,12 @@
 
     // --- Scroll synchronization ---
     function scrollToLine(targetLine) {
+      if (viewMode === 'raw') {
+        var lines = sourceView.querySelectorAll('.source-lines [data-line]');
+        var row = lines[Math.min(targetLine, lines.length) - 1];
+        if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
       var els = mdBody.querySelectorAll('[data-sourcepos]');
       if (!els.length) return;
       var best = null;
@@ -796,7 +818,8 @@
           fetch(url + '?mode=source').then(text)
         ]).then(function(parts) {
           var freshHtml = parts[0], freshSource = parts[1];
-          if (!freshHtml) return;
+          // A failed fetch is null; an empty body is a real page (a text file has no rendered view)
+          if (freshHtml === null) return;
           var content = freshHtml + '\u0000' + (freshSource || '');
           if (content === shownContent) return;
           shownContent = content;

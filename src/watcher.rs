@@ -82,10 +82,11 @@ pub(crate) fn watch_dir(
                 ) {
                     continue;
                 }
-                if !matches!(
+                let markdown = matches!(
                     path.extension().and_then(|e| e.to_str()),
-                    Some("md" | "markdown")
-                ) {
+                    Some(ext) if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+                );
+                if !markdown && !crate::server::lock(&state.open_text).contains(&path) {
                     continue;
                 }
                 let Some(current) = stamp(&path) else {
@@ -117,26 +118,21 @@ pub(crate) fn watch_dir(
                     .to_string_lossy()
                     .into_owned();
 
-                let markdown = match std::fs::read_to_string(&path) {
-                    Ok(s) => s,
+                let style = render::Style::new(syntax_theme.as_ref(), state.features);
+                let page = match render::load(&path, Path::new(&relpath), style) {
+                    Ok(render::Loaded::Page(page)) => page,
+                    // Grown past the size limit or turned binary: the page keeps its last version
+                    Ok(render::Loaded::Download) => continue,
                     Err(e) => {
                         eprintln!("birta: could not read {relpath}: {e}");
                         continue;
                     }
                 };
-
-                let html = render::render_dir(
-                    &markdown,
-                    render::Style::new(syntax_theme.as_ref(), state.features),
-                    std::path::Path::new(&relpath),
-                );
-                let source = render::render_source(&markdown, syntax_theme.as_ref());
-                let file_stats = render::format_file_stats(&markdown);
                 let _ = tx.send(ContentUpdate {
                     relpath,
-                    rendered_html: html,
-                    source_html: source,
-                    file_stats,
+                    rendered_html: page.html,
+                    source_html: page.source,
+                    file_stats: page.stats,
                 });
             }
         },

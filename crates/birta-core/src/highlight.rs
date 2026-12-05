@@ -39,7 +39,61 @@ pub fn highlight_source(source: &str, syntax_theme: Option<&SyntaxTheme>) -> Str
     let syntax = ss
         .find_syntax_by_extension("md")
         .unwrap_or_else(|| ss.find_syntax_plain_text());
+    highlight_with(source, syntax, syntax_theme)
+}
 
+/// Highlight a whole file as source, choosing the syntax from `file_name`
+/// and the first line (see [`syntax_name_for`]).
+///
+/// Same output and long-line handling as [`highlight_source`].
+pub fn highlight_file(source: &str, file_name: &str, syntax_theme: Option<&SyntaxTheme>) -> String {
+    highlight_with(source, syntax_for(file_name, source), syntax_theme)
+}
+
+/// The name of the syntax [`highlight_file`] uses, e.g. `"Rust"` or `"Plain Text"`.
+pub fn syntax_name_for(file_name: &str, source: &str) -> &'static str {
+    &syntax_for(file_name, source).name
+}
+
+/// Extensions the bundled syntaxes lack, mapped to the closest one they have.
+const EXTENSION_ALIASES: &[(&str, &str)] = &[
+    ("ts", "js"),
+    ("tsx", "js"),
+    ("mts", "js"),
+    ("cts", "js"),
+    ("jsonc", "json"),
+    ("json5", "json"),
+];
+
+fn syntax_for(file_name: &str, source: &str) -> &'static syntect::parsing::SyntaxReference {
+    let ss = syntax_set();
+    let lower = file_name.to_ascii_lowercase();
+    let extension = lower
+        .rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map(|(_, ext)| ext);
+    let by_extension = extension.and_then(|ext| {
+        let ext = EXTENSION_ALIASES
+            .iter()
+            .find(|(from, _)| *from == ext)
+            .map_or(ext, |(_, to)| to);
+        ss.find_syntax_by_extension(ext)
+    });
+    // Syntaxes list whole names such as `Makefile` and `Gemfile` among their extensions
+    let by_name = || ss.find_syntax_by_extension(file_name);
+    let first_line = source.lines().next().unwrap_or("");
+    by_extension
+        .or_else(by_name)
+        .or_else(|| ss.find_syntax_by_first_line(first_line))
+        .unwrap_or_else(|| ss.find_syntax_plain_text())
+}
+
+fn highlight_with(
+    source: &str,
+    syntax: &syntect::parsing::SyntaxReference,
+    syntax_theme: Option<&SyntaxTheme>,
+) -> String {
+    let ss = syntax_set();
     let html = match syntax_theme {
         None => highlight_classed(source, syntax, ss),
         Some(st) => highlight_styled(source, syntax, ss, st),
@@ -322,6 +376,48 @@ mod tests {
     use super::tests_support::default_syntax_theme;
 
     const CRLF_SOURCE: &str = "# H1\r\n## H2 text\r\n\r\nbody\rlone cr\r\n";
+
+    #[test]
+    fn syntax_follows_the_file_name_then_the_first_line() {
+        for (name, source, syntax) in [
+            ("main.rs", "", "Rust"),
+            ("Cargo.TOML.json", "", "JSON"),
+            ("app.tsx", "", "JavaScript"),
+            ("config.yml", "", "YAML"),
+            ("Makefile", "", "Makefile"),
+            ("Gemfile", "", "Ruby"),
+            (
+                "deploy",
+                "#!/usr/bin/env bash\necho hi\n",
+                "Bourne Again Shell (bash)",
+            ),
+            ("tool", "#!/usr/bin/env python3\n", "Python"),
+            ("LICENSE", "MIT License\n", "Plain Text"),
+            ("notes.txt", "", "Plain Text"),
+            ("unknown.zzz", "", "Plain Text"),
+            (".gitignore", "target\n", "Plain Text"),
+        ] {
+            assert_eq!(syntax_name_for(name, source), syntax, "{name}");
+        }
+    }
+
+    #[test]
+    fn highlighted_files_escape_markup_in_every_mode() {
+        let hostile = "</pre><script>alert(1)</script><img src=x onerror=alert(1)>\n";
+        for name in ["page.html", "image.svg", "app.js", "notes.txt", "LICENSE"] {
+            for mode in [None, Some(&default_syntax_theme())] {
+                let html = highlight_file(hostile, name, mode);
+                assert!(
+                    !html.contains("<script") && !html.contains("<img") && !html.contains("</pre"),
+                    "{name}: {html}"
+                );
+                assert!(
+                    html.contains("&lt;script&gt;") || html.contains("&lt;</span>"),
+                    "{name}: {html}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn highlight_source_escapes_carriage_returns_css_class_mode() {

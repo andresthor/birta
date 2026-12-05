@@ -869,19 +869,45 @@ fn format_size(bytes: usize) -> String {
 /// a flex container with a line-number column and a `<pre><code>` block.
 pub fn render_source(markdown: &str, syntax_theme: Option<&SyntaxTheme>) -> String {
     let highlighted = crate::highlight::highlight_source(markdown, syntax_theme);
-    let line_count = markdown.lines().count().max(1);
+    source_layout(markdown, &highlighted)
+}
+
+/// Render any text file in the same layout as [`render_source`], the syntax
+/// chosen from `file_name` and its first line.
+///
+/// With `highlight` off the text is only escaped: for files too large to
+/// highlight at a reasonable cost.
+pub fn render_code(
+    source: &str,
+    file_name: &str,
+    syntax_theme: Option<&SyntaxTheme>,
+    highlight: bool,
+) -> String {
+    let body = if highlight {
+        crate::highlight::highlight_file(source, file_name, syntax_theme)
+    } else {
+        // The HTML parser normalizes raw CRs to LF, which breaks CRLF line alignment and copying
+        html_escape(source).replace('\r', "&#13;")
+    };
+    source_layout(source, &body)
+}
+
+fn source_layout(source: &str, highlighted: &str) -> String {
+    let line_count = source.lines().count().max(1);
 
     let mut html = String::with_capacity(highlighted.len() + line_count * 60);
     html.push_str("<div class=\"source-lines\">");
     for i in 1..=line_count {
-        html.push_str("<span data-line=\"");
+        html.push_str("<span id=\"L");
+        html.push_str(&i.to_string());
+        html.push_str("\" data-line=\"");
         html.push_str(&i.to_string());
         html.push_str("\">");
         html.push_str(&i.to_string());
         html.push_str("</span>");
     }
     html.push_str("</div><pre class=\"source-code\"><code>");
-    html.push_str(&highlighted);
+    html.push_str(highlighted);
     html.push_str("</code></pre>");
     html
 }

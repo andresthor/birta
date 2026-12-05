@@ -253,3 +253,43 @@ async fn ws_rejects_cross_origin_upgrades() {
         .expect_err("foreign origin must be refused");
     assert_eq!(err, "HTTP 403");
 }
+
+async fn next_content(
+    ws: &mut (impl StreamExt<Item = Result<Message, impl std::fmt::Debug>> + Unpin),
+) -> serde_json::Value {
+    let msg = timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out")
+        .expect("stream ended")
+        .expect("ws error");
+    let Message::Text(text) = msg else {
+        panic!("expected text message, got {msg:?}");
+    };
+    serde_json::from_str(&text).expect("expected JSON")
+}
+
+#[tokio::test]
+async fn a_text_file_opens_as_code_and_reloads_live() {
+    let mut tmpfile = TempBuilder::new()
+        .prefix("conf")
+        .suffix(".toml")
+        .tempfile()
+        .unwrap();
+    writeln!(tmpfile, "name = \"before\"").unwrap();
+    tmpfile.flush().unwrap();
+
+    let port = start_server(&tmpfile).await;
+    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws"))
+        .await
+        .expect("failed to connect");
+
+    let initial = next_content(&mut ws).await;
+    assert_eq!(initial["html"], "", "a text file has no rendered view");
+    assert!(initial["source"].as_str().unwrap().contains("before"));
+
+    std::fs::write(tmpfile.path(), "name = \"<script>after</script>\"\n").unwrap();
+    let update = next_content(&mut ws).await;
+    let source = update["source"].as_str().unwrap();
+    assert!(source.contains("&lt;script&gt;after") || source.contains("after"));
+    assert!(!source.contains("<script"), "{source}");
+}
