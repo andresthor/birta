@@ -35,10 +35,6 @@ async function styledTokens(page: Page): Promise<string[]> {
   }, TOKENS);
 }
 
-async function tokenCount(page: Page): Promise<number> {
-  return page.locator(TOKENS).count();
-}
-
 for (const colorScheme of ["light", "dark"] as const) {
   test.describe(`github ${colorScheme}`, () => {
     test.use({ colorScheme });
@@ -57,7 +53,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       await page.goto("/view/code-tokens.md");
       await page.locator('#view-toggle .view-btn[data-view="raw"]').click();
       await expect(page.locator("#source-view")).toBeVisible();
-      expect(await tokenCount(page)).toBeGreaterThan(0);
+      expect(await page.locator(".source-code span").count()).toBeGreaterThan(0);
       expect(await styledTokens(page)).toEqual([]);
     });
 
