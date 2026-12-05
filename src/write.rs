@@ -5,7 +5,7 @@
 //! same folder, are synced, take the old file's mode and replace it in one rename: a reader
 //! sees the old file or the new one, never a part.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -153,6 +153,19 @@ const SEARCH: libc::c_int = libc::O_SEARCH | libc::O_CLOEXEC;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const SEARCH: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
 
+/// Opens the folder `name` in `at`; a kernel that refuses a search-only open gets a readable one.
+fn open_dir(at: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<libc::c_int> {
+    // SAFETY: `at` is AT_FDCWD or an open folder fd, and `name` is NUL-terminated
+    let open = |flags| check(unsafe { libc::openat(at, name.as_ptr(), flags) });
+    match open(flags) {
+        // macOS before O_SEARCH existed; O_NOFOLLOW carries over
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) && flags & SEARCH == SEARCH => {
+            open(flags & !SEARCH | libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        }
+        other => other,
+    }
+}
+
 /// An open folder, and its path for messages only.
 struct Dir {
     fd: OwnedFd,
@@ -181,8 +194,7 @@ impl Dir {
         // Only the file's own folder is read (to fsync it); those above need only search permission
         let read = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
         let flags_at = |depth: usize| if depth == names.len() { read } else { SEARCH };
-        // SAFETY: a valid NUL-terminated path; the fd returned is owned below
-        let fd = check(unsafe { libc::open(c"/".as_ptr(), flags_at(0)) })?;
+        let fd = open_dir(libc::AT_FDCWD, c"/", flags_at(0))?;
         // From `/`, so a folder above the root swapped for a symlink is refused too
         let mut dir = Dir {
             // SAFETY: `fd` was just opened and nothing else owns it
@@ -192,12 +204,11 @@ impl Dir {
         for (i, name) in names.iter().enumerate() {
             let c = c_name(name)?;
             let flags = flags_at(i + 1) | libc::O_NOFOLLOW;
-            // SAFETY: an open folder fd and a valid NUL-terminated name
-            let fd = unsafe { libc::openat(dir.fd.as_raw_fd(), c.as_ptr(), flags) };
-            let fd = check(fd).map_err(|e| match e.raw_os_error() {
-                Some(libc::ELOOP | libc::ENOTDIR) => WriteError::NotAFile,
-                _ => e.into(),
-            })?;
+            let fd =
+                open_dir(dir.fd.as_raw_fd(), &c, flags).map_err(|e| match e.raw_os_error() {
+                    Some(libc::ELOOP | libc::ENOTDIR) => WriteError::NotAFile,
+                    _ => e.into(),
+                })?;
             dir = Dir {
                 // SAFETY: `fd` was just opened and nothing else owns it
                 fd: unsafe { OwnedFd::from_raw_fd(fd) },
