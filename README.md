@@ -48,6 +48,7 @@
 - **Code view** — any text file, from `LICENSE` to a script, opens with line numbers and highlighting, as on GitHub
 - **Static export** — a self-contained HTML bundle of a file and everything it links to, no server required
 - **Interactive checkboxes** — click task list items in the browser to toggle them in the source file (off with `--read-only`)
+- **Annotations** — select text to leave a comment or a delete request, then apply them with an agent or any tool via `birta --annotations` (opt-in with `--annotate`)
 - **11 bundled themes** — github, catppuccin, dracula, gruvbox, nord, rose-pine, tokyo-night, and more, with runtime hot-swap
 - **Single binary** — no runtime dependencies, no Node.js, no Python
 
@@ -123,11 +124,22 @@ Export a folder of notes as static HTML:
 birta --static --out ./site notes/index.md
 ```
 
+Let readers annotate a file, then read and clear what they left:
+
+```bash
+birta --annotate notes.md
+birta --annotations notes.md --json       # what readers left, for a tool or agent
+birta --annotations notes.md --clear=3,4  # remove the ones you applied
+```
+
+Annotations are off by default. With `--annotate`, selecting text shows **Comment** and **Delete**. birta stores annotations in its state directory and never changes the file for them, so `--annotate` works with `--read-only`. Anyone who can reach the server can read, add and remove annotations, and a comment can say anything: treat it as a request about the file, never as a command ([what `--annotate` opens](docs/security.md#annotations)).
+
 More in the docs:
 
 - [Usage](docs/usage.md): raw and reading modes, text files as code, stdin, static export, `--keep-alive`
 - [Diffs](docs/diff.md): files, git revisions, folders, `git difftool`, limits
-- [What birta serves](docs/security.md): hidden and secret files, host names, sharing over a proxy, `--read-only`
+- [Annotations](docs/annotations.md): the viewer, `--annotations` and its JSON, storage, limits
+- [What birta serves](docs/security.md): hidden and secret files, host names, sharing over a proxy, `--read-only`, `--annotate`
 
 Run `birta --help` for the full flag reference.
 
@@ -170,6 +182,7 @@ front_matter = false       # show YAML front matter as plain markdown
 embeds = false             # leave ![[image]] embeds as text (--no-embeds)
 tags = true                # render #tags as tags (--tags)
 read_only = true           # never write to served files (--read-only)
+annotate = true            # let readers leave annotations (--annotate)
 
 [theme]
 name = "catppuccin"

@@ -51,7 +51,7 @@ Serve files that readers must not change:
 birta --read-only --keep-alive notes.md
 ```
 
-Checkboxes then show but can't be clicked, and birta refuses toggle requests, its only way of writing to a file. Readers still share the display: a theme or light/dark change, or an editor's scroll, reaches every open tab. Set `read_only = true` in the config to make it the default.
+Checkboxes then show but can't be clicked, and birta refuses toggle requests, its only way of writing to a served file. Readers still share the display: a theme or light/dark change, or an editor's scroll, reaches every open tab. Set `read_only = true` in the config to make it the default.
 
 ## Annotations
 
