@@ -1011,7 +1011,7 @@
         });
       }
 
-      // Text nodes under `roots`, each once, skipping embeds and KaTeX's hidden MathML
+      // Text nodes under `roots`, which never nest, skipping embeds and KaTeX's hidden MathML
       function textNodes(roots) {
         var nodes = [];
         roots.forEach(function(root) {
@@ -1023,14 +1023,15 @@
             }
           });
           for (var n = walker.nextNode(); n; n = walker.nextNode()) {
-            if (nodes.indexOf(n) === -1) nodes.push(n);
+            nodes.push(n);
           }
         });
         return nodes;
       }
 
       // The range of `needle` in `nodes`, white space aside, as selections and rendering differ in it
-      function findText(nodes, needle) {
+      // `nth` picks among repeats, counting from 0; past the last, the last one
+      function findText(nodes, needle, nth) {
         var want = needle.replace(/\s+/g, '');
         if (!want) return null;
         var chars = [], at = [];
@@ -1040,8 +1041,13 @@
             if (!/\s/.test(data[i])) { chars.push(data[i]); at.push([n, i]); }
           }
         });
-        var index = chars.join('').indexOf(want);
+        var joined = chars.join(''), index = joined.indexOf(want);
         if (index === -1) return null;
+        for (var k = 0; k < (nth || 0); k++) {
+          var next = joined.indexOf(want, index + want.length);
+          if (next === -1) break;
+          index = next;
+        }
         var first = at[index], last = at[index + want.length - 1];
         var range = document.createRange();
         range.setStart(first[0], first[1]);
@@ -1054,12 +1060,25 @@
         var blocks = blocksFor(a.lines);
         if (!blocks.length) return null;
         var nodes = textNodes(blocks);
-        var range = findText(nodes, a.rendered_quote) || (a.quote && findText(nodes, a.quote));
+        var nth = repeatsBefore(a, sourcepos(blocks[0]).start);
+        var range = findText(nodes, a.rendered_quote, nth) || (a.quote && findText(nodes, a.quote, nth));
         if (range || !a.approximate) return range || null;
         range = document.createRange();
         range.setStartBefore(blocks[0]);
         range.setEndAfter(blocks[blocks.length - 1]);
         return range;
+      }
+
+      // How often the quote's source repeats in its block before it, which the rendered text mirrors
+      function repeatsBefore(a, firstLine) {
+        var code = sourceView.querySelector('.source-code code');
+        if (!code || !a.utf16 || !a.quote) return 0;
+        var source = code.textContent, from = 0;
+        for (var line = 1; line < firstLine && from !== -1; line++) from = source.indexOf('\n', from) + 1;
+        var lead = source.slice(Math.max(from, 0), a.utf16.start);
+        var count = 0;
+        for (var at = lead.indexOf(a.quote); at !== -1; at = lead.indexOf(a.quote, at + a.quote.length)) count++;
+        return count;
       }
 
       // The raw view's text is the source itself, so the server's UTF-16 offsets apply as they are
@@ -1216,6 +1235,10 @@
       });
 
       // --- Selecting ---
+      // The last or first CONTEXT units of `text`, never half a surrogate pair, which JSON can't carry
+      function before(text) { return text.slice(-CONTEXT).replace(/^[\uDC00-\uDFFF]/, ''); }
+      function after(text) { return text.slice(0, CONTEXT).replace(/[\uD800-\uDBFF]$/, ''); }
+
       function textBefore(root, node, offset) {
         var range = document.createRange();
         range.selectNodeContents(root);
@@ -1235,18 +1258,18 @@
           var code = sourceView.querySelector('.source-code code');
           if (!code || !code.contains(range.startContainer) || !code.contains(range.endContainer)) return null;
           var whole = code.textContent;
-          var before = textBefore(code, range.startContainer, range.startOffset);
+          var head = textBefore(code, range.startContainer, range.startOffset);
           var upTo = textBefore(code, range.endContainer, range.endOffset);
-          quote = whole.slice(before.length, upTo.length);
-          var startLine = before.split('\n').length;
+          quote = whole.slice(head.length, upTo.length);
+          var startLine = head.split('\n').length;
           // A selection ending just after a line break ends on the line before it
           var endLine = upTo.replace(/\n$/, '').split('\n').length;
           return {
             range: range,
             lines: { start: startLine, end: Math.max(startLine, endLine) },
             quote: quote,
-            prefix: before.slice(-CONTEXT),
-            suffix: whole.slice(upTo.length, upTo.length + CONTEXT)
+            prefix: before(head),
+            suffix: after(whole.slice(upTo.length))
           };
         }
 
@@ -1261,12 +1284,12 @@
           range: range,
           lines: { start: Math.min(from.start, to.start), end: Math.max(from.end, to.end) },
           quote: quote,
-          prefix: textBefore(first, range.startContainer, range.startOffset).slice(-CONTEXT),
+          prefix: before(textBefore(first, range.startContainer, range.startOffset)),
           suffix: (function() {
-            var after = document.createRange();
-            after.setStart(range.endContainer, range.endOffset);
-            after.setEnd(last, last.childNodes.length);
-            return after.toString().slice(0, CONTEXT);
+            var rest = document.createRange();
+            rest.setStart(range.endContainer, range.endOffset);
+            rest.setEnd(last, last.childNodes.length);
+            return after(rest.toString());
           })()
         };
       }
@@ -1291,8 +1314,17 @@
       }
 
       function selectionChanged() {
-        if (!form.hidden) return;
         var captured = captureSelection();
+        // A new selection while the form is open replaces the one it holds, as after a 409
+        if (!form.hidden) {
+          if (captured && !captured.refused) {
+            pending = { lines: captured.lines, quote: captured.quote, prefix: captured.prefix,
+                        suffix: captured.suffix, rev: currentRev };
+            formQuote.textContent = pending.quote;
+            error.textContent = '';
+          }
+          return;
+        }
         if (!captured) { hideToolbar(); return; }
         commentBtn.hidden = deleteBtn.hidden = !!captured.refused;
         note.hidden = !captured.refused;

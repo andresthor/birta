@@ -190,7 +190,8 @@ impl<'a> Style<'a> {
     }
 }
 
-/// The options every render of the CLI's settings uses, which `locate` must match.
+/// The options the CLI renders with. `locate` reads only their parse settings, so it may pass
+/// no resolver or syntax theme.
 pub fn render_options<'a>(
     style: Style<'a>,
     resolver: Option<&'a dyn Resolver>,

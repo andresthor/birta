@@ -555,6 +555,30 @@ fn identity(path: &Path) -> Option<Identity> {
     Some((0, 0, meta.created().ok()))
 }
 
+/// Watches the annotation store's folder, so tabs hear of changes made by `birta --annotations
+/// --clear` or another birta. The folder is created first, as a watch needs it to exist.
+pub(crate) fn watch_annotations(
+    store: &crate::annotations::Store,
+    tx: broadcast::Sender<()>,
+) -> anyhow::Result<Watcher> {
+    use crate::annotations::Store;
+    store.ensure_dir()?;
+    let mut debouncer = new_debouncer(
+        Duration::from_millis(200),
+        move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
+            let Ok(events) = events else { return };
+            let state_file = |path: &Path| path.file_name().is_some_and(Store::is_state_file);
+            if events.iter().any(|event| state_file(&event.path)) {
+                let _ = tx.send(());
+            }
+        },
+    )?;
+    debouncer
+        .watcher()
+        .watch(store.dir(), RecursiveMode::NonRecursive)?;
+    Ok(debouncer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -78,7 +78,7 @@ async function open(page: Page) {
 }
 
 /** Selects `text` inside the first element matching `selector`, as a reader would. */
-async function select(page: Page, selector: string, text: string) {
+async function select(page: Page, selector: string, text: string, toolbar = true) {
   await page.evaluate(
     ([selector, text]) => {
       const root = document.querySelector(selector)!;
@@ -97,7 +97,7 @@ async function select(page: Page, selector: string, text: string) {
     },
     [selector, text]
   );
-  await expect(page.locator("#annotate-toolbar")).toBeVisible();
+  if (toolbar) await expect(page.locator("#annotate-toolbar")).toBeVisible();
 }
 
 test("a comment is added, listed, highlighted and removed", async ({ page }) => {
@@ -172,6 +172,48 @@ test("a stale selection is refused and keeps the typed comment", async ({ page }
   await expect(page.locator("#annotate-error")).toContainText("Select it again");
   await expect(page.locator("#annotate-text")).toHaveValue("keep me");
   expect(stored()).toEqual([]);
+
+  // Selecting again, with the form still open, takes the file as it is now
+  await expect(page.locator("#content p").first()).toContainText("sleepy");
+  await select(page, "#content p", "lazy", false);
+  await expect(page.locator("#annotate-quote")).toHaveText("lazy");
+  await expect(page.locator("#annotate-error")).toBeEmpty();
+  await page.locator("#annotate-submit").click();
+  await expect(page.locator("#annotations-count")).toHaveText("1");
+  expect(stored()).toMatchObject([{ kind: "comment", comment: "keep me", quote: "lazy" }]);
+});
+
+test("a repeated word highlights where it was annotated", async ({ page }) => {
+  fs.writeFileSync(file, "# Notes\n\nThe cat sat by the other cat.\n");
+  await open(page);
+  await page.evaluate(() => {
+    const text = document.querySelector("#content p")!.firstChild as Text;
+    const at = text.data.lastIndexOf("cat");
+    const range = document.createRange();
+    range.setStart(text, at);
+    range.setEnd(text, at + 3);
+    getSelection()!.removeAllRanges();
+    getSelection()!.addRange(range);
+  });
+  await expect(page.locator("#annotate-toolbar")).toBeVisible();
+  await page.locator("#annotate-delete").click();
+  await expect(page.locator("#annotations-count")).toHaveText("1");
+  const offset = await page.evaluate(() => {
+    for (const range of CSS.highlights.get("birta-delete")!) {
+      if ((range as Range).startContainer.parentElement?.closest("#content")) return (range as Range).startOffset;
+    }
+    return -1;
+  });
+  expect(offset).toBe("The cat sat by the other ".length);
+});
+
+test("context next to an emoji never splits it", async ({ page }) => {
+  fs.writeFileSync(file, `# Notes\n\nx${"😀".repeat(40)} target here\n`);
+  await open(page);
+  await select(page, "#content p", "target");
+  await page.locator("#annotate-delete").click();
+  await expect(page.locator("#annotations-count")).toHaveText("1");
+  expect(stored()).toMatchObject([{ kind: "delete", quote: "target" }]);
 });
 
 test("selections inside embeds are refused", async ({ page }) => {

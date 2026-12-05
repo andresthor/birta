@@ -505,7 +505,7 @@ async fn a_bad_removal_is_refused() {
 async fn the_store_watch_hears_a_clear_from_outside() {
     let f = fixture(true, false);
     let store = Store::new(&f.store_dir);
-    let _watch = super::watch(&store, f.state.annotations_tx.clone()).unwrap();
+    let _watch = crate::watcher::watch_annotations(&store, f.state.annotations_tx.clone()).unwrap();
     let mut changes = f.state.annotations_tx.subscribe();
     let body = new_comment(&rev(NOTE));
     let added = send(&f.state, request(Method::POST, "notes.md", Some(&body))).await;
@@ -530,4 +530,34 @@ fn context_is_cut_by_characters() {
     assert_eq!(super::last_chars("hi", 0), "");
     assert_eq!(super::first_chars("héllo", 2), "hé");
     assert_eq!(super::first_chars("hi", 9), "hi");
+}
+
+#[tokio::test]
+async fn a_listing_follows_the_file_as_it_is_now() {
+    let f = fixture(true, false);
+    let added = send(
+        &f.state,
+        request(Method::POST, "notes.md", Some(&new_comment(&rev(NOTE)))),
+    )
+    .await;
+    assert_eq!(added.status(), StatusCode::CREATED);
+
+    let edited = format!("# Notes\n\n😀 new line\n{}", &NOTE["# Notes\n".len()..]);
+    std::fs::write(f.base.join("notes.md"), &edited).unwrap();
+    let listed = json_of(send(&f.state, request(Method::GET, "notes.md", None)).await).await;
+    let annotation = &listed["annotations"][0];
+    assert_eq!(annotation["status"], "moved");
+    assert_eq!(annotation["lines"], json!({ "start": 5, "end": 5 }));
+    let start = edited[..edited.find("brown").unwrap()].encode_utf16().count();
+    assert_eq!(annotation["utf16"], json!({ "start": start, "end": start + 9 }));
+    assert_eq!(listed["rev"], rev(&edited));
+
+    // A file that is no longer UTF-8 leaves its annotations listed, tied to nothing
+    std::fs::write(f.base.join("notes.md"), b"# Notes\n\n\xff\xfe\n").unwrap();
+    let listed = json_of(send(&f.state, request(Method::GET, "notes.md", None)).await).await;
+    assert_eq!(listed["rev"], Value::Null);
+    let annotation = &listed["annotations"][0];
+    assert_eq!(annotation["status"], "orphaned");
+    assert_eq!(annotation["utf16"], Value::Null);
+    assert_eq!(annotation["lines"], Value::Null);
 }

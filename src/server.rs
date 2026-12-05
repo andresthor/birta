@@ -505,7 +505,10 @@ pub async fn start(
     let state_for_watcher = Arc::clone(&state);
     let _debouncer = watcher::watch_dir(state.base_dir.clone(), tx, state_for_watcher)?;
     let _annotation_watcher = match &state.annotations {
-        Some(store) => Some(crate::annotate::watch(store, state.annotations_tx.clone())?),
+        Some(store) => Some(watcher::watch_annotations(
+            store,
+            state.annotations_tx.clone(),
+        )?),
         None => None,
     };
 
@@ -951,7 +954,7 @@ pub(crate) async fn resolve_safe_path(
 
 /// Whether `canonical`, reached by asking for `relative`, lies outside the served
 /// folder or is a path birta refuses there.
-pub(crate) fn is_refused(state: &AppState, relative: &str, canonical: &StdPath) -> bool {
+fn is_refused(state: &AppState, relative: &str, canonical: &StdPath) -> bool {
     let Ok(inside) = canonical.strip_prefix(&state.base_dir) else {
         return true;
     };

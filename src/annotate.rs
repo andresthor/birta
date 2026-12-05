@@ -7,24 +7,19 @@
 
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use notify::RecursiveMode;
-use notify_debouncer_mini::new_debouncer;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::broadcast;
 
 use birta_core::locate::Selection;
 
 use crate::annotations::{self, Error, Kind, Request, Store};
 use crate::render::{self, Style};
 use crate::server::{AppState, resolve_safe_path};
-use crate::watcher::Watcher;
 
 /// Most bytes in a request body: a full comment and quote with room for JSON escaping.
 pub(crate) const BODY_LIMIT: usize = 64 * 1024;
@@ -138,10 +133,8 @@ pub(crate) async fn remove(
         Err(refused) => return refused.into_response(),
     };
     if removal.ids.is_empty() || removal.ids.len() > MAX_IDS {
-        return refusal(
-            StatusCode::BAD_REQUEST,
-            "name between 1 and 200 annotation ids",
-        );
+        let message = format!("name between 1 and {MAX_IDS} annotation ids");
+        return refusal(StatusCode::BAD_REQUEST, &message);
     }
     let response = blocking(move || {
         store.clear(&file, Some(&removal.ids))?;
@@ -150,26 +143,6 @@ pub(crate) async fn remove(
     .await;
     announce(&state, &response);
     response
-}
-
-/// Watches the store's directory, so a tab hears of changes made by `birta --annotations
-/// --clear` or another birta. The directory is created first, as a watch needs it to exist.
-pub(crate) fn watch(store: &Store, tx: broadcast::Sender<()>) -> anyhow::Result<Watcher> {
-    store.ensure_dir()?;
-    let mut debouncer = new_debouncer(
-        Duration::from_millis(200),
-        move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
-            let Ok(events) = events else { return };
-            let state_file = |path: &StdPath| path.file_name().is_some_and(Store::is_state_file);
-            if events.iter().any(|event| state_file(&event.path)) {
-                let _ = tx.send(());
-            }
-        },
-    )?;
-    debouncer
-        .watcher()
-        .watch(store.dir(), RecursiveMode::NonRecursive)?;
-    Ok(debouncer)
 }
 
 /// The store and the canonical markdown file `relpath` names, or the refusal to send.
@@ -246,17 +219,25 @@ fn listing(store: &Store, file: &StdPath) -> Result<Response, Error> {
         .as_deref()
         .map(|s| crate::write::rev_of(s.as_bytes()));
     let note = store.note(file)?;
-    let annotations: Vec<_> = note
+    let stored = note.as_ref().map_or(&[][..], |note| &note.annotations[..]);
+    let anchors = annotations::reanchor_all(stored, source.as_deref(), rev.as_deref());
+    // The page finds raw-view text by UTF-16 offsets, as JavaScript strings count
+    let bytes: Vec<usize> = anchors
         .iter()
-        .flat_map(|note| &note.annotations)
-        .map(|a| {
-            let anchor = annotations::reanchor(a, source.as_deref(), rev.as_deref());
-            // The page finds raw-view text by UTF-16 offsets, as JavaScript strings count
-            let utf16 = anchor.range.zip(source.as_deref()).map(|(range, source)| {
-                let start = source[..range.start].encode_utf16().count();
-                let len = source[range.start..range.end].encode_utf16().count();
-                json!({ "start": start, "end": start + len })
-            });
+        .filter_map(|anchor| anchor.range)
+        .flat_map(|range| [range.start, range.end])
+        .collect();
+    let units = source
+        .as_deref()
+        .map(|s| utf16_offsets(s, bytes))
+        .unwrap_or_default();
+    let annotations: Vec<_> = stored
+        .iter()
+        .zip(&anchors)
+        .map(|(a, anchor)| {
+            let utf16 = anchor
+                .range
+                .map(|range| json!({ "start": units[&range.start], "end": units[&range.end] }));
             json!({
                 "id": a.id,
                 "kind": a.kind,
@@ -272,6 +253,21 @@ fn listing(store: &Store, file: &StdPath) -> Result<Response, Error> {
         })
         .collect();
     Ok(axum::Json(json!({ "rev": rev, "annotations": annotations })).into_response())
+}
+
+/// The UTF-16 offset of each byte offset in `bytes`, all on character boundaries of `source`,
+/// in one pass over it.
+fn utf16_offsets(source: &str, mut bytes: Vec<usize>) -> std::collections::HashMap<usize, usize> {
+    bytes.sort_unstable();
+    bytes.dedup();
+    let mut offsets = std::collections::HashMap::with_capacity(bytes.len());
+    let (mut byte, mut unit) = (0, 0);
+    for at in bytes {
+        unit += source[byte..at].encode_utf16().count();
+        byte = at;
+        offsets.insert(at, unit);
+    }
+    offsets
 }
 
 fn error_response(e: Error) -> Response {

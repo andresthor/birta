@@ -23,7 +23,7 @@ use birta_core::locate::{Approximate, Selection, locate};
 use birta_core::render::RenderOptions;
 use serde::{Deserialize, Serialize};
 
-pub use anchor::{Anchor, Status, reanchor};
+pub use anchor::{Anchor, Status, reanchor, reanchor_all};
 
 use crate::write::rev_of;
 

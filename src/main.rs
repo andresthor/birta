@@ -335,12 +335,6 @@ async fn main() -> anyhow::Result<()> {
     keybindings.apply_overrides(&cli.bind);
     let keybindings_json = keybindings.to_json();
 
-    let annotations = if merged.annotate && !cli.static_mode {
-        Some(birta::annotations::Store::open_default()?)
-    } else {
-        None
-    };
-
     let Some(file) = file else {
         let opts = birta::server::ServerOptions {
             port: merged.port,
@@ -452,7 +446,10 @@ async fn main() -> anyhow::Result<()> {
         read_only: merged.read_only,
         allow_hidden: cli.allow_hidden,
         allowed_hosts: cli.allow_hosts.clone(),
-        annotations,
+        annotations: merged
+            .annotate
+            .then(birta::annotations::Store::open_default)
+            .transpose()?,
     };
     birta::server::run(file, opts).await
 }
