@@ -993,9 +993,12 @@ fn filtered_html(html: &str) -> String {
         rest = &rest[pos..];
         if tag_named(rest, &PAGE_TAGS).is_some() {
             rest = &rest[tag_len(rest)..];
-            // Keep what the tag split apart from closing up: `<sty<meta>le>` must not become `<style>`
+            // Keep what the tag split apart from closing up: `<sty<meta>le>` must not become `<style>`.
+            // At the end of an inline node, what follows is the next node's text
             let joins = |c: Option<char>| c.is_some_and(|c| !c.is_ascii_whitespace());
-            if joins(out.chars().next_back()) && joins(rest.chars().next()) {
+            if joins(out.chars().next_back())
+                && !rest.starts_with(|c: char| c.is_ascii_whitespace())
+            {
                 out.push(' ');
             }
         } else {
@@ -1212,6 +1215,20 @@ mod tests {
         );
         let lower = html.to_lowercase();
         for tag in ["<meta", "<link", "<base", "<style"] {
+            assert!(!lower.contains(tag), "{tag} in: {html}");
+        }
+    }
+
+    #[test]
+    fn a_tag_dropped_at_the_end_of_inline_html_does_not_join_the_next_text() {
+        // A browser ends these early, at `--!>` or the first `>`, so the `<` before the drop opens a tag
+        let html = plain(
+            "a <!-- x --!><<meta -->style/x <b>body{display:none}</b>\n\n\
+             b <? x ><<meta ?>style/x <b>body{display:none}</b>\n\n\
+             c <![CDATA[ x ><<link ]]>meta http-equiv=refresh content=0;url=https://example.com\n",
+        );
+        let lower = html.to_lowercase();
+        for tag in ["<style", "<meta"] {
             assert!(!lower.contains(tag), "{tag} in: {html}");
         }
     }
