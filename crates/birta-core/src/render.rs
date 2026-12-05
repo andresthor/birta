@@ -7,7 +7,7 @@ use comrak::{Arena, Options, format_html_with_plugins, options, parse_document};
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::theme::SyntaxTheme;
-use crate::{highlight, obsidian};
+use crate::{highlight, obsidian, raw_html};
 
 /// Maps the URLs found in a document onto the host application's routes.
 ///
@@ -920,7 +920,7 @@ pub(crate) fn comrak_options(opts: &RenderOptions<'_>) -> Options<'static> {
     options.extension.footnotes = true;
     options.extension.description_lists = true;
     options.extension.shortcodes = true;
-    options.extension.header_ids = Some(String::new());
+    options.extension.header_ids = Some(raw_html::ID_PREFIX.to_string());
     options.extension.alerts = true;
     // Kept with `filter_raw_html`, which also covers what this misses
     options.extension.tagfilter = true;
@@ -958,102 +958,13 @@ fn is_relative_link(url: &str) -> bool {
     is_relative(url) && !url.starts_with("mailto:") && !url.starts_with("tel:")
 }
 
-/// GFM's disallowed raw HTML, shown as text as on GitHub.
-const FILTERED_TAGS: [&str; 9] = [
-    "title",
-    "textarea",
-    "style",
-    "xmp",
-    "iframe",
-    "noembed",
-    "noframes",
-    "script",
-    "plaintext",
-];
-
-/// Tags that act on the whole page wherever they sit (a refresh, a base URL, a stylesheet),
-/// dropped as GitHub does.
-const PAGE_TAGS: [&str; 3] = ["meta", "link", "base"];
-
-/// Keep raw HTML from acting beyond its place in the note. comrak's tagfilter alone passes
-/// `<style/x>`, which a browser reads as `<style>`.
+/// Keep raw HTML from acting beyond its place in the note.
 fn filter_raw_html(value: &mut NodeValue) {
     match value {
-        NodeValue::HtmlBlock(block) => block.literal = filtered_html(&block.literal),
-        NodeValue::HtmlInline(raw) => *raw = filtered_html(raw),
+        NodeValue::HtmlBlock(block) => block.literal = raw_html::filter(&block.literal),
+        NodeValue::HtmlInline(raw) => *raw = raw_html::filter(raw),
         _ => {}
     }
-}
-
-fn filtered_html(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(pos) = rest.find('<') {
-        out.push_str(&rest[..pos]);
-        rest = &rest[pos..];
-        if tag_named(rest, &PAGE_TAGS).is_some() {
-            rest = &rest[tag_len(rest)..];
-            // Keep what the tag split apart from closing up: `<sty<meta>le>` must not become `<style>`.
-            // At the end of an inline node, what follows is the next node's text
-            let joins = |c: Option<char>| c.is_some_and(|c| !c.is_ascii_whitespace());
-            if joins(out.chars().next_back())
-                && !rest.starts_with(|c: char| c.is_ascii_whitespace())
-            {
-                out.push(' ');
-            }
-        } else {
-            out.push_str(if tag_named(rest, &FILTERED_TAGS).is_some() {
-                "&lt;"
-            } else {
-                "<"
-            });
-            rest = &rest[1..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// The name in `tags` that `html` opens or closes, as a browser reads the tag name.
-fn tag_named(html: &str, tags: &[&'static str]) -> Option<&'static str> {
-    let bytes = html.as_bytes();
-    let start = if bytes.get(1) == Some(&b'/') { 2 } else { 1 };
-    tags.iter().copied().find(|tag| {
-        let end = start + tag.len();
-        bytes
-            .get(start..end)
-            .is_some_and(|b| b.eq_ignore_ascii_case(tag.as_bytes()))
-            // `<linkage>` is another tag; text ending mid-tag takes its attributes from what follows,
-            // and `<meta<link>` would become `<meta` once the inner tag is dropped
-            && bytes
-                .get(end)
-                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/' | b'<'))
-    })
-}
-
-/// The length of the tag `html` starts with, up to the `>` a browser ends it at: the first one
-/// outside a quoted attribute value. Only a quote after `=` opens a value.
-fn tag_len(html: &str) -> usize {
-    let bytes = html.as_bytes();
-    let mut value_next = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            q @ (b'"' | b'\'') if value_next => {
-                match bytes[i + 1..].iter().position(|&b| b == q) {
-                    Some(end) => i += end + 1,
-                    None => return bytes.len(),
-                }
-                value_next = false;
-            }
-            b'>' => return i + 1,
-            b'=' => value_next = true,
-            b if b.is_ascii_whitespace() => {}
-            _ => value_next = false,
-        }
-        i += 1;
-    }
-    bytes.len()
 }
 
 /// Rewrite relative `src="..."` attributes in raw HTML `<img>` tags.
@@ -1541,7 +1452,33 @@ mod tests {
         static VAULT: Vault = Vault(&[("b", "# Sub\ntext\n")]);
         let html = with_vault(&VAULT, "# Sub\n\n![[b#sub]]\n\n![[b]]").html;
         assert_eq!(html.matches("id=\"").count(), 1, "got: {html}");
-        assert!(html.contains("id=\"sub\""), "got: {html}");
+        assert!(html.contains("id=\"user-content-sub\""), "got: {html}");
+    }
+
+    #[test]
+    fn headings_link_to_their_name_and_carry_the_prefix() {
+        let html = plain("# Edit text\n");
+        assert!(
+            html.contains(r##"<a href="#edit-text" aria-hidden="true" class="anchor" id="user-content-edit-text"></a>"##),
+            "got: {html}"
+        );
+    }
+
+    #[test]
+    fn raw_html_attributes_are_filtered_but_code_is_not() {
+        let code = "```html\n<div popover id=\"x\" for=\"edit-btn\">\n```\n";
+        let fenced = plain(code);
+        assert!(fenced.contains("<span class="), "not highlighted: {fenced}");
+        assert!(fenced.contains("popover"), "got: {fenced}");
+        assert!(!fenced.contains("user-content"), "got: {fenced}");
+        let html =
+            plain("<div popover id=\"x\">\n\n<label for=\"edit-btn\">a</label> `<b popover>`\n");
+        assert!(html.contains("<div  id=\"user-content-x\">"), "got: {html}");
+        assert!(
+            html.contains("<label for=\"user-content-edit-btn\">"),
+            "got: {html}"
+        );
+        assert!(html.contains(">&lt;b popover&gt;</code>"), "got: {html}");
     }
 
     #[test]
