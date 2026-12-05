@@ -5,7 +5,8 @@
 //! application renders with [`render::render`], maps URLs onto its own routes
 //! through a [`render::Resolver`], and builds its page from [`css`] plus a
 //! [`theme::ResolvedTheme`]. [`diff::diff`] compares two versions of a
-//! document as highlighted source.
+//! document as highlighted source, and [`locate::locate`] maps text selected
+//! on a rendered page back to its source.
 //!
 //! ```
 //! use birta_core::render::{RenderOptions, Resolved, Resolver, render};
@@ -37,6 +38,7 @@
 pub mod css;
 pub mod diff;
 pub mod highlight;
+pub mod locate;
 mod obsidian;
 pub mod render;
 pub mod text;
