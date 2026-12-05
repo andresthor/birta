@@ -14,6 +14,8 @@ const READ_ONLY = 3496;
 const cwd = path.resolve(__dirname, "..");
 
 const procs: ChildProcess[] = [];
+// One home for the servers and the CLI, so both see the same annotations
+const env = birtaEnv();
 let dir: string;
 // Every id the page's own elements carry, read from a page with all its controls
 let chromeIds: string[] = [];
@@ -30,7 +32,7 @@ const REFRESH =
   "[A link](notes.md)\n";
 
 const OVERLAY =
-  "# Overlay\n\n" +
+  "# Overlay\n\nA line an agent noted.\n\n" +
   '<a href="https://example.com/elsewhere" style="position:fixed;inset:0;z-index:2147483647;display:block;background:#fff">This page moved.</a>\n';
 
 const INVOKERS =
@@ -60,7 +62,7 @@ async function serve(port: number, args: string[]) {
   const proc = spawn("cargo", ["run", "--", "--no-open", "--keep-alive", "--light", "--port", String(port), ...args], {
     cwd,
     stdio: "pipe",
-    env: birtaEnv(),
+    env,
   });
   procs.push(proc);
   for (let i = 0; i < 240; i++) {
@@ -281,6 +283,21 @@ test("a fixed note element stays inside the article", async ({ page }) => {
   const header = ["body > header #theme-toggle", "body > header #reading-toggle", "body > header #theme-dropdown-btn"];
   const fileHeader = ["main > .file-header #copy-md-btn", "main > .file-header #annotations-btn"];
   expect(await coveredControls(page, [...header, ...fileHeader])).toEqual([]);
+
+  // The side list, with an agent's note in it
+  const file = path.join(dir, "overlay.md");
+  const cli = (args: string[]) => execFileSync("cargo", ["run", "-q", "--", "--annotations", file, ...args], { cwd, env });
+  cli(["--note", "--quote", "A line an agent noted."]);
+  try {
+    await page.reload();
+    await page.locator("main > .file-header #annotations-btn").click();
+    await expect(page.locator("body > #annotations-panel #notes-section")).toBeVisible();
+    const panel = ["#annotations-close", "#notes-dismiss-all", "#notes-list > li"].map((s) => `body > #annotations-panel ${s}`);
+    expect(await coveredControls(page, panel)).toEqual([]);
+    await page.locator("body > #annotations-panel #annotations-close").click();
+  } finally {
+    cli(["--clear"]);
+  }
 
   await page.locator('main > .file-header #view-toggle [data-view="raw"]').click();
   await expect(page.locator("main > .file-header #edit-btn")).toBeVisible();
