@@ -84,7 +84,10 @@ pub fn nonce() -> String {
 /// The policy for birta's own pages: only scripts carrying `nonce` run, so
 /// script tags, event handlers and `javascript:` URLs in rendered files never do.
 pub fn page_csp(nonce: &str) -> String {
-    format!("script-src 'nonce-{nonce}'; object-src 'none'; base-uri 'none'; form-action 'none'")
+    // Frames only from https: a local or data: frame could show a served file as a page
+    format!(
+        "script-src 'nonce-{nonce}'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src https:"
+    )
 }
 
 /// The policy for everything that is not one of birta's pages: served files

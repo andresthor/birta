@@ -67,8 +67,14 @@ struct Cli {
     allow_hidden: bool,
 
     /// Also answer requests for this host name (repeatable), e.g. a proxy's
-    /// name. IP addresses, localhost and *.ts.net are always answered
-    #[arg(long = "allow-host", value_name = "HOST", help_heading = "Server")]
+    /// name; .example.org allows every name below it. IP addresses, localhost
+    /// and *.ts.net are always answered
+    #[arg(
+        long = "allow-host",
+        value_name = "HOST",
+        value_parser = birta::server::parse_allowed_host,
+        help_heading = "Server"
+    )]
     allow_hosts: Vec<String>,
 
     /// Keep serving after the last tab closes, until Ctrl-C or SIGTERM

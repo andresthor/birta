@@ -710,53 +710,92 @@ async fn reject_foreign_host(
     request: Request,
     next: Next,
 ) -> Response {
+    // A Host header that can't be read is refused; only non-browser clients omit one
     let host = request
         .headers()
         .get(header::HOST)
-        .and_then(|h| h.to_str().ok());
+        .map(|h| h.to_str().unwrap_or(""));
     if host.is_none_or(|host| host_allowed(host, &state.allowed_hosts)) {
         return next.run(request).await;
     }
+    let host = host.unwrap_or_default();
     // Once only: a hostile page could otherwise flood the log
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {
-        eprintln!(
-            "birta: refused a request for Host {:?}; allow it with --allow-host",
-            host.unwrap_or_default()
-        );
+        eprintln!("birta: refused a request for Host {host:?}; allow it with --allow-host");
     }
-    StatusCode::FORBIDDEN.into_response()
+    let name = host_name(host).unwrap_or_default();
+    (
+        StatusCode::FORBIDDEN,
+        format!("birta doesn't answer to the host name {name:?}. If you reached it through a proxy, start birta with --allow-host {name}\n"),
+    )
+        .into_response()
+}
+
+/// The name in a Host header, lowercased and without port or trailing dot;
+/// `None` when it isn't a well-formed host.
+fn host_name(host: &str) -> Option<String> {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']')?;
+        let port_ok = after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+        if !port_ok || ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        return Some(ip.to_ascii_lowercase());
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                name
+            }
+            Some(_) => return None,
+            None => host,
+        }
+    };
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    let well_formed = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+    well_formed.then_some(name)
 }
 
 /// Whether `host` (a Host header, port included) is one birta answers to: an IP
-/// address, `localhost`, a Tailscale name (`*.ts.net`), or one of `allowed`.
+/// address, `localhost`, a Tailscale name (`*.ts.net`), or one of `allowed`,
+/// where an entry starting with `.` also allows every name below it.
 ///
 /// Rebinding needs a name the attacker's DNS controls; an IP address isn't one,
-/// and `.localhost` and `.ts.net` names are resolved by the OS and Tailscale.
+/// browsers resolve `.localhost` to loopback themselves, and Tailscale alone
+/// publishes `.ts.net` names, pointing them at its own addresses.
 fn host_allowed(host: &str, allowed: &[String]) -> bool {
-    let name = match host.strip_prefix('[') {
-        // An IPv6 literal, as `[::1]:4200`
-        Some(rest) => {
-            return rest
-                .split_once(']')
-                .is_some_and(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok());
-        }
-        None => host.rsplit_once(':').map_or(host, |(name, port)| {
-            if port.bytes().all(|b| b.is_ascii_digit()) {
-                name
-            } else {
-                host
-            }
-        }),
+    let Some(name) = host_name(host) else {
+        return false;
     };
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    name.parse::<std::net::Ipv4Addr>().is_ok()
+    name.parse::<std::net::IpAddr>().is_ok()
         || name == "localhost"
         || name.ends_with(".localhost")
         || name.ends_with(".ts.net")
-        || allowed
-            .iter()
-            .any(|a| a.trim_end_matches('.').eq_ignore_ascii_case(&name))
+        || allowed.iter().any(|entry| match entry.strip_prefix('.') {
+            Some(parent) => name == parent || name.ends_with(entry.as_str()),
+            None => name == *entry,
+        })
+}
+
+/// An `--allow-host` value as [`host_allowed`] compares it: lowercased, with
+/// any scheme, port, path and trailing dot dropped, and `*.example.org` as
+/// `.example.org`.
+pub fn parse_allowed_host(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    let value = value.split_once("://").map_or(value, |(_, rest)| rest);
+    let value = value.split('/').next().unwrap_or_default();
+    let (suffix, rest) = match value.strip_prefix("*.").or_else(|| value.strip_prefix('.')) {
+        Some(rest) => (true, rest),
+        None => (false, value),
+    };
+    let name = host_name(rest).ok_or_else(|| format!("not a host name: {value:?}"))?;
+    Ok(if suffix { format!(".{name}") } else { name })
 }
 
 /// Refuses requests a browser sent from another site's page. Browsers always
@@ -2694,7 +2733,12 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            !csp.contains("unsafe-inline") && !csp.contains("https:"),
+            !csp.contains("unsafe-inline")
+                && csp
+                    .split(';')
+                    .next()
+                    .is_some_and(|script| !script.contains("https:"))
+                && csp.contains("frame-src https:"),
             "{csp}"
         );
         let page = body_text(response).await;
@@ -3000,5 +3044,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn malformed_hosts_are_refused_and_suffixes_allow_names_below() {
+        let allowed = vec![".tail1234.ts.net".to_string(), "box_1".to_string()];
+        for host in [
+            "[::1]junk",
+            "[::1]:",
+            "a b",
+            "a:b",
+            "host:80:80",
+            "\u{fffd}",
+        ] {
+            assert!(!host_allowed(host, &[]), "{host} should be refused");
+        }
+        let suffix = vec![".example.org".to_string()];
+        assert!(host_allowed("notes.example.org:443", &suffix));
+        assert!(host_allowed("example.org", &suffix));
+        assert!(!host_allowed("badexample.org", &suffix));
+        assert!(host_allowed("box_1:8080", &allowed));
+    }
+
+    #[test]
+    fn allow_host_values_are_normalised() {
+        for (value, parsed) in [
+            ("Notes.Example.org", "notes.example.org"),
+            ("notes.example.org:8443", "notes.example.org"),
+            ("https://notes.example.org/", "notes.example.org"),
+            ("notes.example.org.", "notes.example.org"),
+            ("*.tail1234.ts.net", ".tail1234.ts.net"),
+            (".example.org", ".example.org"),
+        ] {
+            assert_eq!(parse_allowed_host(value).as_deref(), Ok(parsed), "{value}");
+        }
+        assert!(parse_allowed_host("not a host").is_err());
+    }
+
+    #[tokio::test]
+    async fn an_allowed_proxy_name_is_answered_and_others_get_a_hint() {
+        let (_dir, base) = served_dir();
+        let state = state_for(base, None, false);
+        let state = Arc::new(AppState {
+            allowed_hosts: vec!["notes.example.org".to_string()],
+            ..Arc::into_inner(state).unwrap()
+        });
+        let request = |host: &'static str| {
+            axum::http::Request::builder()
+                .uri("/health")
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let ok = router(state.clone())
+            .oneshot(request("notes.example.org:443"))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let refused = router(state)
+            .oneshot(request("other.example.org"))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(
+            body_text(refused)
+                .await
+                .contains("--allow-host other.example.org")
+        );
     }
 }
