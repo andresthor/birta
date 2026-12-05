@@ -396,6 +396,8 @@ test("selecting text keeps the active annotation, and Esc closes the theme menu 
 
   await page.mouse.click(5, 5);
   await page.evaluate(() => getSelection()!.removeAllRanges());
+  // The toolbar trails selection changes, and an open one would take the second Esc
+  await expect(page.locator("#annotate-toolbar")).toBeHidden();
   await clickText(page, "#content p", "lazy");
   await page.keyboard.press("t");
   await expect(page.locator("#theme-dropdown")).toHaveClass(/open/);
