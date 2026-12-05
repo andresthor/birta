@@ -78,6 +78,12 @@ pub(crate) async fn add(
         Ok(new) => new,
         Err(refused) => return refused.into_response(),
     };
+    if new.kind == Kind::Note {
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "notes are made from the command line only",
+        );
+    }
     if new.lines.start == 0 || new.lines.end < new.lines.start {
         return refusal(
             StatusCode::BAD_REQUEST,
@@ -285,7 +291,13 @@ fn error_response(e: Error) -> Response {
             let body = json!({ "error": e.to_string(), "rev": rev });
             return (StatusCode::CONFLICT, axum::Json(body)).into_response();
         }
-        Error::BadPath | Error::BadSelection | Error::EmptyComment => StatusCode::BAD_REQUEST,
+        Error::BadPath
+        | Error::BadSelection
+        | Error::EmptyComment
+        | Error::NoteFromPage
+        | Error::NoSuchId(_)
+        | Error::NotANote(_)
+        | Error::NoSnapshot => StatusCode::BAD_REQUEST,
         Error::TooLarge { .. } | Error::FileFull => StatusCode::PAYLOAD_TOO_LARGE,
         Error::Full => StatusCode::INSUFFICIENT_STORAGE,
         Error::Corrupt { .. } | Error::Io(_) | Error::NoStateDir => {

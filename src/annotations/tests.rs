@@ -617,3 +617,186 @@ fn reanchor_by_context_measures_from_the_quote_line() {
     let edited = format!("{block}{block}");
     assert_eq!(at(&edited, &a).lines, Some(Span { start: 5, end: 5 }));
 }
+
+fn new_note(range: std::ops::Range<usize>) -> NewNote {
+    NewNote {
+        range,
+        comment: String::new(),
+        exact: false,
+        removed: None,
+    }
+}
+
+#[test]
+fn notes_are_added_together_and_anchor_like_any_annotation() {
+    let (_tmp, store, path) = setup();
+    let fox = SOURCE.find("The quick").unwrap();
+    let made = store
+        .add_notes(
+            &path,
+            SOURCE,
+            &[new_note(0..7), new_note(fox..SOURCE.len() - 1)],
+        )
+        .unwrap();
+    assert_eq!(made.iter().map(|a| a.id).collect::<Vec<_>>(), [1, 2]);
+    assert!(
+        made.iter()
+            .all(|a| a.kind == Kind::Note && a.comment.is_empty())
+    );
+    assert_eq!(made[0].quote, "# Title");
+    assert_eq!(made[0].rendered_quote, "", "whole lines are not page text");
+    assert_eq!(made[1].lines, Some(Span { start: 3, end: 3 }));
+    assert_eq!(at(SOURCE, &made[1]).status, Status::Anchored);
+    let moved = format!("Intro\n{SOURCE}");
+    assert_eq!(at(&moved, &made[1]).status, Status::Moved);
+    assert_eq!(store.note(&path).unwrap().unwrap().annotations, made);
+}
+
+#[test]
+fn a_batch_of_notes_is_all_or_nothing() {
+    let (_tmp, store, path) = setup();
+    for _ in 0..MAX_PER_FILE - 1 {
+        add(&store, &path, SOURCE, 3..=3, "fox").unwrap();
+    }
+    let two = [new_note(0..7), new_note(0..7)];
+    assert!(matches!(
+        store.add_notes(&path, SOURCE, &two),
+        Err(Error::FileFull)
+    ));
+    assert_eq!(
+        store.note(&path).unwrap().unwrap().annotations.len(),
+        MAX_PER_FILE - 1
+    );
+    assert!(
+        matches!(
+            store.add_notes(&path, SOURCE, &[new_note(7..9)]),
+            Err(Error::BadSelection)
+        ),
+        "blank text is no note"
+    );
+}
+
+#[test]
+fn the_page_cannot_add_a_note() {
+    let (_tmp, store, path) = setup();
+    let mut note = request(SOURCE, 3..=3, "fox");
+    note.kind = Kind::Note;
+    assert!(matches!(
+        store.add(&path, SOURCE, &RenderOptions::default(), &note),
+        Err(Error::NoteFromPage)
+    ));
+    assert!(!store.state_file(&path).exists());
+}
+
+#[test]
+fn only_notes_take_a_comment_and_a_bad_id_changes_nothing() {
+    let (_tmp, store, path) = setup();
+    let comment = add(&store, &path, SOURCE, 3..=3, "fox").unwrap();
+    let notes = store
+        .add_notes(&path, SOURCE, &[new_note(0..7), new_note(0..7)])
+        .unwrap();
+    let done = store
+        .comment_notes(
+            &path,
+            &[
+                (notes[0].id, "why".into()),
+                (notes[1].id, "and this".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(done[0].comment, "why");
+    assert_eq!(done[1].comment, "and this");
+
+    let bad = [(notes[0].id, "changed".into()), (comment.id, "x".into())];
+    assert!(
+        matches!(store.comment_notes(&path, &bad), Err(Error::NotANote(id)) if id == comment.id)
+    );
+    let bad = [(notes[0].id, "changed".into()), (99, "x".into())];
+    assert!(matches!(
+        store.comment_notes(&path, &bad),
+        Err(Error::NoSuchId(99))
+    ));
+    let stored = store.note(&path).unwrap().unwrap();
+    assert_eq!(stored.annotations[1].comment, "why");
+    assert_eq!(stored.annotations[0].comment, "say why");
+
+    let long = [(notes[0].id, "x".repeat(MAX_COMMENT + 1))];
+    assert!(matches!(
+        store.comment_notes(&path, &long),
+        Err(Error::TooLarge { .. })
+    ));
+}
+
+#[test]
+fn a_snapshot_is_replaced_kept_through_a_clear_and_pruned_with_its_file() {
+    let (_tmp, store, path) = setup();
+    assert!(matches!(store.read_snapshot(&path), Err(Error::NoSnapshot)));
+    store.snapshot(&path, "first").unwrap();
+    store.snapshot(&path, SOURCE).unwrap();
+    assert_eq!(store.read_snapshot(&path).unwrap(), SOURCE);
+    let snap = store.state_file(&path).with_extension("snap");
+    assert_eq!(
+        fs::metadata(&snap).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        store.notes().unwrap().0,
+        [],
+        "a snapshot alone is no annotation"
+    );
+
+    add(&store, &path, SOURCE, 3..=3, "fox").unwrap();
+    store.clear(&path, None).unwrap();
+    assert_eq!(store.read_snapshot(&path).unwrap(), SOURCE);
+
+    let old = SystemTime::now() - PRUNE_AFTER - Duration::from_secs(60);
+    let state = fs::File::options()
+        .write(true)
+        .open(store.state_file(&path))
+        .unwrap();
+    state.set_modified(old).unwrap();
+    store.prune_locked(SystemTime::now()).unwrap();
+    assert!(!store.state_file(&path).exists());
+    assert!(!snap.exists());
+}
+
+#[test]
+fn a_snapshot_that_does_not_match_its_record_is_not_used() {
+    let (_tmp, store, path) = setup();
+    store.snapshot(&path, SOURCE).unwrap();
+    fs::write(store.state_file(&path).with_extension("snap"), "tampered").unwrap();
+    assert!(matches!(store.read_snapshot(&path), Err(Error::NoSnapshot)));
+}
+
+#[test]
+fn snapshots_count_toward_the_store_size() {
+    let (_tmp, store, path) = setup();
+    let big = "x".repeat(MAX_SNAPSHOT as usize);
+    assert!(matches!(
+        store.snapshot(&path, &format!("{big}x")),
+        Err(Error::TooLarge { .. })
+    ));
+    fake_state_file(&store, 1, MAX_TOTAL_BYTES - MAX_SNAPSHOT);
+    assert!(matches!(store.snapshot(&path, &big), Err(Error::Full)));
+    store.snapshot(&path, "small").unwrap();
+    // The snapshot's bytes leave too little room for a comment that fits otherwise
+    fs::OpenOptions::new()
+        .write(true)
+        .open(store.dir().join(format!("{:064x}.json", 1)))
+        .unwrap()
+        .set_len(MAX_TOTAL_BYTES - file_len(&store.state_file(&path)) - 5)
+        .unwrap();
+    assert!(matches!(
+        add(&store, &path, SOURCE, 3..=3, "fox"),
+        Err(Error::Full)
+    ));
+}
+
+#[test]
+fn a_snapshot_without_its_state_file_is_pruned() {
+    let (_tmp, store, path) = setup();
+    store.snapshot(&path, SOURCE).unwrap();
+    fs::remove_file(store.state_file(&path)).unwrap();
+    store.prune().unwrap();
+    assert!(!store.state_file(&path).with_extension("snap").exists());
+}

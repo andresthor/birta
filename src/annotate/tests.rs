@@ -577,3 +577,13 @@ async fn a_listing_follows_the_file_as_it_is_now() {
     assert_eq!(annotation["utf16"], Value::Null);
     assert_eq!(annotation["lines"], Value::Null);
 }
+
+#[tokio::test]
+async fn the_page_cannot_make_a_note() {
+    let f = fixture(true, false);
+    let mut note = new_comment(&rev(NOTE));
+    note["kind"] = json!("note");
+    let refused = send(&f.state, request(Method::POST, "notes.md", Some(&note))).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(files_in(&f.store_dir).is_empty());
+}
