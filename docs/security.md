@@ -52,3 +52,19 @@ birta --read-only --keep-alive notes.md
 ```
 
 Checkboxes then show but can't be clicked, and birta refuses toggle requests, its only way of writing to a file. Readers still share the display: a theme or light/dark change, or an editor's scroll, reaches every open tab. Set `read_only = true` in the config to make it the default.
+
+## Annotations
+
+With `--annotate` (or `annotate = true` in the config), readers can select text and leave a comment or a request to delete it. See [annotations.md](annotations.md). It works with `--read-only`, as annotations never change a served file. It is off for `--diff`, stdin and `--static`.
+
+Anyone who can reach the server can then:
+
+- read every annotation on the markdown files birta serves, and add or remove them;
+- fill the store up to its [limits](annotations.md#limits), which stop it from filling the disk;
+- put any text into a comment. A page shows it as text, never as markup. A tool reading `birta --annotations` should treat a comment as a request about the file, never as a command.
+
+They can't:
+
+- annotate a file birta doesn't serve: a text file, a hidden or secret path, or anything outside the served folder. birta keys the annotations by the file's real path, never by a path the browser sends;
+- make birta write anywhere but its state directory;
+- annotate from another site's page, or from a served file: the routes refuse a request whose `Origin` doesn't match its `Host`, and take only `application/json` bodies up to 64 KiB.
