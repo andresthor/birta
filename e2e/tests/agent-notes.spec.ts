@@ -43,7 +43,7 @@ test.beforeAll(async () => {
   fs.writeFileSync(file, BEFORE);
   proc = spawn(
     "cargo",
-    ["run", "--", "--no-open", "--annotate", "--light", "--port", String(PORT), file],
+    ["run", "--", "--no-open", "--keep-alive", "--annotate", "--light", "--port", String(PORT), file],
     { cwd, stdio: "pipe", env }
   );
   for (let i = 0; i < 240; i++) {
@@ -160,4 +160,43 @@ test("the page can't make a note", async ({ page }) => {
   }, rev);
   expect(status).toBe(403);
   expect(stored()).toEqual([]);
+});
+
+test("a note with markup marks its block, and a reader's comment inside it stays on top", async ({ page }) => {
+  fs.writeFileSync(file, BEFORE);
+  cli(["--annotations", file, "--snapshot"]);
+  const edited = BEFORE + "\nA **bold** new line.\n";
+  fs.writeFileSync(file, edited);
+  const [note] = JSON.parse(cli(["--annotations", file, "--note-changes", "--json"])).notes;
+  expect(note.quote).toBe("A **bold** new line.");
+  await open(page);
+
+  // The source quote can't match the page's text, so the note marks the whole paragraph
+  await expect.poll(() => highlighted(page, "birta-note")).toContain("A bold new line.");
+
+  const rev = JSON.parse(cli(["--annotations", file, "--json"])).rev as string;
+  await page.evaluate(async (rev) => {
+    await fetch("/api/annotations/notes.md", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: "comment", comment: "mine", lines: { start: 7, end: 7 }, quote: "line", rev }),
+    });
+  }, rev);
+  await expect(page.locator("#annotations-count")).toHaveText("2");
+  const comment = stored().find((a) => a.kind === "comment")!;
+
+  const priorities = await page.evaluate(() => [
+    CSS.highlights.get("birta-note")!.priority,
+    CSS.highlights.get("birta-comment")!.priority,
+  ]);
+  expect(priorities[0]).toBeLessThan(priorities[1]);
+
+  // A click on the commented word opens the comment, not the note around it
+  const box = await page.evaluate(() => {
+    const r = [...CSS.highlights.get("birta-comment")!][0] as Range;
+    const b = r.getBoundingClientRect();
+    return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
+  });
+  await page.mouse.click(box.x, box.y);
+  await expect(page.locator(".annotation-item.active")).toHaveAttribute("data-id", String(comment.id));
 });

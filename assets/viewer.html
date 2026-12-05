@@ -1082,7 +1082,7 @@
       var notesList = chrome('notes-list');
       var empty = chrome('annotations-empty');
       var toolbar = chrome('annotate-toolbar');
-      var note = chrome('annotate-note');
+      var refusal = chrome('annotate-note');
       var commentBtn = chrome('annotate-comment');
       var deleteBtn = chrome('annotate-delete');
       var form = chrome('annotate-form');
@@ -1297,7 +1297,8 @@
         }
         highlight('birta-comment', comments, 0);
         highlight('birta-delete', deletes, 0);
-        highlight('birta-note', notes, 0);
+        // Under the reader's own highlights, which would otherwise vanish beneath an opaque note
+        highlight('birta-note', notes, -1);
         highlight('birta-active', active, 1);
       }
 
@@ -1323,14 +1324,15 @@
         others.forEach(function(a) { list.appendChild(listItem(a)); });
       }
 
+      var KIND_LABELS = { comment: 'Comment', delete: 'Delete', note: 'Note' };
+
       // Notes are an agent's and read-only here: they can be dismissed, never edited
       function listItem(a) {
         var isNote = a.kind === 'note';
         var item = el('li', 'annotation-item' + (a.id === activeId ? ' active' : ''));
         item.setAttribute('data-id', String(a.id));
         var meta = el('div', 'annotation-meta');
-        var label = isNote ? 'Note' : a.kind === 'delete' ? 'Delete' : 'Comment';
-        meta.appendChild(el('span', 'annotation-label kind-' + a.kind, label));
+        meta.appendChild(el('span', 'annotation-label kind-' + a.kind, KIND_LABELS[a.kind] || 'Comment'));
         if (a.lines) {
           meta.appendChild(el('span', 'annotation-line',
             a.lines.start === a.lines.end ? 'L' + a.lines.start : 'L' + a.lines.start + '–' + a.lines.end));
@@ -1438,11 +1440,18 @@
         if (e.target.closest('a, input, button')) return null;
         var sel = window.getSelection();
         if (sel && !sel.isCollapsed) return null;
-        for (var i = 0; i < annotations.length; i++) {
-          var hit = (ranges[annotations[i].id] || []).some(function(r) { return pointIn(r, e.clientX, e.clientY); });
-          if (hit) return annotations[i].id;
-        }
-        return null;
+        // A reader's own annotation wins over a note, and a smaller range over the one around it
+        var best = null, bestKey = null;
+        annotations.forEach(function(a) {
+          var hits = (ranges[a.id] || []).filter(function(r) { return pointIn(r, e.clientX, e.clientY); });
+          if (!hits.length) return;
+          var key = [a.kind === 'note' ? 1 : 0, hits[0].toString().length];
+          if (best === null || key[0] < bestKey[0] || (key[0] === bestKey[0] && key[1] < bestKey[1])) {
+            best = a.id;
+            bestKey = key;
+          }
+        });
+        return best;
       }
 
       document.addEventListener('click', function(e) {
@@ -1564,8 +1573,8 @@
         }
         if (!captured) { hideToolbar(); return; }
         commentBtn.hidden = deleteBtn.hidden = !!captured.refused;
-        note.hidden = !captured.refused;
-        note.textContent = captured.refused || '';
+        refusal.hidden = !captured.refused;
+        refusal.textContent = captured.refused || '';
         // Captured now: a live update may replace the page while the reader types
         pending = captured.refused ? null : {
           lines: captured.lines,
