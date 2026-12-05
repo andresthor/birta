@@ -63,6 +63,18 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
         theme_names,
         ..
     } = opts;
+    // A live page parses its content into the article, so unbalanced raw HTML such as
+    // `</article>` stays inside it; a static export has no editor and must read without script
+    let (inline_content, content_script) = if opts.static_mode {
+        (*content_html, String::new())
+    } else {
+        let script = format!(
+            "<script nonce=\"{}\">document.currentScript.previousElementSibling.innerHTML = {};</script>",
+            opts.nonce,
+            script_json(content_html)
+        );
+        ("", script)
+    };
     let custom_style = match custom_css {
         Some(css) => format!("<style>{css}</style>"),
         None => String::new(),
@@ -227,9 +239,16 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
             ("RAW_URL", &escape_html(opts.raw_url.unwrap_or(""))),
             ("CSP", &crate::safety::page_csp(opts.nonce)),
             ("SOURCE_HTML", opts.source_html.unwrap_or("")),
-            ("CONTENT", content_html),
+            ("CONTENT", inline_content),
+            ("CONTENT_SCRIPT", &content_script),
         ],
     )
+}
+
+/// A served page with its content's JSON string read back as HTML, for tests that look inside it.
+#[cfg(test)]
+pub(crate) fn unscript(page: &str) -> String {
+    page.replace("\\u003c", "<").replace("\\\"", "\"")
 }
 
 /// A JS string literal that cannot end its `<script>` element.
@@ -340,7 +359,7 @@ mod tests {
 
     #[test]
     fn render_page_contains_content() {
-        let page = test_page("<p>hello</p>", None);
+        let page = unscript(&test_page("<p>hello</p>", None));
         assert!(page.contains("<p>hello</p>"));
     }
 
@@ -681,7 +700,7 @@ mod tests {
     #[test]
     fn render_page_does_not_expand_placeholders_in_content() {
         let content = "<p>{{SOURCE_HTML}} {{FILENAME}} {{PAGE_CSS}}</p>";
-        let page = render_user_values("test.md", content, "SRC_MARKER");
+        let page = unscript(&render_user_values("test.md", content, "SRC_MARKER"));
         assert!(
             page.contains(content),
             "content placeholders must stay literal"

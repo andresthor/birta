@@ -70,7 +70,8 @@ async fn get(port: u16, path: &str) -> String {
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).await.unwrap();
-    response
+    // A page carries its content as a JSON string; read it back as HTML
+    response.replace("\\u003c", "<").replace("\\\"", "\"")
 }
 
 fn write_pair(dir: &Path, old: &str, new: &str) -> (PathBuf, PathBuf) {

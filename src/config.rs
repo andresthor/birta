@@ -42,6 +42,8 @@ pub struct KeybindingsConfig {
     pub focus_theme: String,
     #[serde(default = "default_toggle_raw")]
     pub toggle_raw: String,
+    #[serde(default = "default_edit")]
+    pub edit: String,
 }
 
 fn default_toggle_reading() -> String {
@@ -59,6 +61,9 @@ fn default_focus_theme() -> String {
 fn default_toggle_raw() -> String {
     "u".to_string()
 }
+fn default_edit() -> String {
+    "e".to_string()
+}
 
 impl Default for KeybindingsConfig {
     fn default() -> Self {
@@ -68,6 +73,7 @@ impl Default for KeybindingsConfig {
             toggle_dark: default_toggle_dark(),
             focus_theme: default_focus_theme(),
             toggle_raw: default_toggle_raw(),
+            edit: default_edit(),
         }
     }
 }
@@ -98,6 +104,7 @@ impl KeybindingsConfig {
                 "toggle_dark" => self.toggle_dark = key,
                 "focus_theme" => self.focus_theme = key,
                 "toggle_raw" => self.toggle_raw = key,
+                "edit" => self.edit = key,
                 _ => {
                     eprintln!("birta: warning: unknown keybinding action '{action}'");
                 }
@@ -358,6 +365,7 @@ name = "github"
         assert_eq!(config.keybindings.toggle_dark, "d");
         assert_eq!(config.keybindings.focus_theme, "t");
         assert_eq!(config.keybindings.toggle_raw, "u");
+        assert_eq!(config.keybindings.edit, "e");
     }
 
     #[test]
@@ -401,10 +409,12 @@ toggle_dark = ""
             "toggle_reading=Alt+r".to_string(),
             "toggle_dark=Alt+d".to_string(),
             "toggle_raw=s".to_string(),
+            "edit=Alt+e".to_string(),
         ]);
         assert_eq!(kb.toggle_reading, "Alt+r");
         assert_eq!(kb.toggle_dark, "Alt+d");
         assert_eq!(kb.toggle_raw, "s");
+        assert_eq!(kb.edit, "Alt+e");
         // Unaffected bindings keep defaults
         assert_eq!(kb.exit_reading, "Escape");
     }
