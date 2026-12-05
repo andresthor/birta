@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0](https://github.com/hugvit/birta/compare/v0.20.0...v0.21.0) - 2026-12-05
+
+### Added
+
+- edit markdown files in the browser
+- add edit routes for served markdown files
+
+### Fixed
+
+- repaint annotations when the editor closes
+- let the editor take Esc over a selected annotation
+- keep a note's raw HTML inside the page's article
+- keep served content from taking over or restyling the editor
+- keep own saves and fixed files from tripping the editor
+- keep the annotation on a text selection and let the theme menu take Esc alone
+- deselect an annotation on a click outside it or Esc
+- hold the source read to the viewer's line limit
+- refuse saves birta could not show or edit again
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into feat-edit-ui
+- wait out the trailing toolbar before the Esc checks
+- document editing in the browser and remote_edits
+- say how to deselect an annotation
+- complete the edit answers and name forwarders the loopback check can't see
+- document the edit routes and remote_edits
+
 ## [0.20.0](https://github.com/hugvit/birta/compare/v0.19.0...v0.20.0) - 2026-12-05
 
 ### Added
