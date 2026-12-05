@@ -1332,7 +1332,7 @@
         var item = el('li', 'annotation-item' + (a.id === activeId ? ' active' : ''));
         item.setAttribute('data-id', String(a.id));
         var meta = el('div', 'annotation-meta');
-        meta.appendChild(el('span', 'annotation-label kind-' + a.kind, KIND_LABELS[a.kind] || 'Comment'));
+        meta.appendChild(el('span', 'annotation-label kind-' + a.kind, KIND_LABELS[a.kind] || a.kind));
         if (a.lines) {
           meta.appendChild(el('span', 'annotation-line',
             a.lines.start === a.lines.end ? 'L' + a.lines.start : 'L' + a.lines.start + '–' + a.lines.end));
