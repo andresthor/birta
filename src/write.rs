@@ -15,7 +15,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::render::TEXT_LIMIT;
+use crate::render::{LINE_LIMIT, TEXT_LIMIT};
 
 const BOM: &str = "\u{feff}";
 
@@ -42,6 +42,9 @@ pub enum WriteError {
     /// The file is read-only to birta, or its owner or group would change if it were replaced.
     NotWritable,
     NotUtf8,
+    /// The edited file would be over [`TEXT_LIMIT`] or [`LINE_LIMIT`], so birta could no longer
+    /// show or edit it.
+    TooLarge,
     /// The edit refused the text, saying why.
     Refused(String),
     Io(io::Error),
@@ -65,6 +68,7 @@ impl fmt::Display for WriteError {
                 )
             }
             WriteError::NotUtf8 => write!(f, "the file is not UTF-8"),
+            WriteError::TooLarge => write!(f, "the file would be over birta's size or line limit"),
             WriteError::Refused(why) => write!(f, "{why}"),
             WriteError::Io(e) => write!(f, "{e}"),
         }
@@ -96,7 +100,8 @@ pub struct Written {
 /// Every folder from `/` down is opened without following a symlink, and every step after
 /// works relative to the file's folder, so a folder swapped for a symlink never redirects the
 /// write. The edited text keeps the file's CRLF line endings and leading BOM, whether or not
-/// `edit` kept them. When the result equals the disk bytes nothing is written.
+/// `edit` kept them. When the result equals the disk bytes nothing is written; when it is over
+/// birta's size or line limit it is refused.
 pub fn write_source(
     root: &Path,
     path: &Path,
@@ -112,6 +117,11 @@ pub fn write_source(
     }
     let text = std::str::from_utf8(&disk).map_err(|_| WriteError::NotUtf8)?;
     let bytes = shape_for_disk(&edit(text).map_err(WriteError::Refused)?, &disk);
+    // After shaping, which may add a CR to every line and a BOM
+    if bytes.len() as u64 > TEXT_LIMIT || bytes.iter().filter(|&&b| b == b'\n').count() > LINE_LIMIT
+    {
+        return Err(WriteError::TooLarge);
+    }
     if bytes == disk {
         return Ok(Written {
             rev,

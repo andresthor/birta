@@ -294,7 +294,7 @@ pub enum Parts {
 
 /// Open `path` for reading only if it is a regular file. A FIFO is opened
 /// without blocking, so swapping one in can't hang the read.
-fn open_regular(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

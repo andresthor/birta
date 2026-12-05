@@ -125,7 +125,10 @@ pub(crate) async fn save(
     })
     .await;
     match written {
-        Ok((Ok(written), _)) => axum::Json(json!({ "rev": written.rev })).into_response(),
+        Ok((Ok(written), _)) => {
+            axum::Json(json!({ "rev": written.rev, "unchanged": written.unchanged }))
+                .into_response()
+        }
         Ok((Err(WriteError::Refused(_)), Some(why))) => why.into_response(),
         Ok((Err(e), _)) => write_error(e),
         Err(_) => internal(),
@@ -201,12 +204,9 @@ fn is_proxy_header(name: &str) -> bool {
 
 /// The bytes of the regular file at `path`, at most [`TEXT_LIMIT`] of them.
 fn read_source(path: &StdPath) -> Result<Vec<u8>, Refusal> {
-    let file = std::fs::File::open(path).map_err(|_| Refusal::NOT_SERVED)?;
-    let meta = file.metadata().map_err(|_| Refusal::NOT_SERVED)?;
-    if !meta.is_file() {
-        return Err(Refusal::NOT_SERVED);
-    }
-    let mut bytes = Vec::with_capacity(meta.len().min(TEXT_LIMIT) as usize);
+    // Never blocks on a FIFO swapped in since the path was checked
+    let (file, len) = render::open_regular(path).map_err(|_| Refusal::NOT_SERVED)?;
+    let mut bytes = Vec::with_capacity(len.min(TEXT_LIMIT) as usize);
     // Bounded, as the file may have grown since its size was read
     file.take(TEXT_LIMIT + 1)
         .read_to_end(&mut bytes)
@@ -252,6 +252,7 @@ fn write_error(e: WriteError) -> Response {
         WriteError::NotAFile => Refusal::NOT_A_FILE,
         WriteError::NotWritable => Refusal::NOT_WRITABLE,
         WriteError::NotUtf8 => Refusal::NOT_UTF8,
+        WriteError::TooLarge => Refusal::TOO_LARGE,
         WriteError::Refused(_) | WriteError::Io(_) => {
             // The details name paths in the user's home, so they go to the log, not the page
             eprintln!("birta: an edit failed: {e}");
@@ -309,7 +310,7 @@ impl Refusal {
     const TOO_LARGE: Self = Self(
         StatusCode::PAYLOAD_TOO_LARGE,
         "too_large",
-        "the text is over birta's 5 MiB limit",
+        "over birta's limit of 5 MiB or 100,000 lines",
     );
     const BAD_REQUEST: Self = Self(
         StatusCode::BAD_REQUEST,

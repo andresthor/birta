@@ -152,7 +152,17 @@ async fn reads_the_text_and_saves_an_edit() {
     )
     .await;
     assert_eq!(saved["rev"], rev(edited));
+    assert_eq!(saved["unchanged"], false);
     assert_eq!(f.on_disk(), edited.as_bytes());
+
+    let again = expect(
+        &f.state,
+        put("notes.md", &save_of(edited, &rev(edited))),
+        StatusCode::OK,
+        None,
+    )
+    .await;
+    assert_eq!(again["unchanged"], true);
 
     let read = json_of(send(&f.state, get("notes.md")).await).await;
     assert_eq!(read["rev"], rev(edited));
@@ -522,8 +532,8 @@ async fn an_oversized_body_or_text_is_refused() {
 #[tokio::test]
 async fn a_large_note_round_trips() {
     let f = fixture(false, false);
-    // Quotes double in JSON, so the body is near twice the text
-    let line = "a \"quoted\" line of a long note\n";
+    // Quotes double in JSON, so the body is near twice the text; under the line limit too
+    let line = format!("a \"quoted\" line of a long note{}\n", "-".repeat(32));
     let text = line.repeat(4 * 1024 * 1024 / line.len());
     expect(
         &f.state,
@@ -535,6 +545,40 @@ async fn a_large_note_round_trips() {
     let read = json_of(send(&f.state, get("notes.md")).await).await;
     assert_eq!(read["text"].as_str().unwrap().len(), text.len());
     assert_eq!(read["rev"], rev(&text));
+    let page = axum::http::Request::builder()
+        .uri("/view/notes.md")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&f.state, page).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_save_birta_could_not_show_again_is_refused() {
+    let f = fixture(false, false);
+    // Under 5 MiB as sent, over it once every line takes a CR
+    let crlf = "# Notes\r\n";
+    std::fs::write(f.note(), crlf).unwrap();
+    let line = format!("{}\n", "x".repeat(79));
+    let text = line.repeat((TEXT_LIMIT as usize - 1024) / line.len());
+    expect(
+        &f.state,
+        put("notes.md", &save_of(&text, &rev(crlf))),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Some("too_large"),
+    )
+    .await;
+    assert_eq!(f.on_disk(), crlf.as_bytes());
+
+    // Small, but more lines than the viewer renders
+    let lines = "\n".repeat(crate::render::LINE_LIMIT + 1);
+    expect(
+        &f.state,
+        put("notes.md", &save_of(&lines, &rev(crlf))),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Some("too_large"),
+    )
+    .await;
+    assert_eq!(f.on_disk(), crlf.as_bytes());
 }
 
 #[tokio::test]
