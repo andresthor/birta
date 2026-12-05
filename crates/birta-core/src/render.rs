@@ -993,14 +993,10 @@ fn filtered_html(html: &str) -> String {
         rest = &rest[pos..];
         if tag_named(rest, &PAGE_TAGS).is_some() {
             rest = &rest[tag_len(rest)..];
-            // `<<meta>style>` must not close up into `<style>`
-            for open in ["</", "<"] {
-                if out.ends_with(open) {
-                    out.truncate(out.len() - open.len());
-                    out.push_str("&lt;");
-                    out.push_str(&open[1..]);
-                    break;
-                }
+            // Keep what the tag split apart from closing up: `<sty<meta>le>` must not become `<style>`
+            let joins = |c: Option<char>| c.is_some_and(|c| !c.is_ascii_whitespace());
+            if joins(out.chars().next_back()) && joins(rest.chars().next()) {
+                out.push(' ');
             }
         } else {
             out.push_str(if tag_named(rest, &FILTERED_TAGS).is_some() {
@@ -1031,19 +1027,29 @@ fn tag_named(html: &str, tags: &[&'static str]) -> Option<&'static str> {
     })
 }
 
-/// The length of the tag `html` starts with, up to its `>` outside quotes. A stray quote only
-/// makes it longer, so a tag is never cut short of where a browser ends it.
+/// The length of the tag `html` starts with, up to the `>` a browser ends it at: the first one
+/// outside a quoted attribute value. Only a quote after `=` opens a value.
 fn tag_len(html: &str) -> usize {
-    let mut quote = None;
-    for (i, b) in html.bytes().enumerate() {
-        match (quote, b) {
-            (None, b'"' | b'\'') => quote = Some(b),
-            (Some(q), _) if b == q => quote = None,
-            (None, b'>') => return i + 1,
-            _ => {}
+    let bytes = html.as_bytes();
+    let mut value_next = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'"' | b'\'') if value_next => {
+                match bytes[i + 1..].iter().position(|&b| b == q) {
+                    Some(end) => i += end + 1,
+                    None => return bytes.len(),
+                }
+                value_next = false;
+            }
+            b'>' => return i + 1,
+            b'=' => value_next = true,
+            b if b.is_ascii_whitespace() => {}
+            _ => value_next = false,
         }
+        i += 1;
     }
-    html.len()
+    bytes.len()
 }
 
 /// Rewrite relative `src="..."` attributes in raw HTML `<img>` tags.
@@ -1178,6 +1184,29 @@ mod tests {
         let html = plain("<div>\n<<meta>style>x</<link>style>\n</div>\n");
         assert!(!html.to_lowercase().contains("<style"), "got: {html}");
         assert!(!html.to_lowercase().contains("</style"), "got: {html}");
+    }
+
+    #[test]
+    fn dropping_a_tag_does_not_join_a_split_name() {
+        let html = plain(
+            "<div>\n<sty<meta>le/x>body{display:none}</style>\n\
+             <ifr<link>ame/x src=\"https://example.com\">\n\
+             <me<link>ta http-equiv=\"refresh\" content=\"0\">\n\
+             <li<meta>nk rel=stylesheet href=\"https://x.example/a.css\">\n\
+             <ba<meta>se href=\"https://e.example/\">\n</div>\n",
+        );
+        let lower = html.to_lowercase();
+        for tag in ["<style", "<iframe", "<meta", "<link", "<base"] {
+            assert!(!lower.contains(tag), "{tag} in: {html}");
+        }
+    }
+
+    #[test]
+    fn a_quote_inside_an_unquoted_value_does_not_swallow_the_block() {
+        let html = plain("<div>\n<meta content=O'Brien>\n<p>kept</p>\n</div>\n");
+        assert!(html.contains("<p>kept</p>"), "got: {html}");
+        assert!(html.contains("</div>"), "got: {html}");
+        assert!(!html.to_lowercase().contains("<meta"), "got: {html}");
     }
 
     #[test]

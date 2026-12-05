@@ -14,7 +14,7 @@ Secret-shaped paths are refused even then, and birta won't start on one: `.env*`
 
 ## No served file runs code
 
-No file shown through birta can run code. Script in a markdown file (`<script>`, `onerror=`, `javascript:` links) is blocked by a Content Security Policy that lets only birta's own scripts run. Files opened directly (an SVG under `/local/`) are sandboxed.
+No file shown through birta can run code. Script in a markdown file (`<script>`, `onerror=`, `javascript:` links) is blocked by a Content Security Policy that lets only birta's own scripts run. Files opened directly (an SVG under `/local/`) are sandboxed. Pages frame only `https:` content.
 
 ## Raw HTML in a note
 
