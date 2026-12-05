@@ -104,4 +104,4 @@ They can't:
 - annotate a file birta doesn't serve: a text file, a hidden or secret path, or anything outside the served folder. birta keys the annotations by the file's real path, never by a path the browser sends;
 - make birta write anywhere but its state directory;
 - annotate from another site's page, or from a served file: the routes refuse a request whose `Origin` doesn't match its `Host`, and take only `application/json` bodies up to 64 KiB;
-- make or change an agent note: the route refuses the `note` kind, and no route edits a note. A served file can still style its own text to look like a note highlight.
+- make or change an agent note: the route refuses the `note` kind, and no route edits a note.
