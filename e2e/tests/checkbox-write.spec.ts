@@ -64,16 +64,17 @@ test("two quick toggles both land", async ({ page }) => {
   await page.goto(BASE);
   // The greeting re-renders the page, so toggling before it lands proves nothing
   await expect.poll(() => socket.greeted).toBe(true);
-
   const boxes = page.locator('.markdown-body input[type="checkbox"]');
-  const rev = () => page.evaluate(() => (window as unknown as { currentRev: string }).currentRev);
-  const first = await rev();
+  await expect(boxes).toHaveCount(2);
+
+  // Both clicks leave before the answer to the first arrives
+  socket.holding = true;
   await boxes.first().check();
   await expect.poll(() => fs.readFileSync(file, "utf8")).toBe("# Todo\n\n- [x] one\n- [ ] two\n");
-  // The answer to a toggle carries the new revision, which the next toggle names
-  await expect.poll(rev).not.toBe(first);
   await boxes.last().check();
   await expect.poll(() => fs.readFileSync(file, "utf8")).toBe("# Todo\n\n- [x] one\n- [x] two\n");
+
+  socket.release();
   await expect(boxes.first()).toBeChecked();
   await expect(boxes.last()).toBeChecked();
 });

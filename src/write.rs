@@ -36,8 +36,11 @@ pub enum WriteError {
     },
     /// The file is missing.
     Gone,
-    /// A symlink, a FIFO or anything else that is not a regular file, or one over [`TEXT_LIMIT`].
+    /// A symlink, a FIFO or anything else that is not a regular file, one over [`TEXT_LIMIT`],
+    /// or a path outside the root.
     NotAFile,
+    /// The file is read-only to birta, or another user owns it, whose ownership a replace would take.
+    NotWritable,
     NotUtf8,
     /// The edit refused the text, saying why.
     Refused(String),
@@ -49,7 +52,13 @@ impl fmt::Display for WriteError {
         match self {
             WriteError::Changed { .. } => write!(f, "the file changed since the page showed it"),
             WriteError::Gone => write!(f, "the file is gone"),
-            WriteError::NotAFile => write!(f, "not a regular file within the size limit"),
+            WriteError::NotAFile => {
+                write!(
+                    f,
+                    "not a regular file inside the folder, within the size limit"
+                )
+            }
+            WriteError::NotWritable => write!(f, "the file is read-only or owned by another user"),
             WriteError::NotUtf8 => write!(f, "the file is not UTF-8"),
             WriteError::Refused(why) => write!(f, "{why}"),
             WriteError::Io(e) => write!(f, "{e}"),
@@ -206,8 +215,9 @@ impl Dir {
         Ok(bytes)
     }
 
-    /// The mode of the regular file `name`, not following a symlink.
-    fn file_mode(&self, name: &CString) -> Result<u32, WriteError> {
+    /// The mode of the regular file `name`, not following a symlink, when birta's user owns it
+    /// and may write it. A replace needs only the folder writable, so it checks the file itself.
+    fn writable_mode(&self, name: &CString) -> Result<u32, WriteError> {
         // SAFETY: an all-zero stat is a valid value for fstatat to fill
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: an open folder fd, a valid name and a stat to fill
@@ -222,7 +232,26 @@ impl Dir {
         if st.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(WriteError::NotAFile);
         }
-        Ok(u32::from(st.st_mode) & 0o7777)
+        // SAFETY: geteuid has no preconditions
+        if st.st_uid != unsafe { libc::geteuid() } {
+            return Err(WriteError::NotWritable);
+        }
+        // SAFETY: an open folder fd and a valid NUL-terminated name
+        let access = unsafe {
+            libc::faccessat(
+                self.fd.as_raw_fd(),
+                name.as_ptr(),
+                libc::W_OK,
+                libc::AT_EACCESS,
+            )
+        };
+        if access != 0 {
+            return Err(WriteError::NotWritable);
+        }
+        // mode_t is u16 on macOS and u32 on Linux
+        #[allow(clippy::useless_conversion)]
+        let mode = u32::from(st.st_mode);
+        Ok(mode & 0o7777)
     }
 
     fn rename(&self, from: &CString, to: &CString) -> io::Result<()> {
@@ -314,7 +343,7 @@ fn is_crlf(bytes: &[u8]) -> bool {
 /// Where the filesystem has no swapping rename, the file is re-read just before a plain
 /// rename, which leaves a short window in which another program's write is lost.
 fn replace(dir: &Dir, leaf: &CString, bytes: &[u8], expect: &str) -> Result<(), WriteError> {
-    let mode = dir.file_mode(leaf)?;
+    let mode = dir.writable_mode(leaf)?;
     let tmp = Temp::create(dir, bytes, mode)?;
     match dir.swap(&tmp.name, leaf) {
         Ok(()) => settle_swap(tmp, leaf, bytes, expect)?,
@@ -336,18 +365,11 @@ fn replace(dir: &Dir, leaf: &CString, bytes: &[u8], expect: &str) -> Result<(), 
 /// can't be put back is kept under the temp name, never deleted.
 fn settle_swap(tmp: Temp, leaf: &CString, bytes: &[u8], expect: &str) -> Result<(), WriteError> {
     let dir = tmp.dir;
-    let old = match dir.read(&tmp.name) {
+    // Anything but the expected revision goes back, readable or not
+    let refusal = match dir.read(&tmp.name) {
         Ok(old) if rev_of(&old) == expect => return Ok(()),
-        Ok(old) => Some(old),
-        Err(WriteError::NotAFile) => None,
-        Err(e) => {
-            eprintln!(
-                "birta: cannot read the file a write displaced; it is kept at {}",
-                dir.shown(&tmp.name).display()
-            );
-            tmp.disarm();
-            return Err(e);
-        }
+        Ok(old) => changed(old),
+        Err(e) => e,
     };
     if let Err(e) = dir.swap(&tmp.name, leaf) {
         eprintln!(
@@ -364,7 +386,7 @@ fn settle_swap(tmp: Temp, leaf: &CString, bytes: &[u8], expect: &str) -> Result<
         );
         tmp.disarm();
     }
-    Err(old.map_or(WriteError::NotAFile, changed))
+    Err(refusal)
 }
 
 /// A temp file beside the target, removed when dropped unless disarmed.
@@ -411,78 +433,9 @@ impl Drop for Temp<'_> {
 
 /// The errors a filesystem or kernel gives for a rename flag it doesn't support.
 fn unsupported(e: &io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP | libc::EOPNOTSUPP)
-    )
-}
-
-/// Sets the task marker on 1-based `line` to `[x]` or `[ ]`, touching that one byte. Only
-/// `[ ]`, `[x]` and `[X]` list items are tasks, as comrak reads them; an `X` stays when checked.
-pub fn toggle_task(text: &str, line: usize, checked: bool) -> Result<String, String> {
-    let not_a_task = || format!("line {line} is not a task");
-    let index = line.checked_sub(1).ok_or_else(not_a_task)?;
-    let mut offset = 0;
-    let mut found = None;
-    for (i, l) in text.split('\n').enumerate() {
-        if i == index {
-            found = Some(l);
-            break;
-        }
-        offset += l.len() + 1;
-    }
-    let mut l = found.ok_or_else(not_a_task)?;
-    if index == 0 && l.starts_with(BOM) {
-        l = &l[BOM.len()..];
-        offset += BOM.len();
-    }
-    let at = offset + task_marker(l.as_bytes()).ok_or_else(not_a_task)?;
-    let next = match (checked, text.as_bytes()[at]) {
-        (true, b'X') => "X",
-        (true, _) => "x",
-        (false, _) => " ",
-    };
-    let mut out = text.to_string();
-    out.replace_range(at..at + 1, next);
-    Ok(out)
-}
-
-/// The offset of the marker inside `[ ]` on a task list item line, optionally in block quotes.
-fn task_marker(line: &[u8]) -> Option<usize> {
-    let blank = |mut i: usize| {
-        while matches!(line.get(i), Some(b' ' | b'\t')) {
-            i += 1;
-        }
-        i
-    };
-    let mut i = blank(0);
-    while line.get(i) == Some(&b'>') {
-        i = blank(i + 1);
-    }
-    match line.get(i)? {
-        b'-' | b'*' | b'+' => i += 1,
-        b'0'..=b'9' => {
-            let digits = line[i..].iter().take_while(|b| b.is_ascii_digit()).count();
-            if digits > 9 || !matches!(line.get(i + digits), Some(b'.' | b')')) {
-                return None;
-            }
-            i += digits + 1;
-        }
-        _ => return None,
-    }
-    let after = blank(i);
-    if after == i || line.get(after) != Some(&b'[') {
-        return None;
-    }
-    let marker = after + 1;
-    if !matches!(line.get(marker), Some(b' ' | b'x' | b'X')) || line.get(marker + 1) != Some(&b']')
-    {
-        return None;
-    }
-    match line.get(marker + 2) {
-        None | Some(b' ' | b'\t' | 0x0B | 0x0C | b'\r') => Some(marker),
-        _ => None,
-    }
+    // A list, not a pattern: ENOTSUP and EOPNOTSUPP are one value on Linux, two on macOS
+    let codes = [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP];
+    e.raw_os_error().is_some_and(|code| codes.contains(&code))
 }
 
 #[cfg(test)]
@@ -504,7 +457,7 @@ mod tests {
     }
 
     fn toggle(line: usize, checked: bool) -> impl FnOnce(&str) -> Result<String, String> {
-        move |text| toggle_task(text, line, checked)
+        move |text| crate::task::toggle_task(text, line, checked)
     }
 
     fn entries(dir: &Path) -> Vec<String> {
@@ -583,6 +536,19 @@ mod tests {
             write_source(root(&path), &path, &base, toggle(1, true)).unwrap();
             assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, mode);
         }
+    }
+
+    #[test]
+    fn a_read_only_file_is_refused_and_left_alone() {
+        let (dir, path) = file_with(b"- [ ] one\n");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let base = rev_of(b"- [ ] one\n");
+        assert!(matches!(
+            write_source(root(&path), &path, &base, toggle(1, true)),
+            Err(WriteError::NotWritable)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"- [ ] one\n");
+        assert_eq!(entries(dir.path()), ["todo.md"]);
     }
 
     #[test]
@@ -730,21 +696,5 @@ mod tests {
         let base = rev_of(b"- [ ] one\n");
         write_source(root(&path), &sub.join("x.md"), &base, toggle(1, true)).unwrap();
         assert_eq!(fs::read(sub.join("x.md")).unwrap(), b"- [x] one\n");
-    }
-
-    #[test]
-    fn toggles_only_task_markers() {
-        let text = "\u{feff}- [ ] a\n> 1. [X] b\n* [x]\n`[ ]` c\n- [ ]x d\n-[ ] e\n";
-        assert_eq!(
-            toggle_task(text, 1, true).unwrap(),
-            "\u{feff}- [x] a\n> 1. [X] b\n* [x]\n`[ ]` c\n- [ ]x d\n-[ ] e\n"
-        );
-        assert_eq!(toggle_task(text, 2, true).unwrap(), text);
-        assert!(toggle_task(text, 2, false).unwrap().contains("> 1. [ ] b"));
-        assert!(toggle_task(text, 3, false).unwrap().contains("\n* [ ]\n"));
-        for line in [0, 4, 5, 6, 7, 99] {
-            assert!(toggle_task(text, line, true).is_err(), "{line}");
-        }
-        assert_eq!(toggle_task("- [ ] a\r\n", 1, true).unwrap(), "- [x] a\r\n");
     }
 }

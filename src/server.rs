@@ -20,8 +20,9 @@ use birta_core::theme::SyntaxTheme;
 use crate::diff_input::{DiffInput, DiffSpec, labels_and_title, mixed_kinds};
 use crate::diff_tree::{FolderDiff, Job, SyntaxId};
 use crate::render::{Features, Loaded, Style};
+use crate::task::toggle_task;
 use crate::theme::{ResolvedTheme, ThemeRegistry, Variant};
-use crate::write::{WriteError, toggle_task, write_source};
+use crate::write::write_source;
 use crate::{render, safety, template, watcher};
 
 /// A content update broadcast from the watcher or theme change.
@@ -1101,7 +1102,7 @@ async fn render_handler(
 
 /// Handle incoming WebSocket JSON messages from the browser, answering with
 /// a message for that tab alone when there is one.
-async fn handle_ws_message(text: &str, state: &Arc<AppState>) -> Option<String> {
+async fn handle_ws_message(text: &str, state: &AppState, toggles: &mut Toggles) -> Option<String> {
     let msg: serde_json::Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(_) => return None,
@@ -1116,7 +1117,7 @@ async fn handle_ws_message(text: &str, state: &Arc<AppState>) -> Option<String> 
                 .unwrap_or(false);
             let relpath = msg.get("path").and_then(|p| p.as_str()).unwrap_or("");
             let rev = msg.get("rev").and_then(|r| r.as_str()).unwrap_or("");
-            return handle_checkbox(state, line, checked, relpath, rev).await;
+            return handle_checkbox(state, toggles, line, checked, relpath, rev).await;
         }
         Some("theme_change") => {
             if let Some(theme_name) = msg.get("theme").and_then(|t| t.as_str()) {
@@ -1135,10 +1136,47 @@ async fn handle_ws_message(text: &str, state: &Arc<AppState>) -> Option<String> 
     None
 }
 
+/// The revisions one tab's own toggles moved a file through. A toggle changes
+/// one byte and no line, so a page showing any of them still points at the
+/// right lines, and a click sent before the last answer arrived can land.
+#[derive(Default)]
+pub(crate) struct Toggles {
+    path: PathBuf,
+    seen: std::collections::HashSet<String>,
+    latest: String,
+}
+
+impl Toggles {
+    /// Bounds the revisions kept for a tab that toggles for a long time.
+    const LIMIT: usize = 256;
+
+    /// The revision to write against for a page that showed `rev`.
+    fn base(&self, path: &StdPath, rev: &str) -> String {
+        if self.path == path && self.seen.contains(rev) {
+            self.latest.clone()
+        } else {
+            rev.to_string()
+        }
+    }
+
+    /// Records a write from `base`, which the page showed as `rev`, to `new`.
+    fn wrote(&mut self, path: &StdPath, rev: &str, base: &str, new: String) {
+        let chained = self.path == path && self.seen.contains(rev);
+        if !chained || self.seen.len() >= Self::LIMIT {
+            self.path = path.to_path_buf();
+            self.seen.clear();
+        }
+        self.seen
+            .extend([rev.to_string(), base.to_string(), new.clone()]);
+        self.latest = new;
+    }
+}
+
 /// Toggles a checkbox, then answers the tab with the file as it now is: the
 /// new revision after a write, or what changed under a stale page.
 async fn handle_checkbox(
-    state: &Arc<AppState>,
+    state: &AppState,
+    toggles: &mut Toggles,
     line: usize,
     checked: bool,
     relpath: &str,
@@ -1151,20 +1189,23 @@ async fn handle_checkbox(
             return None;
         }
     };
-    let (root, target, rev) = (state.base_dir.clone(), path.clone(), rev.to_string());
-    let written = tokio::task::spawn_blocking(move || {
-        write_source(&root, &target, &rev, |text| {
-            toggle_task(text, line, checked)
+    if rev.is_empty() {
+        eprintln!("birta: checkbox not toggled: the page named no revision");
+    } else {
+        let base = toggles.base(&path, rev);
+        let (root, target, base_rev) = (state.base_dir.clone(), path.clone(), base.clone());
+        let written = tokio::task::spawn_blocking(move || {
+            write_source(&root, &target, &base_rev, |text| {
+                toggle_task(text, line, checked)
+            })
         })
-    })
-    .await;
-    match written {
-        Ok(Ok(_)) => {}
-        Ok(Err(WriteError::Changed { .. })) => {
-            eprintln!("birta: checkbox not toggled: the file changed since the page showed it");
+        .await;
+        match written {
+            Ok(Ok(written)) if !written.unchanged => toggles.wrote(&path, rev, &base, written.rev),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => eprintln!("birta: checkbox not toggled: {e}"),
+            Err(e) => eprintln!("birta: checkbox not toggled: {e}"),
         }
-        Ok(Err(e)) => eprintln!("birta: checkbox toggle failed: {e}"),
-        Err(e) => eprintln!("birta: checkbox toggle failed: {e}"),
     }
     let relpath = match relpath {
         "" => state.initial_relpath.clone().unwrap_or_default(),
@@ -1319,10 +1360,15 @@ fn checkbox_target(state: &AppState, relpath: &str) -> anyhow::Result<PathBuf> {
         }
         canonical
     } else {
-        state
+        let file = state
             .source_file
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("no source file (stdin mode)"))?
+            .ok_or_else(|| anyhow::anyhow!("no source file (stdin mode)"))?;
+        // Served as a page, a text file has no checkboxes to toggle
+        if !crate::render::is_md_path(&file.to_string_lossy()) {
+            anyhow::bail!("not a markdown file: {}", file.display());
+        }
+        file
     };
     Ok(path)
 }
@@ -1370,6 +1416,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     let mut scroll_rx = state.scroll_tx.subscribe();
     // The text file this tab shows, kept live while the tab is connected
     let mut watching: Option<PathBuf> = None;
+    let mut toggles = Toggles::default();
 
     // Send initial content as JSON
     // Held while the rest is read, so the page and its revision come from one version
@@ -1449,7 +1496,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                             }
                             watching = next;
                         } else {
-                            if let Some(reply) = handle_ws_message(&text, &state).await
+                            if let Some(reply) = handle_ws_message(&text, &state, &mut toggles).await
                                 && socket.send(Message::Text(reply.into())).await.is_err()
                             {
                                 break;
@@ -1708,10 +1755,21 @@ mod tests {
         relpath: &str,
         rev: &str,
     ) -> Option<serde_json::Value> {
+        check_in(&mut Toggles::default(), state, line, relpath, rev).await
+    }
+
+    /// As [`check`], from a tab that has toggled before.
+    async fn check_in(
+        tab: &mut Toggles,
+        state: &Arc<AppState>,
+        line: usize,
+        relpath: &str,
+        rev: &str,
+    ) -> Option<serde_json::Value> {
         let msg = serde_json::json!({
             "type": "checkbox", "line": line, "checked": true, "path": relpath, "rev": rev,
         });
-        let reply = handle_ws_message(&msg.to_string(), state).await?;
+        let reply = handle_ws_message(&msg.to_string(), state, tab).await?;
         Some(serde_json::from_str(&reply).unwrap())
     }
 
@@ -1745,6 +1803,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clicks_sent_before_the_answer_arrives_all_land() {
+        let (_dir, file, state) = checklist(false);
+        std::fs::write(&file, "- [ ] one\n- [ ] two\n- [ ] three\n").unwrap();
+        let shown = disk_rev(&file);
+        let mut tab = Toggles::default();
+        for line in 1..=3 {
+            check_in(&mut tab, &state, line, "todo.md", &shown)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "- [x] one\n- [x] two\n- [x] three\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_tab_and_another_program_still_count_as_stale() {
+        let (_dir, file, state) = checklist(false);
+        let shown = disk_rev(&file);
+        let mut tab = Toggles::default();
+        check_in(&mut tab, &state, 1, "todo.md", &shown)
+            .await
+            .unwrap();
+        // Another tab showing the same version never saw this tab's write
+        check(&state, 2, "todo.md", &shown).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "- [x] one\n- [ ] two\n"
+        );
+        let now = "- [ ] added\n- [x] one\n- [ ] two\n";
+        std::fs::write(&file, now).unwrap();
+        check_in(&mut tab, &state, 2, "todo.md", &shown)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), now);
+    }
+
+    #[tokio::test]
+    async fn the_named_file_toggles_only_when_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let file = base.join("config.yaml");
+        std::fs::write(&file, "- [ ] one\n").unwrap();
+        let state = state_for(base, Some(file.clone()), false);
+        assert!(check(&state, 1, "", &disk_rev(&file)).await.is_none());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "- [ ] one\n");
+    }
+
+    #[tokio::test]
     async fn a_stale_page_is_refused_and_sent_the_file_as_it_is() {
         let (_dir, file, state) = checklist(false);
         let stale = disk_rev(&file);
@@ -1761,7 +1869,7 @@ mod tests {
     async fn a_toggle_naming_no_revision_writes_nothing() {
         let (_dir, file, state) = checklist(false);
         let msg = r#"{"type":"checkbox","line":1,"checked":true,"path":"todo.md"}"#;
-        let reply = handle_ws_message(msg, &state).await;
+        let reply = handle_ws_message(msg, &state, &mut Toggles::default()).await;
         assert!(reply.is_some());
         assert_eq!(
             std::fs::read_to_string(file).unwrap(),
