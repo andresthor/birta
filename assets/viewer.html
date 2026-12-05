@@ -544,7 +544,7 @@
       sourceView.style.display = isRaw ? '' : 'none';
       var statsEl = chrome('file-stats');
       if (statsEl) statsEl.style.display = isRaw ? '' : 'none';
-      var btns = document.querySelectorAll('#view-toggle .view-btn');
+      var btns = chrome('view-toggle').querySelectorAll('.view-btn');
       for (var i = 0; i < btns.length; i++) {
         btns[i].classList.toggle('active', btns[i].getAttribute('data-view') === mode);
       }
@@ -560,7 +560,7 @@
 
     // Toggle button clicks
     (function() {
-      var btns = document.querySelectorAll('#view-toggle .view-btn');
+      var btns = chrome('view-toggle').querySelectorAll('.view-btn');
       for (var i = 0; i < btns.length; i++) {
         btns[i].addEventListener('click', function() {
           setViewMode(this.getAttribute('data-view'));

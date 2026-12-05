@@ -50,7 +50,8 @@ async function serve(port: number, args: string[]) {
 function clashNote(ids: string[]): string {
   const headings = ids.map((id) => `## ${id.replace(/-/g, " ")}\n`).join("\n");
   const raw = ids.map((id) => `<span id="${id}">${id}</span>`).join("\n");
-  return `# Clash\n\nSome text to select.\n\n${headings}\n<div>\n${raw}\n</div>\n`;
+  const button = '<button class="view-btn" data-view="raw">Note button</button>';
+  return `# Clash\n\nSome text to select.\n\n${headings}\n<div>\n${raw}\n${button}\n</div>\n`;
 }
 
 test.beforeAll(async () => {
@@ -137,6 +138,11 @@ test("a live note reusing the page's ids leaves its controls working", async ({ 
   await page.evaluate(() => getSelection()!.removeAllRanges());
   await expect(page.locator("body > #annotate-toolbar")).toBeHidden();
 
+  // A note's button with the view toggle's class is not one of its buttons
+  const noteButton = page.locator("#content .view-btn");
+  await noteButton.click();
+  await expect(page.locator("main > #source-view")).toBeHidden();
+
   // The editor opens on the file's text and reports a save in the page's own status
   await page.locator('main > .file-header #view-toggle [data-view="raw"]').click();
   await expect(page.locator("main > #source-view")).toBeVisible();
@@ -149,6 +155,7 @@ test("a live note reusing the page's ids leaves its controls working", async ({ 
   await expect(page.locator("body > #status")).toHaveText("Saved");
   await page.keyboard.press("Escape");
   await expect(text).toBeHidden();
+  await expect(noteButton).not.toHaveClass(/active/);
 
   expect(await touchedNoteIds(page, chromeIds)).toEqual([]);
   expect(errors).toEqual([]);
