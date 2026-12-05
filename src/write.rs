@@ -39,7 +39,7 @@ pub enum WriteError {
     /// A symlink, a FIFO or anything else that is not a regular file, one over [`TEXT_LIMIT`],
     /// or a path outside the root.
     NotAFile,
-    /// The file is read-only to birta, or another user owns it, whose ownership a replace would take.
+    /// The file is read-only to birta, or its owner or group would change if it were replaced.
     NotWritable,
     NotUtf8,
     /// The edit refused the text, saying why.
@@ -58,7 +58,12 @@ impl fmt::Display for WriteError {
                     "not a regular file inside the folder, within the size limit"
                 )
             }
-            WriteError::NotWritable => write!(f, "the file is read-only or owned by another user"),
+            WriteError::NotWritable => {
+                write!(
+                    f,
+                    "the file is read-only, or owned by another user or group"
+                )
+            }
             WriteError::NotUtf8 => write!(f, "the file is not UTF-8"),
             WriteError::Refused(why) => write!(f, "{why}"),
             WriteError::Io(e) => write!(f, "{e}"),
@@ -85,10 +90,10 @@ pub struct Written {
     pub unchanged: bool,
 }
 
-/// Replaces the file at `path`, which lies inside the folder `root`, with what `edit` makes of
-/// its text, when the disk still holds `base_rev`.
+/// Replaces the file at `path`, which lies inside the canonical folder `root`, with what `edit`
+/// makes of its text, when the disk still holds `base_rev`.
 ///
-/// Every folder from `root` down is opened without following a symlink, and every step after
+/// Every folder from `/` down is opened without following a symlink, and every step after
 /// works relative to the file's folder, so a folder swapped for a symlink never redirects the
 /// write. The edited text keeps the file's CRLF line endings and leading BOM, whether or not
 /// `edit` kept them. When the result equals the disk bytes nothing is written.
@@ -147,12 +152,18 @@ struct Dir {
 }
 
 impl Dir {
-    /// The folder holding `path`, reached from `root` one name at a time, refusing a symlink
-    /// at each, and the file's name in it. `root` itself is trusted as given.
+    /// The folder holding `path`, which must lie inside the canonical `root`, reached from `/`
+    /// one name at a time, refusing a symlink at each, and the file's name in it.
     fn open_parent(root: &Path, path: &Path) -> Result<(Dir, CString), WriteError> {
-        let inside = path.strip_prefix(root).map_err(|_| WriteError::NotAFile)?;
+        if !root.is_absolute() || path.strip_prefix(root).is_err() {
+            return Err(WriteError::NotAFile);
+        }
+        let mut parts = path.components();
+        if parts.next() != Some(Component::RootDir) {
+            return Err(WriteError::NotAFile);
+        }
         let mut names = Vec::new();
-        for part in inside.components() {
+        for part in parts {
             match part {
                 Component::Normal(name) => names.push(name),
                 _ => return Err(WriteError::NotAFile),
@@ -160,13 +171,13 @@ impl Dir {
         }
         let leaf = names.pop().ok_or(WriteError::NotAFile)?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-        let root_c = CString::new(root.as_os_str().as_bytes()).map_err(io::Error::other)?;
         // SAFETY: a valid NUL-terminated path; the fd returned is owned below
-        let fd = check(unsafe { libc::open(root_c.as_ptr(), flags) })?;
-        // SAFETY: `fd` was just opened and nothing else owns it
+        let fd = check(unsafe { libc::open(c"/".as_ptr(), flags) })?;
+        // From `/`, so a folder above the root swapped for a symlink is refused too
         let mut dir = Dir {
+            // SAFETY: `fd` was just opened and nothing else owns it
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
-            shown: root.to_path_buf(),
+            shown: PathBuf::from("/"),
         };
         for name in names {
             let c = c_name(name)?;
@@ -423,7 +434,13 @@ impl<'a> Temp<'a> {
         file.write_all(bytes)?;
         // A new file takes its group from the folder or the process; keep the old one's
         // SAFETY: an open fd; uid_t::MAX (-1) leaves the owner as it is
-        check(unsafe { libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, group) })?;
+        check(unsafe { libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, group) }).map_err(|e| {
+            // Not a member of the file's group: replacing it would change the group
+            match e.raw_os_error() {
+                Some(libc::EPERM) => WriteError::NotWritable,
+                _ => e.into(),
+            }
+        })?;
         // fchmod, which the umask doesn't narrow as it does a mode given at creation
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         // Before the rename, so a crash never leaves an empty file in the target's place
@@ -707,6 +724,27 @@ mod tests {
         ));
         assert_eq!(fs::read(elsewhere.join("todo.md")).unwrap(), b"- [ ] one\n");
         assert_eq!(entries(&elsewhere), ["todo.md"]);
+    }
+
+    #[test]
+    fn a_folder_above_the_root_swapped_for_a_symlink_is_never_entered() {
+        let top = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let top = top.path().canonicalize().unwrap();
+        let elsewhere = outside.path().canonicalize().unwrap();
+        fs::create_dir_all(elsewhere.join("served")).unwrap();
+        fs::write(elsewhere.join("served/todo.md"), "- [ ] one\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, top.join("above")).unwrap();
+        let root = top.join("above/served");
+        let base = rev_of(b"- [ ] one\n");
+        assert!(matches!(
+            write_source(&root, &root.join("todo.md"), &base, toggle(1, true)),
+            Err(WriteError::NotAFile)
+        ));
+        assert_eq!(
+            fs::read(elsewhere.join("served/todo.md")).unwrap(),
+            b"- [ ] one\n"
+        );
     }
 
     #[test]
