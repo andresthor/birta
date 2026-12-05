@@ -41,6 +41,197 @@
   <style>{{SYNTAX_CSS}}</style>
   <style>{{ALERTS_CSS}}</style>
   <style>{{DIFF_CSS}}</style>
+  <style>
+    /* Annotations: GitHub's inline review comments, in the page's own palette */
+    :where(:root) {
+      --birta-annotate-overlay: #ffffff;
+      --birta-annotate-overlay-border: #d1d9e080;
+      --birta-annotate-shadow: 0 0 0 1px #d1d9e040, 0 6px 12px -3px #25292e0a, 0 6px 18px 0 #25292e1f;
+      --birta-annotate-input: #ffffff;
+      --birta-annotate-btn: #f6f8fa;
+      --birta-annotate-btn-hover: #eff2f5;
+      --birta-annotate-btn-border: #d1d9e0;
+      --birta-annotate-primary: #1f883d;
+      --birta-annotate-primary-hover: #1c8139;
+      --birta-annotate-primary-border: #1f232826;
+      --birta-annotate-focus: #0969da;
+      --birta-annotate-danger: #d1242f;
+      --birta-annotate-attention: #9a6700;
+      --birta-annotate-counter: #818b981f;
+      --birta-annotate-comment: #fff8c5;
+      --birta-annotate-delete: #ffebe9;
+      --birta-annotate-active: rgba(212, 167, 44, 0.55);
+    }
+    [data-theme="dark"] {
+      --birta-annotate-overlay: #010409;
+      --birta-annotate-overlay-border: #3d444db3;
+      --birta-annotate-shadow: 0 0 0 1px #3d444d, 0 6px 12px -3px #01040966, 0 6px 18px 0 #01040966;
+      --birta-annotate-input: #0d1117;
+      --birta-annotate-btn: #212830;
+      --birta-annotate-btn-hover: #262c36;
+      --birta-annotate-btn-border: #3d444d;
+      --birta-annotate-primary: #238636;
+      --birta-annotate-primary-hover: #29903b;
+      --birta-annotate-primary-border: #ffffff26;
+      --birta-annotate-focus: #1f6feb;
+      --birta-annotate-danger: #f85149;
+      --birta-annotate-attention: #d29922;
+      --birta-annotate-counter: #656c7633;
+      --birta-annotate-comment: #bb800940;
+      --birta-annotate-delete: #f8514933;
+      --birta-annotate-active: rgba(187, 128, 9, 0.6);
+    }
+    ::highlight(birta-comment) { background-color: var(--birta-annotate-comment); }
+    ::highlight(birta-delete) {
+      background-color: var(--birta-annotate-delete);
+      text-decoration: line-through;
+      text-decoration-color: var(--birta-annotate-danger);
+    }
+    ::highlight(birta-active) { background-color: var(--birta-annotate-active); }
+    .annotate-overlay {
+      position: absolute;
+      z-index: 200;
+      background: var(--birta-annotate-overlay);
+      border: 1px solid var(--birta-annotate-overlay-border);
+      border-radius: 12px;
+      box-shadow: var(--birta-annotate-shadow);
+      color: var(--birta-fg);
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+    }
+    .annotate-overlay[hidden], .annotate-overlay [hidden], .annotations-panel[hidden] { display: none; }
+    .annotate-toolbar { display: flex; gap: 4px; padding: 4px; border-radius: 6px; }
+    .annotate-toolbar .annotate-note { padding: 2px 8px; color: var(--birta-fg-muted); font-size: 12px; }
+    .annotate-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 10px;
+      font: 500 12px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+      color: var(--birta-fg);
+      background: var(--birta-annotate-btn);
+      border: 1px solid var(--birta-annotate-btn-border);
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .annotate-btn:hover { background: var(--birta-annotate-btn-hover); }
+    .annotate-btn:focus-visible, .annotate-form textarea:focus {
+      outline: 2px solid var(--birta-annotate-focus);
+      outline-offset: -1px;
+    }
+    .annotate-btn.primary {
+      color: #ffffff;
+      background: var(--birta-annotate-primary);
+      border-color: var(--birta-annotate-primary-border);
+    }
+    .annotate-btn.primary:hover { background: var(--birta-annotate-primary-hover); }
+    .annotate-btn.primary:disabled { opacity: 0.5; cursor: not-allowed; }
+    .annotate-btn.danger { color: var(--birta-annotate-danger); }
+    .annotate-btn.invisible { background: none; border-color: transparent; }
+    .annotate-btn.invisible:hover { background: var(--birta-annotate-btn-hover); }
+    .annotate-btn svg { flex-shrink: 0; }
+    .annotate-form { width: min(480px, calc(100vw - 16px)); padding: 8px; }
+    .annotate-form .annotate-quote, .annotation-quote {
+      margin: 0 0 8px;
+      padding: 0 8px;
+      color: var(--birta-fg-muted);
+      border-left: 3px solid var(--birta-border);
+      overflow: hidden;
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .annotate-form textarea {
+      display: block;
+      width: 100%;
+      min-height: 100px;
+      padding: 8px;
+      resize: vertical;
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+      color: var(--birta-fg);
+      background: var(--birta-annotate-input);
+      border: 1px solid var(--birta-annotate-btn-border);
+      border-radius: 6px;
+    }
+    .annotate-form .annotate-error { margin: 8px 0 0; color: var(--birta-annotate-danger); font-size: 12px; }
+    .annotate-form .annotate-error:empty { display: none; }
+    .annotate-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+    .annotations-btn .annotations-count {
+      min-width: 20px;
+      padding: 0 6px;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 18px;
+      text-align: center;
+      background: var(--birta-annotate-counter);
+      border-radius: 2em;
+    }
+    .annotations-btn { gap: 6px; }
+    .annotations-btn.has-annotations { opacity: 0.9; }
+    .annotations-panel {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 150;
+      display: flex;
+      flex-direction: column;
+      width: 360px;
+      max-width: 100vw;
+      background: var(--birta-bg);
+      border-left: 1px solid var(--birta-border);
+      box-shadow: var(--birta-annotate-shadow);
+      color: var(--birta-fg);
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+    }
+    .annotations-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 8px 8px 16px;
+      background: var(--birta-bg-secondary);
+      border-bottom: 1px solid var(--birta-border);
+      font-weight: 600;
+    }
+    .annotations-list { flex: 1; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+    .annotations-empty { padding: 16px; color: var(--birta-fg-muted); }
+    .annotation-item { padding: 12px 16px; border-bottom: 1px solid var(--birta-border); cursor: pointer; }
+    .annotation-item:hover { background: var(--birta-bg-secondary); }
+    .annotation-item.active { box-shadow: inset 3px 0 0 var(--birta-annotate-attention); }
+    .annotation-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12px; color: var(--birta-fg-muted); }
+    .annotation-meta .annotate-btn { margin-left: auto; height: 24px; padding: 0 6px; color: var(--birta-fg-muted); }
+    .annotation-label {
+      padding: 0 7px;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 18px;
+      border: 1px solid var(--birta-border);
+      border-radius: 2em;
+      color: var(--birta-fg-muted);
+    }
+    .annotation-label.kind-delete { color: var(--birta-annotate-danger); border-color: var(--birta-annotate-danger); }
+    .annotation-label.outdated { color: var(--birta-annotate-attention); border-color: var(--birta-annotate-attention); }
+    .annotation-comment { white-space: pre-wrap; word-break: break-word; }
+    @media (min-width: 1440px) {
+      body.annotations-open main.container { margin-right: 384px; }
+    }
+    @media (max-width: 767px) {
+      .annotations-panel {
+        top: auto;
+        width: 100%;
+        height: 60vh;
+        border-left: 0;
+        border-top: 1px solid var(--birta-border);
+        border-radius: 12px 12px 0 0;
+      }
+    }
+    @media print {
+      .annotate-overlay, .annotations-panel, .annotations-btn { display: none !important; }
+    }
+  </style>
   <style id="theme-vars">{{THEME_VARS_CSS}}</style>
   <style>{{FONT_CSS}}</style>
   {{CUSTOM_CSS}}
@@ -91,6 +282,12 @@
       </div>
       <div class="file-header-right">
         <a class="copy-btn raw-btn" id="raw-link" title="Download the file" href="{{RAW_URL}}" style="display:none">Raw</a>
+        <button class="copy-btn annotations-btn" id="annotations-btn" title="Annotations" aria-controls="annotations-panel" aria-expanded="false" style="display:none">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M1 2.75C1 1.784 1.784 1 2.75 1h10.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 13.25 12H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 13.543V12H2.75A1.75 1.75 0 0 1 1 10.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/>
+          </svg>
+          <span class="annotations-count" id="annotations-count">0</span>
+        </button>
         <button class="copy-btn" id="copy-md-btn" title="Copy markdown">
           <svg class="icon-copy" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
             <path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/>
@@ -128,12 +325,36 @@
     </button>
   </div>
 
+  <div class="annotate-overlay annotate-toolbar" id="annotate-toolbar" role="toolbar" aria-label="Annotate selection" hidden>
+    <button class="annotate-btn invisible" id="annotate-comment" type="button"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 2.75C1 1.784 1.784 1 2.75 1h10.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 13.25 12H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 13.543V12H2.75A1.75 1.75 0 0 1 1 10.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>Comment</button>
+    <button class="annotate-btn invisible danger" id="annotate-delete" type="button" title="Ask for this text to be deleted"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M11 1.75V3h2.25a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5H5V1.75C5 .784 5.784 0 6.75 0h2.5C10.216 0 11 .784 11 1.75ZM4.496 6.675l.66 6.6a.25.25 0 0 0 .249.225h5.19a.25.25 0 0 0 .249-.225l.66-6.6a.75.75 0 0 1 1.492.149l-.66 6.6A1.748 1.748 0 0 1 10.595 15h-5.19a1.75 1.75 0 0 1-1.741-1.575l-.66-6.6a.75.75 0 1 1 1.492-.15ZM6.5 1.75V3h3V1.75a.25.25 0 0 0-.25-.25h-2.5a.25.25 0 0 0-.25.25Z"/></svg>Delete</button>
+    <span class="annotate-note" id="annotate-note" hidden></span>
+  </div>
+  <div class="annotate-overlay annotate-form" id="annotate-form" hidden>
+    <p class="annotate-quote" id="annotate-quote"></p>
+    <textarea id="annotate-text" placeholder="Leave a comment" aria-label="Comment"></textarea>
+    <p class="annotate-error" id="annotate-error" role="alert"></p>
+    <div class="annotate-actions">
+      <button class="annotate-btn" id="annotate-cancel" type="button">Cancel</button>
+      <button class="annotate-btn primary" id="annotate-submit" type="button" disabled>Comment</button>
+    </div>
+  </div>
+  <aside class="annotations-panel" id="annotations-panel" aria-label="Annotations" hidden>
+    <div class="annotations-head">
+      <span>Annotations</span>
+      <button class="annotate-btn invisible" id="annotations-close" type="button" title="Close"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg></button>
+    </div>
+    <ol class="annotations-list" id="annotations-list"></ol>
+    <p class="annotations-empty" id="annotations-empty">Select text to comment on it or ask for it to be deleted.</p>
+  </aside>
+
   <div class="status" id="status"></div>
 
   <script nonce="{{NONCE}}">
     // --- State ---
     var STATIC_MODE = {{STATIC_MODE}};
     var READ_ONLY = {{READ_ONLY}};
+    var ANNOTATE = {{ANNOTATE}};
     var THEME_MODE = '{{THEME_MODE}}';
     var activeVariant = '{{ACTIVE_VARIANT}}';
     var variants = {{VARIANTS_JSON}};
@@ -158,6 +379,8 @@
     var themeVarsEl = document.getElementById('theme-vars');
     var sourceView = document.getElementById('source-view');
     var currentWs = null;
+    // Set when this page takes annotations; told of every content swap
+    var annotator = null;
 
     // --- View Mode (Preview / Raw) ---
     var storedView = null;
@@ -195,6 +418,7 @@
         btns[i].classList.toggle('active', btns[i].getAttribute('data-view') === mode);
       }
       // Only a choice between views is remembered, so the next markdown page isn't forced raw
+      if (annotator) annotator.hideOverlays();
       if (TEXT_MODE) return;
       try { sessionStorage.setItem('birta-view-mode', mode); } catch(e) {}
     }
@@ -679,6 +903,500 @@
       applyCollapsed();
     }
 
+    // --- Annotations ---
+    // Comment and quote text come from whoever could reach the server: it only ever goes in as text
+    if (ANNOTATE && !STATIC_MODE && !DIFF_MODE && !TEXT_MODE && CURRENT_PATH) annotator = (function() {
+      var API = '/api/annotations/' + CURRENT_PATH.split('/').map(encodeURIComponent).join('/');
+      var CONTEXT = 64;
+      var INLINE = /^(A|ABBR|B|CODE|DEL|EM|I|IMG|INS|KBD|MARK|S|SAMP|SMALL|SPAN|STRONG|SUB|SUP|U)$/;
+      var canHighlight = typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight === 'function';
+
+      var button = document.getElementById('annotations-btn');
+      var count = document.getElementById('annotations-count');
+      var panel = document.getElementById('annotations-panel');
+      var list = document.getElementById('annotations-list');
+      var empty = document.getElementById('annotations-empty');
+      var toolbar = document.getElementById('annotate-toolbar');
+      var note = document.getElementById('annotate-note');
+      var commentBtn = document.getElementById('annotate-comment');
+      var deleteBtn = document.getElementById('annotate-delete');
+      var form = document.getElementById('annotate-form');
+      var formQuote = document.getElementById('annotate-quote');
+      var text = document.getElementById('annotate-text');
+      var error = document.getElementById('annotate-error');
+      var submit = document.getElementById('annotate-submit');
+      var status = document.getElementById('status');
+
+      var annotations = [];
+      // Ranges in the rendered and raw views, by annotation id
+      var ranges = {};
+      var activeId = null;
+      // The selection the open toolbar or form acts on, captured when it opened
+      var pending = null;
+      var loads = 0;
+      var statusTimer = null;
+
+      button.style.display = '';
+
+      function flash(message) {
+        status.textContent = message;
+        status.classList.add('visible');
+        clearTimeout(statusTimer);
+        statusTimer = setTimeout(function() { status.classList.remove('visible'); }, 4000);
+      }
+
+      function send(method, body) {
+        return fetch(API, {
+          method: method,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        }).then(function(r) {
+          return r.json().catch(function() { return {}; }).then(function(data) {
+            return { ok: r.ok, status: r.status, data: data };
+          });
+        });
+      }
+
+      function load() {
+        var seq = ++loads;
+        fetch(API).then(function(r) { return r.ok ? r.json() : null; }).then(function(data) {
+          // An older answer must not overwrite a newer one
+          if (data && seq === loads) show(data.annotations || []);
+        }).catch(function() {});
+      }
+
+      function show(next) {
+        annotations = next.slice().sort(function(a, b) {
+          var la = a.lines ? a.lines.start : Infinity, lb = b.lines ? b.lines.start : Infinity;
+          return la - lb || a.id - b.id;
+        });
+        if (activeId !== null && !annotations.some(function(a) { return a.id === activeId; })) activeId = null;
+        paint();
+        renderList();
+      }
+
+      // --- Finding annotations in the page ---
+      function sourcepos(el) {
+        var m = /^(\d+):\d+-(\d+):\d+/.exec(el.getAttribute('data-sourcepos') || '');
+        return m ? { start: +m[1], end: +m[2] } : null;
+      }
+
+      function elementOf(node) {
+        return node.nodeType === 1 ? node : node.parentElement;
+      }
+
+      function blockOf(node) {
+        var el = elementOf(node);
+        while (el && el !== mdBody) {
+          if (el.hasAttribute('data-sourcepos') && !INLINE.test(el.tagName)) return el;
+          el = el.parentElement;
+        }
+        return null;
+      }
+
+      function inEmbed(node) {
+        var el = elementOf(node);
+        return !!(el && el.closest('.markdown-embed'));
+      }
+
+      // The innermost blocks whose lines meet `lines`, in page order
+      function blocksFor(lines) {
+        var hits = Array.prototype.filter.call(mdBody.querySelectorAll('[data-sourcepos]'), function(el) {
+          if (INLINE.test(el.tagName) || inEmbed(el)) return false;
+          var pos = sourcepos(el);
+          return pos && pos.start <= lines.end && pos.end >= lines.start;
+        });
+        return hits.filter(function(el) {
+          return !hits.some(function(other) { return other !== el && el.contains(other); });
+        });
+      }
+
+      // Text nodes under `roots`, each once, skipping embeds and KaTeX's hidden MathML
+      function textNodes(roots) {
+        var nodes = [];
+        roots.forEach(function(root) {
+          var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+            acceptNode: function(n) {
+              var el = n.parentElement;
+              if (el && el.closest('.markdown-embed, .katex-mathml')) return NodeFilter.FILTER_REJECT;
+              return NodeFilter.FILTER_ACCEPT;
+            }
+          });
+          for (var n = walker.nextNode(); n; n = walker.nextNode()) {
+            if (nodes.indexOf(n) === -1) nodes.push(n);
+          }
+        });
+        return nodes;
+      }
+
+      // The range of `needle` in `nodes`, white space aside, as selections and rendering differ in it
+      function findText(nodes, needle) {
+        var want = needle.replace(/\s+/g, '');
+        if (!want) return null;
+        var chars = [], at = [];
+        nodes.forEach(function(n) {
+          var data = n.data;
+          for (var i = 0; i < data.length; i++) {
+            if (!/\s/.test(data[i])) { chars.push(data[i]); at.push([n, i]); }
+          }
+        });
+        var index = chars.join('').indexOf(want);
+        if (index === -1) return null;
+        var first = at[index], last = at[index + want.length - 1];
+        var range = document.createRange();
+        range.setStart(first[0], first[1]);
+        range.setEnd(last[0], last[1] + 1);
+        return range;
+      }
+
+      function renderedRange(a) {
+        if (!a.lines) return null;
+        var blocks = blocksFor(a.lines);
+        if (!blocks.length) return null;
+        var nodes = textNodes(blocks);
+        var range = findText(nodes, a.rendered_quote) || (a.quote && findText(nodes, a.quote));
+        if (range || !a.approximate) return range || null;
+        range = document.createRange();
+        range.setStartBefore(blocks[0]);
+        range.setEndAfter(blocks[blocks.length - 1]);
+        return range;
+      }
+
+      // The raw view's text is the source itself, so the server's UTF-16 offsets apply as they are
+      function rawRange(a) {
+        var code = sourceView.querySelector('.source-code code');
+        if (!code || !a.utf16) return null;
+        var walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+        var offset = 0, range = document.createRange(), started = false;
+        for (var n = walker.nextNode(); n; n = walker.nextNode()) {
+          var end = offset + n.data.length;
+          if (!started && a.utf16.start <= end) {
+            range.setStart(n, a.utf16.start - offset);
+            started = true;
+          }
+          if (started && a.utf16.end <= end) {
+            range.setEnd(n, a.utf16.end - offset);
+            return range;
+          }
+          offset = end;
+        }
+        return null;
+      }
+
+      function paint() {
+        ranges = {};
+        var comments = [], deletes = [], active = [];
+        annotations.forEach(function(a) {
+          if (a.status === 'orphaned') return;
+          var found = [renderedRange(a), rawRange(a)].filter(Boolean);
+          if (!found.length) return;
+          ranges[a.id] = found;
+          found.forEach(function(r) {
+            (a.kind === 'delete' ? deletes : comments).push(r);
+            if (a.id === activeId) active.push(r);
+          });
+        });
+        if (!canHighlight) return;
+        function highlight(name, rs, priority) {
+          var h = new Highlight();
+          rs.forEach(function(r) { h.add(r); });
+          h.priority = priority;
+          CSS.highlights.set(name, h);
+        }
+        highlight('birta-comment', comments, 0);
+        highlight('birta-delete', deletes, 0);
+        highlight('birta-active', active, 1);
+      }
+
+      // --- The side list ---
+      function el(tag, className, content) {
+        var node = document.createElement(tag);
+        if (className) node.className = className;
+        if (content !== undefined) node.textContent = content;
+        return node;
+      }
+
+      function renderList() {
+        count.textContent = String(annotations.length);
+        button.classList.toggle('has-annotations', annotations.length > 0);
+        button.title = annotations.length === 1 ? '1 annotation' : annotations.length + ' annotations';
+        list.textContent = '';
+        empty.hidden = annotations.length > 0;
+        annotations.forEach(function(a) {
+          var item = el('li', 'annotation-item' + (a.id === activeId ? ' active' : ''));
+          item.setAttribute('data-id', String(a.id));
+          var meta = el('div', 'annotation-meta');
+          meta.appendChild(el('span', 'annotation-label kind-' + a.kind, a.kind === 'delete' ? 'Delete' : 'Comment'));
+          if (a.lines) {
+            meta.appendChild(el('span', 'annotation-line',
+              a.lines.start === a.lines.end ? 'L' + a.lines.start : 'L' + a.lines.start + '–' + a.lines.end));
+          }
+          if (a.status === 'orphaned') {
+            var outdated = el('span', 'annotation-label outdated', 'Outdated');
+            outdated.title = 'The text is no longer in the file';
+            meta.appendChild(outdated);
+          }
+          var remove = el('button', 'annotate-btn invisible annotation-remove');
+          remove.type = 'button';
+          remove.title = 'Remove annotation';
+          remove.setAttribute('aria-label', 'Remove annotation');
+          remove.appendChild(deleteBtn.querySelector('svg').cloneNode(true));
+          meta.appendChild(remove);
+          item.appendChild(meta);
+          item.appendChild(el('blockquote', 'annotation-quote', a.rendered_quote || a.quote));
+          if (a.comment) item.appendChild(el('div', 'annotation-comment', a.comment));
+          list.appendChild(item);
+        });
+      }
+
+      function setPanel(open) {
+        panel.hidden = !open;
+        document.body.classList.toggle('annotations-open', open);
+        button.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+
+      function focus(id, from) {
+        activeId = id;
+        paint();
+        list.querySelectorAll('.annotation-item').forEach(function(item) {
+          item.classList.toggle('active', item.getAttribute('data-id') === String(id));
+        });
+        var visible = (ranges[id] || []).filter(function(r) {
+          var view = viewMode === 'raw' ? sourceView : mdBody;
+          return view.contains(r.startContainer);
+        })[0];
+        if (from === 'list' && visible) {
+          var rect = visible.getBoundingClientRect();
+          window.scrollBy({ top: rect.top - window.innerHeight / 3, behavior: 'smooth' });
+        }
+        if (from === 'page') {
+          setPanel(true);
+          var item = list.querySelector('[data-id="' + id + '"]');
+          if (item) item.scrollIntoView({ block: 'nearest' });
+        }
+      }
+
+      button.addEventListener('click', function() { setPanel(panel.hidden); });
+      document.getElementById('annotations-close').addEventListener('click', function() { setPanel(false); });
+
+      list.addEventListener('click', function(e) {
+        var item = e.target.closest('.annotation-item');
+        if (!item) return;
+        var id = +item.getAttribute('data-id');
+        if (e.target.closest('.annotation-remove')) {
+          send('DELETE', { ids: [id] }).then(function(r) {
+            if (r.ok) show(r.data.annotations || []);
+            else flash(r.data.error || 'Could not remove the annotation');
+          }, function() { flash('Could not reach birta'); });
+          return;
+        }
+        focus(id, 'list');
+      });
+
+      // A click on highlighted text opens its annotation
+      function pointIn(range, x, y) {
+        var pos = document.caretPositionFromPoint ? document.caretPositionFromPoint(x, y) : null;
+        var node = pos ? pos.offsetNode : null, offset = pos ? pos.offset : 0;
+        if (!pos && document.caretRangeFromPoint) {
+          var r = document.caretRangeFromPoint(x, y);
+          if (r) { node = r.startContainer; offset = r.startOffset; }
+        }
+        try { return !!node && range.isPointInRange(node, offset); } catch (e) { return false; }
+      }
+
+      document.addEventListener('click', function(e) {
+        if (!mdBody.contains(e.target) && !sourceView.contains(e.target)) return;
+        if (e.target.closest('a, input, button')) return;
+        var sel = window.getSelection();
+        if (sel && !sel.isCollapsed) return;
+        for (var i = 0; i < annotations.length; i++) {
+          var hit = (ranges[annotations[i].id] || []).some(function(r) { return pointIn(r, e.clientX, e.clientY); });
+          if (hit) { focus(annotations[i].id, 'page'); return; }
+        }
+      });
+
+      // --- Selecting ---
+      function textBefore(root, node, offset) {
+        var range = document.createRange();
+        range.selectNodeContents(root);
+        range.setEnd(node, offset);
+        return range.toString();
+      }
+
+      // What the server needs to find the selection, or why it can't be annotated
+      function captureSelection() {
+        var sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+        var range = sel.getRangeAt(0);
+        var quote = sel.toString();
+        if (!quote.trim()) return null;
+
+        if (viewMode === 'raw') {
+          var code = sourceView.querySelector('.source-code code');
+          if (!code || !code.contains(range.startContainer) || !code.contains(range.endContainer)) return null;
+          var whole = code.textContent;
+          var before = textBefore(code, range.startContainer, range.startOffset);
+          var upTo = textBefore(code, range.endContainer, range.endOffset);
+          quote = whole.slice(before.length, upTo.length);
+          var startLine = before.split('\n').length;
+          // A selection ending just after a line break ends on the line before it
+          var endLine = upTo.replace(/\n$/, '').split('\n').length;
+          return {
+            range: range,
+            lines: { start: startLine, end: Math.max(startLine, endLine) },
+            quote: quote,
+            prefix: before.slice(-CONTEXT),
+            suffix: whole.slice(upTo.length, upTo.length + CONTEXT)
+          };
+        }
+
+        if (!mdBody.contains(range.startContainer) || !mdBody.contains(range.endContainer)) return null;
+        if (inEmbed(range.startContainer) || inEmbed(range.endContainer)) {
+          return { refused: 'Annotate the embedded note in its own file' };
+        }
+        var first = blockOf(range.startContainer), last = blockOf(range.endContainer);
+        var from = first && sourcepos(first), to = last && sourcepos(last);
+        if (!from || !to) return { refused: 'This part of the page can’t be annotated' };
+        return {
+          range: range,
+          lines: { start: Math.min(from.start, to.start), end: Math.max(from.end, to.end) },
+          quote: quote,
+          prefix: textBefore(first, range.startContainer, range.startOffset).slice(-CONTEXT),
+          suffix: (function() {
+            var after = document.createRange();
+            after.setStart(range.endContainer, range.endOffset);
+            after.setEnd(last, last.childNodes.length);
+            return after.toString().slice(0, CONTEXT);
+          })()
+        };
+      }
+
+      function place(overlay, rect) {
+        overlay.hidden = false;
+        var width = overlay.offsetWidth;
+        var left = Math.max(8, Math.min(rect.left, document.documentElement.clientWidth - width - 8));
+        overlay.style.left = (left + window.scrollX) + 'px';
+        overlay.style.top = (rect.bottom + window.scrollY + 8) + 'px';
+      }
+
+      function hideToolbar() {
+        toolbar.hidden = true;
+        if (form.hidden) pending = null;
+      }
+
+      function hideOverlays() {
+        toolbar.hidden = true;
+        form.hidden = true;
+        pending = null;
+      }
+
+      function selectionChanged() {
+        if (!form.hidden) return;
+        var captured = captureSelection();
+        if (!captured) { hideToolbar(); return; }
+        commentBtn.hidden = deleteBtn.hidden = !!captured.refused;
+        note.hidden = !captured.refused;
+        note.textContent = captured.refused || '';
+        // Captured now: a live update may replace the page while the reader types
+        pending = captured.refused ? null : {
+          lines: captured.lines,
+          quote: captured.quote,
+          prefix: captured.prefix,
+          suffix: captured.suffix,
+          rev: currentRev
+        };
+        var rects = (captured.range || window.getSelection().getRangeAt(0)).getClientRects();
+        place(toolbar, rects[rects.length - 1] || captured.range.getBoundingClientRect());
+      }
+
+      var selectionTimer = null;
+      document.addEventListener('selectionchange', function() {
+        clearTimeout(selectionTimer);
+        selectionTimer = setTimeout(selectionChanged, 250);
+      });
+      window.addEventListener('resize', hideToolbar);
+
+      // Buttons keep the selection, which a click would otherwise clear first
+      toolbar.addEventListener('mousedown', function(e) { e.preventDefault(); });
+
+      function post(kind, comment) {
+        var request = pending;
+        if (!request) return Promise.resolve(false);
+        return send('POST', {
+          kind: kind,
+          comment: comment,
+          lines: request.lines,
+          quote: request.quote,
+          prefix: request.prefix,
+          suffix: request.suffix,
+          rev: request.rev
+        }).then(function(r) {
+          if (r.ok) {
+            show(r.data.annotations || []);
+            return true;
+          }
+          throw new Error(r.status === 409
+            ? 'The file changed since you selected this text. Select it again.'
+            : (r.data.error || 'Could not save the annotation'));
+        }, function() { throw new Error('Could not reach birta'); });
+      }
+
+      function done() {
+        hideOverlays();
+        text.value = '';
+        submit.disabled = true;
+        var sel = window.getSelection();
+        if (sel) sel.removeAllRanges();
+      }
+
+      commentBtn.addEventListener('click', function() {
+        if (!pending) return;
+        var at = toolbar.getBoundingClientRect();
+        toolbar.hidden = true;
+        formQuote.textContent = pending.quote;
+        error.textContent = '';
+        submit.disabled = !text.value.trim();
+        place(form, { left: at.left, bottom: at.top - 8 });
+        text.focus();
+      });
+
+      deleteBtn.addEventListener('click', function() {
+        post('delete', '').then(done, function(e) { hideOverlays(); flash(e.message); });
+      });
+
+      text.addEventListener('input', function() { submit.disabled = !text.value.trim(); });
+      text.addEventListener('keydown', function(e) {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); hideOverlays(); }
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !submit.disabled) { e.preventDefault(); submit.click(); }
+      });
+      document.getElementById('annotate-cancel').addEventListener('click', hideOverlays);
+      submit.addEventListener('click', function() {
+        submit.disabled = true;
+        error.textContent = '';
+        post('comment', text.value).then(done, function(e) {
+          // The typed comment stays, so a reselect doesn't lose it
+          error.textContent = e.message;
+          submit.disabled = !text.value.trim();
+        });
+      });
+
+      load();
+      return {
+        load: load,
+        hideOverlays: hideOverlays,
+        // A new page or source view: re-anchor against the file as it is now
+        contentChanged: function() { paint(); load(); }
+      };
+    })();
+
+    // A page that takes no annotations carries none of their controls
+    if (!annotator) {
+      ['annotations-btn', 'annotate-toolbar', 'annotate-form', 'annotations-panel'].forEach(function(id) {
+        var node = document.getElementById(id);
+        if (node) node.remove();
+      });
+    }
+
     // --- WebSocket ---
     if (!STATIC_MODE) (function() {
       var status = document.getElementById('status');
@@ -713,6 +1431,8 @@
           catchingUp = hasConnected;
           hasConnected = true;
           hideStatus();
+          // A tab that slept may have missed changes, such as a --clear
+          if (annotator) annotator.load();
           // The server follows only the text files a connected tab shows
           if (TEXT_MODE && CURRENT_PATH) {
             ws.send(JSON.stringify({ type: 'watch', path: CURRENT_PATH }));
@@ -753,6 +1473,7 @@
               renderMath();
               renderMermaid();
               enableCheckboxes();
+              if (annotator) annotator.contentChanged();
               break;
 
             case 'theme_update':
@@ -784,11 +1505,16 @@
                 mermaidReady = false;
                 renderMermaid();
                 enableCheckboxes();
+                if (annotator) annotator.contentChanged();
               }
               break;
 
             case 'scroll':
               scrollToLine(msg.line);
+              break;
+
+            case 'annotations':
+              if (annotator) annotator.load();
               break;
           }
         };
@@ -843,6 +1569,7 @@
           renderMath();
           renderMermaid();
           enableCheckboxes();
+          if (annotator) annotator.contentChanged();
         }).catch(function() {});
       }
 

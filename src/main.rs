@@ -91,6 +91,13 @@ struct Cli {
     #[arg(long, help_heading = "Server")]
     read_only: bool,
 
+    /// Let readers select text and leave annotations (comment / delete) on markdown
+    /// files. They are kept in birta's state directory, never in the served files, so
+    /// this works with --read-only too. Anyone who can reach the server can add and
+    /// remove them. Off for --diff, stdin and --static
+    #[arg(long, help_heading = "Server")]
+    annotate: bool,
+
     /// Serve hidden files and folders (.github/, .context/) below the served
     /// folder. Secrets (.env*, .git, keys) are refused regardless
     #[arg(long, help_heading = "Server")]
@@ -281,6 +288,7 @@ async fn main() -> anyhow::Result<()> {
         reading_mode: cli.reading_mode,
         raw_mode: cli.raw,
         read_only: cli.read_only,
+        annotate: cli.annotate,
         no_header: cli.no_header,
         no_theme_swap: cli.no_theme_swap,
         no_toggle: cli.no_toggle,
@@ -327,6 +335,12 @@ async fn main() -> anyhow::Result<()> {
     keybindings.apply_overrides(&cli.bind);
     let keybindings_json = keybindings.to_json();
 
+    let annotations = if merged.annotate && !cli.static_mode {
+        Some(birta::annotations::Store::open_default()?)
+    } else {
+        None
+    };
+
     let Some(file) = file else {
         let opts = birta::server::ServerOptions {
             port: merged.port,
@@ -346,6 +360,7 @@ async fn main() -> anyhow::Result<()> {
             read_only: merged.read_only,
             allow_hidden: cli.allow_hidden,
             allowed_hosts: cli.allow_hosts.clone(),
+            annotations: None,
         };
         let Some(spec) = diff_spec else {
             anyhow::bail!("missing required argument: FILE");
@@ -375,6 +390,7 @@ async fn main() -> anyhow::Result<()> {
             read_only: merged.read_only,
             allow_hidden: cli.allow_hidden,
             allowed_hosts: cli.allow_hosts.clone(),
+            annotations: None,
         };
         return birta::server::run_stdin(&markdown, opts).await;
     }
@@ -436,6 +452,7 @@ async fn main() -> anyhow::Result<()> {
         read_only: merged.read_only,
         allow_hidden: cli.allow_hidden,
         allowed_hosts: cli.allow_hosts.clone(),
+        annotations,
     };
     birta::server::run(file, opts).await
 }

@@ -18,6 +18,7 @@ pub struct CliOptions {
     pub reading_mode: bool,
     pub raw_mode: bool,
     pub read_only: bool,
+    pub annotate: bool,
     pub no_header: bool,
     pub no_theme_swap: bool,
     pub no_toggle: bool,
@@ -40,6 +41,8 @@ pub struct MergedOptions {
     pub reading_mode: bool,
     pub raw_mode: bool,
     pub read_only: bool,
+    /// Readers may leave annotations, kept in birta's state directory.
+    pub annotate: bool,
     pub enable_swap: bool,
     pub enable_toggle: bool,
     pub show_header: bool,
@@ -57,7 +60,7 @@ pub struct MergedOptions {
 /// `--no-front-matter`/`--no-embeds` or `= false` in config turns them off.
 /// `tags` is off unless `--tags` or `tags = true` turns it on.
 ///
-/// `no_open`, `reading_mode` and `read_only` use OR logic: either source being true
+/// `no_open`, `reading_mode`, `read_only` and `annotate` use OR logic: either source being true
 /// enables the behavior.
 ///
 /// Variant preference: CLI `--light`/`--dark` flags take priority over
@@ -87,6 +90,7 @@ pub fn merge(cli: CliOptions, config: &Config) -> MergedOptions {
     let reading_mode = cli.reading_mode || config.reading_mode.unwrap_or(false);
     let raw_mode = cli.raw_mode || config.raw_mode.unwrap_or(false);
     let read_only = cli.read_only || config.read_only.unwrap_or(false);
+    let annotate = cli.annotate || config.annotate.unwrap_or(false);
 
     // CLI --light/--dark override config variant preference
     let (light, dark) = if cli.light || cli.dark {
@@ -118,6 +122,7 @@ pub fn merge(cli: CliOptions, config: &Config) -> MergedOptions {
         reading_mode,
         raw_mode,
         read_only,
+        annotate,
         enable_swap,
         enable_toggle,
         show_header,
@@ -192,6 +197,21 @@ mod tests {
     fn merge_no_open_both_false() {
         let merged = merge(CliOptions::default(), &default_config());
         assert!(!merged.no_open);
+    }
+
+    #[test]
+    fn merge_annotate_from_cli_or_config() {
+        let cli = CliOptions {
+            annotate: true,
+            ..Default::default()
+        };
+        assert!(merge(cli, &default_config()).annotate);
+        let config = Config {
+            annotate: Some(true),
+            ..Default::default()
+        };
+        assert!(merge(CliOptions::default(), &config).annotate);
+        assert!(!merge(CliOptions::default(), &default_config()).annotate);
     }
 
     #[test]

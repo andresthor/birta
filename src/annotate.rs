@@ -1,0 +1,316 @@
+//! The viewer's annotation routes: `GET`, `POST` and `DELETE /api/annotations/{path}`.
+//!
+//! They take annotations only on markdown files birta serves from disk, keyed by the file's
+//! canonical path, and write only to the annotation store. The router puts them behind the
+//! cross-origin and Host checks; writes must also be `application/json`, which a cross-site
+//! form can't send and a cross-site script can't send without a preflight birta never answers.
+
+use std::path::{Path as StdPath, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use notify::RecursiveMode;
+use notify_debouncer_mini::new_debouncer;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::broadcast;
+
+use birta_core::locate::Selection;
+
+use crate::annotations::{self, Error, Kind, Request, Store};
+use crate::render::{self, Style};
+use crate::server::{AppState, resolve_safe_path};
+use crate::watcher::Watcher;
+
+/// Most bytes in a request body: a full comment and quote with room for JSON escaping.
+pub(crate) const BODY_LIMIT: usize = 64 * 1024;
+/// Characters of rendered context kept on each side of a selection; `locate` reads fewer.
+const CONTEXT_CHARS: usize = 256;
+/// Most ids one `DELETE` may name.
+const MAX_IDS: usize = annotations::MAX_PER_FILE;
+
+/// A new annotation, as the page sends it.
+#[derive(Deserialize)]
+struct NewAnnotation {
+    kind: Kind,
+    #[serde(default)]
+    comment: String,
+    lines: Lines,
+    quote: String,
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    suffix: String,
+    rev: String,
+}
+
+#[derive(Deserialize)]
+struct Lines {
+    start: usize,
+    end: usize,
+}
+
+#[derive(Deserialize)]
+struct Removal {
+    ids: Vec<u64>,
+}
+
+/// The annotations on a file, re-anchored in it as it is now.
+pub(crate) async fn list(Path(path): Path<String>, State(state): State<Arc<AppState>>) -> Response {
+    let (store, file) = match target(&state, &path).await {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    blocking(move || listing(&store, &file)).await
+}
+
+/// Annotates the text the page selected.
+pub(crate) async fn add(
+    Path(path): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let (store, file) = match target(&state, &path).await {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let new: NewAnnotation = match json_body(&headers, body).await {
+        Ok(new) => new,
+        Err(response) => return response,
+    };
+    if new.lines.start == 0 || new.lines.end < new.lines.start {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "the selection's lines are not valid",
+        );
+    }
+    let features = state.features;
+    let response = blocking(move || {
+        let Some(source) = render::read_markdown(&file).map_err(Error::Io)? else {
+            return Ok(refusal(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the file is not UTF-8 or too large to annotate",
+            ));
+        };
+        let prefix = last_chars(&new.prefix, CONTEXT_CHARS);
+        let suffix = first_chars(&new.suffix, CONTEXT_CHARS);
+        let opts = render::render_options(Style::new(None, features), None);
+        let request = Request {
+            kind: new.kind,
+            comment: &new.comment,
+            selection: Selection {
+                lines: new.lines.start..=new.lines.end,
+                quote: &new.quote,
+                prefix,
+                suffix,
+            },
+            rev: &new.rev,
+        };
+        store.add(&file, &source, &opts, &request)?;
+        listing(&store, &file).map(|mut response| {
+            *response.status_mut() = StatusCode::CREATED;
+            response
+        })
+    })
+    .await;
+    announce(&state, &response);
+    response
+}
+
+/// Removes the annotations with the given ids.
+pub(crate) async fn remove(
+    Path(path): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let (store, file) = match target(&state, &path).await {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let removal: Removal = match json_body(&headers, body).await {
+        Ok(removal) => removal,
+        Err(response) => return response,
+    };
+    if removal.ids.is_empty() || removal.ids.len() > MAX_IDS {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "name between 1 and 200 annotation ids",
+        );
+    }
+    let response = blocking(move || {
+        store.clear(&file, Some(&removal.ids))?;
+        listing(&store, &file)
+    })
+    .await;
+    announce(&state, &response);
+    response
+}
+
+/// Watches the store's directory, so a tab hears of changes made by `birta --annotations
+/// --clear` or another birta. The directory is created first, as a watch needs it to exist.
+pub(crate) fn watch(store: &Store, tx: broadcast::Sender<()>) -> anyhow::Result<Watcher> {
+    store.ensure_dir()?;
+    let mut debouncer = new_debouncer(
+        Duration::from_millis(200),
+        move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
+            let Ok(events) = events else { return };
+            let state_file = |path: &StdPath| path.file_name().is_some_and(Store::is_state_file);
+            if events.iter().any(|event| state_file(&event.path)) {
+                let _ = tx.send(());
+            }
+        },
+    )?;
+    debouncer
+        .watcher()
+        .watch(store.dir(), RecursiveMode::NonRecursive)?;
+    Ok(debouncer)
+}
+
+/// The store and the canonical markdown file `relpath` names, or the refusal to send.
+async fn target(state: &AppState, relpath: &str) -> Result<(Store, PathBuf), Response> {
+    let store = match &state.annotations {
+        Some(store) if state.diff.is_none() && state.source_file.is_some() => store.clone(),
+        _ => {
+            return Err(refusal(
+                StatusCode::FORBIDDEN,
+                "annotations are off: start birta with --annotate",
+            ));
+        }
+    };
+    let not_served = || refusal(StatusCode::NOT_FOUND, "not a markdown file birta serves");
+    let canonical = resolve_safe_path(state, relpath)
+        .await
+        .map_err(|_| not_served())?;
+    let markdown = render::is_md_path(relpath) && render::is_md_path(&canonical.to_string_lossy());
+    let is_file = tokio::fs::metadata(&canonical)
+        .await
+        .is_ok_and(|m| m.is_file());
+    if !markdown || !is_file {
+        return Err(not_served());
+    }
+    Ok((store, canonical))
+}
+
+/// The body as `T`, once it is checked to be JSON within [`BODY_LIMIT`].
+async fn json_body<T: serde::de::DeserializeOwned>(
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<T, Response> {
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return Err(refusal(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send application/json",
+        ));
+    }
+    let bytes: Bytes = axum::body::to_bytes(body, BODY_LIMIT)
+        .await
+        .map_err(|_| refusal(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| refusal(StatusCode::BAD_REQUEST, "not a valid annotation request"))
+}
+
+/// Runs store work off the runtime: it locks a file and may wait for another process.
+async fn blocking(work: impl FnOnce() -> Result<Response, Error> + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => error_response(e),
+        Err(_) => refusal(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "annotation request failed",
+        ),
+    }
+}
+
+/// Tells every tab, this one included, that the annotations changed.
+fn announce(state: &AppState, response: &Response) {
+    if response.status().is_success() {
+        let _ = state.annotations_tx.send(());
+    }
+}
+
+/// The annotations on `file`, re-anchored in the file as it is now.
+fn listing(store: &Store, file: &StdPath) -> Result<Response, Error> {
+    let source = render::read_markdown(file).ok().flatten();
+    let rev = source
+        .as_deref()
+        .map(|s| crate::write::rev_of(s.as_bytes()));
+    let note = store.note(file)?;
+    let annotations: Vec<_> = note
+        .iter()
+        .flat_map(|note| &note.annotations)
+        .map(|a| {
+            let anchor = annotations::reanchor(a, source.as_deref(), rev.as_deref());
+            // The page finds raw-view text by UTF-16 offsets, as JavaScript strings count
+            let utf16 = anchor.range.zip(source.as_deref()).map(|(range, source)| {
+                let start = source[..range.start].encode_utf16().count();
+                let len = source[range.start..range.end].encode_utf16().count();
+                json!({ "start": start, "end": start + len })
+            });
+            json!({
+                "id": a.id,
+                "kind": a.kind,
+                "comment": a.comment,
+                "status": anchor.status,
+                "lines": anchor.lines,
+                "utf16": utf16,
+                "quote": a.quote,
+                "rendered_quote": a.rendered_quote,
+                "approximate": a.approximate,
+                "created": a.created,
+            })
+        })
+        .collect();
+    Ok(axum::Json(json!({ "rev": rev, "annotations": annotations })).into_response())
+}
+
+fn error_response(e: Error) -> Response {
+    let status = match &e {
+        Error::Changed { rev } => {
+            let body = json!({ "error": e.to_string(), "rev": rev });
+            return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+        }
+        Error::BadPath | Error::BadSelection | Error::EmptyComment => StatusCode::BAD_REQUEST,
+        Error::TooLarge { .. } | Error::FileFull => StatusCode::PAYLOAD_TOO_LARGE,
+        Error::Full => StatusCode::INSUFFICIENT_STORAGE,
+        Error::Corrupt { .. } | Error::Io(_) | Error::NoStateDir => {
+            // The details name paths in the user's home, so they go to the log, not the page
+            eprintln!("birta: annotation request failed: {e}");
+            return refusal(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the annotation store could not be read or written; see birta's log",
+            );
+        }
+    };
+    refusal(status, &e.to_string())
+}
+
+fn refusal(status: StatusCode, message: &str) -> Response {
+    (status, axum::Json(json!({ "error": message }))).into_response()
+}
+
+fn last_chars(text: &str, n: usize) -> &str {
+    let skip = text.chars().count().saturating_sub(n);
+    text.char_indices()
+        .nth(skip)
+        .map_or("", |(at, _)| &text[at..])
+}
+
+fn first_chars(text: &str, n: usize) -> &str {
+    text.char_indices()
+        .nth(n)
+        .map_or(text, |(at, _)| &text[..at])
+}
+
+#[cfg(test)]
+mod tests;

@@ -39,6 +39,7 @@ fn options() -> birta::server::ServerOptions {
         read_only: false,
         allow_hidden: false,
         allowed_hosts: Vec::new(),
+        annotations: None,
     }
 }
 

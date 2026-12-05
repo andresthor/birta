@@ -492,13 +492,24 @@ impl Store {
         Ok((files.len(), files.iter().map(|f| file_len(f)).sum()))
     }
 
-    /// Takes the store's exclusive lock, held until the returned file drops.
-    fn lock(&self) -> Result<File, Error> {
+    /// Creates the store's directory, private to this user, if it isn't there.
+    pub fn ensure_dir(&self) -> Result<(), Error> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.dir)?;
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    /// Whether `name` is one of this store's state files, `<64 hex>.json`.
+    pub fn is_state_file(name: &OsStr) -> bool {
+        is_state_name(name)
+    }
+
+    /// Takes the store's exclusive lock, held until the returned file drops.
+    fn lock(&self) -> Result<File, Error> {
+        self.ensure_dir()?;
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)

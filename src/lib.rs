@@ -1,3 +1,4 @@
+mod annotate;
 pub mod annotations;
 pub mod config;
 pub mod diff_input;
