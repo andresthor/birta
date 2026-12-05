@@ -22,8 +22,10 @@ Raw HTML renders much as it does on GitHub:
 
 - GFM's disallowed tags show as text: `<style>`, `<iframe>`, `<title>`, `<textarea>`, `<script>`, `<xmp>`, `<noembed>`, `<noframes>` and `<plaintext>`. A note can't add style rules, embed another site or retitle the tab.
 - `<meta>`, `<link>` and `<base>` are dropped, so a note can't refresh or redirect the page, load a stylesheet or move its relative links.
-- A heading or element in a note may carry any id, such as `status` or `edit-text`. birta finds its own controls outside the note, so the note's copy never stands in for them.
-- Unlike GitHub, birta keeps `style` attributes and other attributes, so an element in a note can still be placed over the page, and a `<label for>` can name one of birta's controls.
+- `popover`, `popovertarget`, `popovertargetaction`, `command`, `commandfor` and `interestfor` are dropped, as GitHub does, so a note can't open anything above the page.
+- Every id and name in a note carries `user-content-`, as on GitHub: a heading's, and an `id` or `name` in raw HTML. So do the attributes that point at an id, such as `for`, `form`, `aria-labelledby` and `headers`. A `<label for="edit-btn">` names the note's own `user-content-edit-btn`, never birta's button, and a note's element is never one of birta's controls. A `#name` link still lands on the note's element.
+- `<noscript>`, `<![CDATA[`, and a comment or tag left open at the end of a block show as text, so the HTML after them can't change where an attribute ends.
+- birta keeps `style` attributes, which GitHub strips, but the article contains the note: a fixed or absolutely placed element stays inside it and never covers birta's header or controls. Within its article a note can still lay itself out as it likes, for example as one link that fills the article.
 
 On a live page the note stays inside its article even when its HTML is unbalanced. A `--static` export writes the note into the page as it is, so a stray `</article>` or unclosed `<div>` in it can move or hide the export's controls. An export takes no edits or annotations, so this changes only how the export looks.
 

@@ -7,6 +7,7 @@ Run `birta --help` for the full flag reference. Diffs have their own page: [diff
 - **Raw mode:** toggle between rendered preview and syntax-highlighted source with line numbers.
 - **Reading mode:** distraction-free viewing with scroll progress indicator.
 - **Directory navigation:** relative markdown links are clickable, letting you browse across files in a project.
+- **Heading links:** as on GitHub, a heading's id carries `user-content-` (`## Setup` is `user-content-setup`), and so does every `id` and `name` in a note's raw HTML. Links to `#setup`, from the note, another page or the address bar, still land on the heading.
 - **Syntax highlighting:** server-side via syntect with bat's syntax set (TOML, TypeScript, Dockerfile, Nix and more), in code blocks and code views alike, with per-theme tmTheme support.
 - **Obsidian syntax:** `![[image.png]]` embeds (with `|300` sizing) render as images; `#tags` render as tags with `--tags`.
 
