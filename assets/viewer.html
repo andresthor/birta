@@ -519,7 +519,11 @@
     });
     scrollToNoteTarget();
     // The browser's own scroll to a page element of the same id can come after this script
-    window.addEventListener('load', scrollToNoteTarget);
+    window.addEventListener('load', function() {
+      var name = location.hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (e) {}
+      if (name && document.getElementById(name)) scrollToNoteTarget();
+    });
     var toggleBtn = chrome('theme-toggle');
     var iconSun = chrome('icon-sun');
     var iconMoon = chrome('icon-moon');
