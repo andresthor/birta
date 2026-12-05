@@ -202,7 +202,7 @@ fn is_proxy_header(name: &str) -> bool {
     PROXY_HEADERS.contains(&name) || PROXY_HEADER_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// The bytes of the regular file at `path`, at most [`TEXT_LIMIT`] of them.
+/// The bytes of the regular file at `path`, within the limits birta shows a file under.
 fn read_source(path: &StdPath) -> Result<Vec<u8>, Refusal> {
     // Never blocks on a FIFO swapped in since the path was checked
     let (file, len) = render::open_regular(path).map_err(|_| Refusal::NOT_SERVED)?;
@@ -211,7 +211,9 @@ fn read_source(path: &StdPath) -> Result<Vec<u8>, Refusal> {
     file.take(TEXT_LIMIT + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Refusal::NOT_SERVED)?;
-    if bytes.len() as u64 > TEXT_LIMIT {
+    // The viewer's limits, which a save is held to as well
+    let lines = bytes.iter().filter(|&&b| b == b'\n').count();
+    if bytes.len() as u64 > TEXT_LIMIT || lines > render::LINE_LIMIT {
         return Err(Refusal::TOO_LARGE);
     }
     Ok(bytes)

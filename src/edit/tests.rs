@@ -571,6 +571,14 @@ async fn a_save_birta_could_not_show_again_is_refused() {
 
     // Small, but more lines than the viewer renders
     let lines = "\n".repeat(crate::render::LINE_LIMIT + 1);
+    std::fs::write(f.base.join("long.md"), &lines).unwrap();
+    expect(
+        &f.state,
+        get("long.md"),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Some("too_large"),
+    )
+    .await;
     expect(
         &f.state,
         put("notes.md", &save_of(&lines, &rev(crlf))),
