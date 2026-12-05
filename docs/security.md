@@ -18,11 +18,12 @@ No file shown through birta can run code. Script in a markdown file (`<script>`,
 
 ## Raw HTML in a note
 
-Raw HTML renders as it does on GitHub, which limits what a note can do to the page around it:
+Raw HTML renders much as it does on GitHub:
 
-- GFM's disallowed tags show as text: `<style>`, `<iframe>`, `<title>`, `<textarea>`, `<script>`, `<xmp>`, `<noembed>`, `<noframes>` and `<plaintext>`. A note can't restyle the page, embed another site or retitle the tab.
+- GFM's disallowed tags show as text: `<style>`, `<iframe>`, `<title>`, `<textarea>`, `<script>`, `<xmp>`, `<noembed>`, `<noframes>` and `<plaintext>`. A note can't add style rules, embed another site or retitle the tab.
 - `<meta>`, `<link>` and `<base>` are dropped, so a note can't refresh or redirect the page, load a stylesheet or move its relative links.
 - A heading or element in a note may carry any id, such as `status` or `edit-text`. birta finds its own controls outside the note, so the note's copy never stands in for them.
+- Unlike GitHub, birta keeps `style` attributes and other attributes, so an element in a note can still be placed over the page, and a `<label for>` can name one of birta's controls.
 
 On a live page the note stays inside its article even when its HTML is unbalanced. A `--static` export writes the note into the page as it is, so a stray `</article>` or unclosed `<div>` in it can move or hide the export's controls. An export takes no edits or annotations, so this changes only how the export looks.
 
