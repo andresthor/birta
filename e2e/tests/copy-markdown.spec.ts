@@ -98,7 +98,7 @@ test.describe("copy markdown button", () => {
 
     await expect.poll(() => copied(page)).toEqual([fs.readFileSync(COPY_FIXTURE, "utf-8")]);
     expect(await copyPaths(page)).toEqual(["exec-command"]);
-    await expect(page.locator("textarea")).toHaveCount(0);
+    await expect(page.locator("body > textarea")).toHaveCount(0);
     await expect(page.locator("#copy-md-btn")).toHaveClass(/copied/);
   });
 
@@ -114,7 +114,7 @@ test.describe("copy markdown button", () => {
 
     await expect(btn).toHaveAttribute("title", "Copy failed");
     await expect(btn).not.toHaveClass(/copied/);
-    await expect(page.locator("textarea")).toHaveCount(0);
+    await expect(page.locator("body > textarea")).toHaveCount(0);
     await expect(btn).toHaveAttribute("title", "Copy markdown", { timeout: 4000 });
   });
 
