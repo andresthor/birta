@@ -1,6 +1,6 @@
 //! Multi-file static export: crawl the relative `.md` link graph from an entry
-//! file and write a self-contained bundle of `.html` pages plus copied assets,
-//! mirroring the source directory tree.
+//! file and write a self-contained bundle of `.html` pages (linked text files
+//! as code pages) plus copied assets, mirroring the source directory tree.
 //!
 //! Path safety: every source path is validated with `canonicalize` +
 //! `starts_with(base_dir)` (the same model as `server::resolve_safe_path`), so
@@ -45,7 +45,49 @@ pub struct BundleResult {
     pub assets: usize,
 }
 
-/// Export `entry` and every reachable relative `.md` link into `out_dir`.
+/// Where a page lands in the bundle: `notes.md` as `notes.html`, a text file
+/// such as `LICENSE` or `app.toml` as `LICENSE.html` or `app.toml.html`.
+fn out_path(rel: &Path) -> PathBuf {
+    if render::is_md_path(&rel.to_string_lossy()) {
+        rel.with_extension("html")
+    } else {
+        let mut name = rel.as_os_str().to_owned();
+        name.push(".html");
+        PathBuf::from(name)
+    }
+}
+
+/// Whether `link`, relative to a page in `page_dir`, names a text file the
+/// bundle exports as a page: inside the base, not refused, and showable.
+fn is_text_link(base_dir: &Path, page_dir: &Path, link: &str, allow_hidden: bool) -> bool {
+    if link.contains("://") || link.starts_with('/') || render::is_md_path(link) {
+        return false;
+    }
+    let Ok(canonical) = std::fs::canonicalize(page_dir.join(link)) else {
+        return false;
+    };
+    let Ok(inside) = canonical.strip_prefix(base_dir) else {
+        return false;
+    };
+    !crate::safety::is_refused(inside, allow_hidden)
+        && !crate::safety::is_refused(Path::new(link), allow_hidden)
+        && !is_image(&canonical)
+        && render::is_showable(&canonical).unwrap_or(false)
+}
+
+/// Images stay assets, even an SVG that is technically text.
+fn is_image(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|ext| {
+            matches!(
+                ext.as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" | "avif" | "bmp"
+            )
+        })
+}
+
+/// Export `entry` and every reachable relative `.md` or text-file link into `out_dir`.
 ///
 /// `base_dir` bounds the crawl; nothing outside it is read or written.
 pub fn export_bundle(
@@ -79,7 +121,7 @@ pub fn export_bundle(
         .strip_prefix(&base_dir)
         .map_err(|_| anyhow::anyhow!("entry is not inside its base directory"))?
         .to_path_buf();
-    let entry_out_rel = entry_rel.with_extension("html");
+    let entry_out_rel = out_path(&entry_rel);
 
     // BFS over base-relative page paths (may contain `..`; resolved on dequeue).
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
@@ -89,6 +131,8 @@ pub fn export_bundle(
     let mut out_paths: std::collections::HashMap<String, PathBuf> =
         std::collections::HashMap::new();
     let mut asset_candidates: Vec<PathBuf> = Vec::new();
+    let text_links: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>> =
+        Default::default();
     let mut pages = 0usize;
 
     queue.push_back(entry_rel.clone());
@@ -130,7 +174,7 @@ pub fn export_bundle(
         }
 
         // Output path + collision check.
-        let out_rel = safe_rel.with_extension("html");
+        let out_rel = out_path(&safe_rel);
         let key = out_rel.to_string_lossy().to_ascii_lowercase();
         if let Some(prev) = out_paths.get(&key) {
             if prev != &safe_rel {
@@ -145,13 +189,49 @@ pub fn export_bundle(
             out_paths.insert(key, safe_rel.clone());
         }
 
-        // Render.
-        let markdown = std::fs::read_to_string(&canonical)
-            .with_context(|| format!("could not read {}", canonical.display()))?;
-        let (content_html, references) =
-            render::render_bundle(&markdown, render::Style::new(syntax, opts.features));
-        let source_html = render::render_source(&markdown, syntax);
-        let file_stats = render::format_file_stats(&markdown);
+        // Render: markdown by name, anything else as a code page.
+        let style = render::Style::new(syntax, opts.features);
+        let text = !render::is_md_path(&safe_rel.to_string_lossy());
+        let (content_html, source_html, file_stats, references) = if text {
+            match render::load(&canonical, &safe_rel, style, render::Parts::Source)
+                .with_context(|| format!("could not read {}", canonical.display()))?
+            {
+                render::Loaded::Page(page) => (
+                    page.html,
+                    page.source,
+                    page.stats,
+                    render::References::default(),
+                ),
+                render::Loaded::Download => {
+                    eprintln!(
+                        "birta: warning: skipping a file that is not text: {}",
+                        rel.display()
+                    );
+                    continue;
+                }
+            }
+        } else {
+            let markdown = std::fs::read_to_string(&canonical)
+                .with_context(|| format!("could not read {}", canonical.display()))?;
+            // Links resolve against the page's place in the tree, as the crawler follows them
+            let page_dir = base_dir.join(safe_rel.parent().unwrap_or(Path::new("")));
+            // A file linked from many pages is sniffed once
+            let is_text = |link: &str| {
+                let target = page_dir.join(link);
+                *text_links
+                    .borrow_mut()
+                    .entry(target)
+                    .or_insert_with(|| is_text_link(&base_dir, &page_dir, link, opts.allow_hidden))
+            };
+            let (html, references) = render::render_bundle_with(&markdown, style, &is_text);
+            let source = render::render_source(&markdown, syntax);
+            (
+                html,
+                source,
+                render::format_file_stats(&markdown),
+                references,
+            )
+        };
         let filename = safe_rel
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -176,7 +256,7 @@ pub fn export_bundle(
             keybindings_json: opts.keybindings_json,
             current_path: None,
             diff: None,
-            text: false,
+            text,
             raw_url: None,
             nonce: &nonce,
         });
@@ -193,7 +273,7 @@ pub fn export_bundle(
 
         // Enqueue linked pages and gather assets, resolved relative to this file's dir.
         let cur_dir = safe_rel.parent().unwrap_or(Path::new(""));
-        for link in references.md_links {
+        for link in references.md_links.into_iter().chain(references.text_links) {
             let target = cur_dir.join(&link);
             if enqueued.insert(target.clone()) {
                 queue.push_back(target);

@@ -344,9 +344,9 @@ fn bundle_with_allow_hidden_still_skips_secrets() {
     };
     let result = export_bundle(&base.join("index.md"), base, out.path(), &opts).unwrap();
 
-    assert_eq!((result.pages, result.assets), (2, 1));
+    assert_eq!((result.pages, result.assets), (3, 0));
     assert!(out.path().join(".github/guide.html").is_file());
-    assert!(out.path().join(".github/ci.yml").is_file());
+    assert!(out.path().join(".github/ci.yml.html").is_file());
     for skipped in [".env", "server.pem", ".git"] {
         assert!(!out.path().join(skipped).exists(), "{skipped} was exported");
     }
@@ -364,4 +364,98 @@ fn bundle_exports_a_hidden_entry() {
 
     assert_eq!(result.pages, 1, "only the named entry is exempt");
     assert!(out.path().join(".notes.html").is_file());
+}
+
+const HOSTILE: &str = "</code></pre><script>alert(1)</script>\n<img src=x onerror=alert(2)>\n";
+
+/// Every script on a page is birta's own, tagged with the page's nonce.
+fn only_birta_scripts(page: &str) -> bool {
+    let nonce = page
+        .split("<script nonce=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("none");
+    page.matches("<script").count() == page.matches(&format!("<script nonce=\"{nonce}\"")).count()
+}
+
+#[test]
+fn bundle_exports_linked_text_files_as_code_pages() {
+    let src = tempdir().unwrap();
+    let base = src.path();
+    write(
+        &base.join("index.md"),
+        "[license](LICENSE) [cfg](conf/app.toml#L2) [page](site/page.html) [zip](a.zip) ![logo](logo.png)\n",
+    );
+    write(&base.join("LICENSE"), "MIT License\n");
+    write(&base.join("conf/app.toml"), "[server]\nport = 8080\n");
+    write(&base.join("site/page.html"), HOSTILE);
+    fs::write(base.join("a.zip"), b"PK\x03\x04\0\0").unwrap();
+    fs::write(base.join("logo.png"), b"\x89PNG\r\n\x1a\n\0").unwrap();
+
+    let out = tempdir().unwrap();
+    let theme = test_theme();
+    let result = export_bundle(&base.join("index.md"), base, out.path(), &opts(&theme)).unwrap();
+    assert_eq!((result.pages, result.assets), (4, 2));
+
+    let index = fs::read_to_string(out.path().join("index.html")).unwrap();
+    for href in [
+        "LICENSE.html",
+        "conf/app.toml.html#L2",
+        "site/page.html.html",
+        "a.zip",
+    ] {
+        assert!(index.contains(&format!("href=\"{href}\"")), "{href}");
+    }
+    let toml = fs::read_to_string(out.path().join("conf/app.toml.html")).unwrap();
+    assert!(toml.contains("var TEXT_MODE = true;") && toml.contains(r#"id="L2""#));
+    // HTML is exported as escaped source, never as a page of its own
+    let page = fs::read_to_string(out.path().join("site/page.html.html")).unwrap();
+    assert!(only_birta_scripts(&page) && !page.contains("<img src=x"));
+    assert!(!out.path().join("site/page.html").exists());
+    assert!(out.path().join("a.zip").is_file() && out.path().join("logo.png").is_file());
+}
+
+#[test]
+fn bundle_exports_a_text_entry() {
+    let src = tempdir().unwrap();
+    let base = src.path();
+    write(&base.join("notes.txt"), "plain notes\n[not](a-link.md)\n");
+    let out = tempdir().unwrap();
+    let theme = test_theme();
+    let result = export_bundle(&base.join("notes.txt"), base, out.path(), &opts(&theme)).unwrap();
+    assert_eq!(result.pages, 1, "links inside a text file are not followed");
+    assert_eq!(
+        result.entry_html,
+        out.path().canonicalize().unwrap().join("notes.txt.html")
+    );
+}
+
+#[test]
+fn bundle_does_not_export_text_outside_the_tree() {
+    let outer = tempdir().unwrap();
+    let base = outer.path().join("docs");
+    write(
+        &base.join("index.md"),
+        "[secret](../outside.txt) [link](inside.txt)\n",
+    );
+    write(&outer.path().join("outside.txt"), "outside\n");
+    std::os::unix::fs::symlink(outer.path().join("outside.txt"), base.join("inside.txt")).unwrap();
+    let out = tempdir().unwrap();
+    let theme = test_theme();
+    let result = export_bundle(&base.join("index.md"), &base, out.path(), &opts(&theme)).unwrap();
+    assert_eq!((result.pages, result.assets), (1, 0));
+    assert!(!out.path().join("inside.txt.html").exists());
+}
+
+#[test]
+fn bundle_stops_when_a_text_page_and_a_markdown_page_collide() {
+    let src = tempdir().unwrap();
+    let base = src.path();
+    write(&base.join("index.md"), "[a](LICENSE) [b](LICENSE.md)\n");
+    write(&base.join("LICENSE"), "MIT\n");
+    write(&base.join("LICENSE.md"), "# MIT\n");
+    let out = tempdir().unwrap();
+    let theme = test_theme();
+    let err = export_bundle(&base.join("index.md"), base, out.path(), &opts(&theme)).unwrap_err();
+    assert!(err.to_string().contains("output path collision"), "{err}");
 }

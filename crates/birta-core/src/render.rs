@@ -582,10 +582,7 @@ fn render_nested(markdown: &str, opts: &RenderOptions<'_>, embedding: &[&str]) -
         options.render.sourcepos = false;
         options.extension.header_ids = None;
     }
-    let adapter = match opts.syntax_theme {
-        Some(st) => highlight::adapter_with_theme(st),
-        None => highlight::adapter(),
-    };
+    let adapter = highlight::cached_adapter(opts.syntax_theme);
     let plugins = plugins(&adapter);
 
     let arena = Arena::new();
@@ -1772,5 +1769,15 @@ mod tests {
         let html = render_plain("a\r\n<b>\r\n");
         assert!(html.contains("a&#13;\n&lt;b&gt;&#13;\n"), "{html}");
         assert!(html.contains(r#"id="L2""#) && !html.contains(r#"id="L3""#));
+    }
+
+    #[test]
+    fn fences_highlight_toml_and_typescript() {
+        let page = render(
+            "```toml\n[server]\nport = 1\n```\n\n```ts\nconst x: number = 1;\n```\n",
+            &RenderOptions::default(),
+        );
+        assert!(page.html.contains("source toml"), "{}", page.html);
+        assert!(page.html.contains("source ts"), "{}", page.html);
     }
 }

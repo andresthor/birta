@@ -196,3 +196,7 @@ pre.syntax-highlighting {
   color: var(--birta-syn-md-string);
   text-decoration: underline;
 }
+
+/* TOML in the github theme, as GitHub colours it: keys in the text colour, table names pl-en */
+:is(:root:not([data-birta-theme]), [data-birta-theme="github"]) .entity.name.tag.toml { color: var(--birta-syn-fg); }
+:is(:root:not([data-birta-theme]), [data-birta-theme="github"]) .entity.name.table.toml { color: var(--birta-syn-md-lang); }

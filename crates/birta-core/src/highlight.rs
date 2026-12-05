@@ -1,7 +1,8 @@
 use comrak::plugins::syntect::{SyntectAdapter, SyntectAdapterBuilder};
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, Style, ThemeSet};
+use syntect::highlighting::{FontStyle, Style, Theme, ThemeSet};
 use syntect::html::{ClassStyle, IncludeBackground, append_highlighted_html_for_styled_line};
 use syntect::parsing::{BasicScopeStackOp, ParseState, Scope, ScopeStack, SyntaxSet};
 use syntect::util::LinesWithEndings;
@@ -12,7 +13,9 @@ use crate::theme::SyntaxTheme;
 ///
 /// Light/dark theming is handled by `syntax.css` in the browser.
 pub fn adapter() -> SyntectAdapter {
-    SyntectAdapter::new(None)
+    SyntectAdapterBuilder::new()
+        .syntax_set(syntax_set().clone())
+        .build()
 }
 
 /// Create a syntax highlighter adapter using inline styles from a loaded theme.
@@ -22,9 +25,36 @@ pub fn adapter_with_theme(syntax_theme: &SyntaxTheme) -> SyntectAdapter {
         .themes
         .insert(syntax_theme.theme_name.clone(), syntax_theme.theme.clone());
     SyntectAdapterBuilder::new()
+        .syntax_set(syntax_set().clone())
         .theme(&syntax_theme.theme_name)
         .theme_set(theme_set)
         .build()
+}
+
+/// The adapter for `syntax_theme`, built once per theme: building one copies
+/// the whole syntax set, which every render would otherwise repeat.
+///
+/// Themes are matched by content, as two tmTheme files may share a name.
+pub(crate) fn cached_adapter(syntax_theme: Option<&SyntaxTheme>) -> Arc<SyntectAdapter> {
+    type Cached = (Option<Theme>, Arc<SyntectAdapter>);
+    static ADAPTERS: OnceLock<Mutex<HashMap<Option<String>, Vec<Cached>>>> = OnceLock::new();
+    let mut adapters = ADAPTERS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let same_name = adapters
+        .entry(syntax_theme.map(|st| st.theme_name.clone()))
+        .or_default();
+    let theme = syntax_theme.map(|st| &st.theme);
+    if let Some((_, adapter)) = same_name.iter().find(|(t, _)| t.as_ref() == theme) {
+        return adapter.clone();
+    }
+    let adapter = Arc::new(match syntax_theme {
+        Some(st) => adapter_with_theme(st),
+        None => adapter(),
+    });
+    same_name.push((theme.cloned(), adapter.clone()));
+    adapter
 }
 
 /// Highlight a full markdown file as source code.
@@ -55,15 +85,11 @@ pub fn syntax_name_for(file_name: &str, source: &str) -> &'static str {
     &syntax_for(file_name, source).name
 }
 
-/// Extensions the bundled syntaxes lack, mapped to the closest one they have.
-const EXTENSION_ALIASES: &[(&str, &str)] = &[
-    ("ts", "js"),
-    ("tsx", "js"),
-    ("mts", "js"),
-    ("cts", "js"),
-    ("jsonc", "json"),
-    ("json5", "json"),
-];
+/// Extensions without a syntax of their own, mapped to the closest one there is.
+const EXTENSION_ALIASES: &[(&str, &str)] = &[("jsonc", "json"), ("json5", "json")];
+
+/// Whole file names without a syntax of their own, mapped to the one they share.
+const NAME_ALIASES: &[(&str, &str)] = &[("Containerfile", "Dockerfile")];
 
 fn syntax_for(file_name: &str, source: &str) -> &'static syntect::parsing::SyntaxReference {
     let ss = syntax_set();
@@ -73,14 +99,19 @@ fn syntax_for(file_name: &str, source: &str) -> &'static syntect::parsing::Synta
         .filter(|(stem, _)| !stem.is_empty())
         .map(|(_, ext)| ext);
     let by_extension = extension.and_then(|ext| {
-        let ext = EXTENSION_ALIASES
-            .iter()
-            .find(|(from, _)| *from == ext)
-            .map_or(ext, |(_, to)| to);
-        ss.find_syntax_by_extension(ext)
+        ss.find_syntax_by_extension(ext).or_else(|| {
+            let (_, alias) = EXTENSION_ALIASES.iter().find(|(from, _)| *from == ext)?;
+            ss.find_syntax_by_extension(alias)
+        })
     });
     // Syntaxes list whole names such as `Makefile` and `Gemfile` among their extensions
-    let by_name = || ss.find_syntax_by_extension(file_name);
+    let by_name = || {
+        let name = NAME_ALIASES
+            .iter()
+            .find(|(from, _)| from.eq_ignore_ascii_case(file_name))
+            .map_or(file_name, |(_, to)| to);
+        ss.find_syntax_by_extension(name)
+    };
     let first_line = source.lines().next().unwrap_or("");
     by_extension
         .or_else(by_name)
@@ -106,10 +137,11 @@ fn highlight_with(
 /// on one long line grows much faster than linearly.
 pub(crate) const HIGHLIGHT_MAX_LINE: usize = 8 * 1024;
 
-// Loading the default syntaxes takes milliseconds; a diff highlights twice per call
+// bat's curated set (via two-face) covers TOML, TypeScript, Dockerfile and more;
+// loading it takes milliseconds, and a diff highlights twice per call
 fn syntax_set() -> &'static SyntaxSet {
     static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
-    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+    SYNTAX_SET.get_or_init(two_face::syntax::extra_newlines)
 }
 
 /// CSS-class mode: produces `<span class="keyword">` etc. matching `syntax.css`.
@@ -383,10 +415,18 @@ mod tests {
         for (name, source, syntax) in [
             ("main.rs", "", "Rust"),
             ("Cargo.TOML.json", "", "JSON"),
-            ("app.tsx", "", "JavaScript"),
+            ("Cargo.toml", "", "TOML"),
+            ("app.ts", "", "TypeScript"),
+            ("app.tsx", "", "TypeScriptReact"),
+            ("app.mts", "", "TypeScript"),
+            ("app.cts", "", "TypeScript"),
             ("config.yml", "", "YAML"),
             ("Makefile", "", "Makefile"),
             ("Gemfile", "", "Ruby"),
+            ("Dockerfile", "", "Dockerfile"),
+            ("Containerfile", "", "Dockerfile"),
+            ("setup.ini", "", "INI"),
+            ("flake.nix", "", "Nix"),
             (
                 "deploy",
                 "#!/usr/bin/env bash\necho hi\n",
@@ -396,7 +436,7 @@ mod tests {
             ("LICENSE", "MIT License\n", "Plain Text"),
             ("notes.txt", "", "Plain Text"),
             ("unknown.zzz", "", "Plain Text"),
-            (".gitignore", "target\n", "Plain Text"),
+            (".gitignore", "target\n", "Git Ignore"),
         ] {
             assert_eq!(syntax_name_for(name, source), syntax, "{name}");
         }
@@ -576,12 +616,12 @@ mod tests {
     fn highlight_source_matches_syntect_generators() {
         let source = "---\ntitle: x\n---\n# Title\r\n\n```rust\nfn main() {}\n```\n\n> *quote* `code` [link](url)\n";
 
-        // The reference: a fresh syntax set and syntect's own generators
-        let ss = SyntaxSet::load_defaults_newlines();
+        // The reference: the same syntax set through syntect's own generators
+        let ss = syntax_set();
         let syntax = ss.find_syntax_by_extension("md").unwrap();
         let mut generator = syntect::html::ClassedHTMLGenerator::new_with_class_style(
             syntax,
-            &ss,
+            ss,
             ClassStyle::Spaced,
         );
         for line in LinesWithEndings::from(source) {
@@ -596,7 +636,7 @@ mod tests {
         let mut highlighter = HighlightLines::new(syntax, &theme.theme);
         let mut styled = String::new();
         for line in LinesWithEndings::from(source) {
-            let regions = highlighter.highlight_line(line, &ss).unwrap();
+            let regions = highlighter.highlight_line(line, ss).unwrap();
             append_highlighted_html_for_styled_line(&regions, IncludeBackground::No, &mut styled)
                 .unwrap();
         }
@@ -640,5 +680,18 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn same_named_themes_keep_their_own_colours() {
+        let mut other = default_syntax_theme();
+        other.theme = ThemeSet::load_defaults().themes["base16-ocean.dark"].clone();
+        let first = cached_adapter(Some(&default_syntax_theme()));
+        let second = cached_adapter(Some(&other));
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(
+            &first,
+            &cached_adapter(Some(&default_syntax_theme()))
+        ));
     }
 }

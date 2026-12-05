@@ -327,14 +327,7 @@ async fn main() -> anyhow::Result<()> {
     if file.is_dir() {
         anyhow::bail!("{} is a folder; open a file inside it", file.display());
     }
-    if cli.static_mode {
-        if !birta::render::is_md_path(&file.to_string_lossy()) {
-            eprintln!(
-                "birta: warning: --static renders {} as markdown",
-                file.display()
-            );
-        }
-    } else if !birta::render::is_showable(&file)? {
+    if !birta::render::is_showable(&file)? {
         anyhow::bail!(
             "{} is not a markdown or text file (binary, over {} MiB or over {} lines)",
             file.display(),
