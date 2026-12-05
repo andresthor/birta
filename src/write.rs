@@ -217,7 +217,7 @@ impl Dir {
 
     /// The mode of the regular file `name`, not following a symlink, when birta's user owns it
     /// and may write it. A replace needs only the folder writable, so it checks the file itself.
-    fn writable_mode(&self, name: &CString) -> Result<u32, WriteError> {
+    fn writable_mode(&self, name: &CString) -> Result<(u32, libc::gid_t), WriteError> {
         // SAFETY: an all-zero stat is a valid value for fstatat to fill
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: an open folder fd, a valid name and a stat to fill
@@ -245,13 +245,14 @@ impl Dir {
                 libc::AT_EACCESS,
             )
         };
-        if access != 0 {
+        // faccessat grants root everything, so the owner's write bit decides for it
+        if access != 0 || st.st_mode & libc::S_IWUSR == 0 {
             return Err(WriteError::NotWritable);
         }
         // mode_t is u16 on macOS and u32 on Linux
         #[allow(clippy::useless_conversion)]
         let mode = u32::from(st.st_mode);
-        Ok(mode & 0o7777)
+        Ok((mode & 0o7777, st.st_gid))
     }
 
     fn rename(&self, from: &CString, to: &CString) -> io::Result<()> {
@@ -343,8 +344,8 @@ fn is_crlf(bytes: &[u8]) -> bool {
 /// Where the filesystem has no swapping rename, the file is re-read just before a plain
 /// rename, which leaves a short window in which another program's write is lost.
 fn replace(dir: &Dir, leaf: &CString, bytes: &[u8], expect: &str) -> Result<(), WriteError> {
-    let mode = dir.writable_mode(leaf)?;
-    let tmp = Temp::create(dir, bytes, mode)?;
+    let (mode, group) = dir.writable_mode(leaf)?;
+    let tmp = Temp::create(dir, bytes, mode, group)?;
     match dir.swap(&tmp.name, leaf) {
         Ok(()) => settle_swap(tmp, leaf, bytes, expect)?,
         Err(e) if unsupported(&e) => {
@@ -357,7 +358,11 @@ fn replace(dir: &Dir, leaf: &CString, bytes: &[u8], expect: &str) -> Result<(), 
         }
         Err(e) => return Err(e.into()),
     }
-    dir.sync()
+    // The file is replaced already; a folder that won't sync only makes it less durable
+    if let Err(e) = dir.sync() {
+        eprintln!("birta: cannot sync {}: {e}", dir.shown.display());
+    }
+    Ok(())
 }
 
 /// After a swap, the temp name holds the displaced file. Keeps the swap when that is the
@@ -398,7 +403,12 @@ struct Temp<'a> {
 
 impl<'a> Temp<'a> {
     /// Hidden and not markdown, so neither the page list nor the watcher picks it up.
-    fn create(dir: &'a Dir, bytes: &[u8], mode: u32) -> Result<Self, WriteError> {
+    fn create(
+        dir: &'a Dir,
+        bytes: &[u8],
+        mode: u32,
+        group: libc::gid_t,
+    ) -> Result<Self, WriteError> {
         let mut tail = [0u8; 8];
         getrandom::fill(&mut tail).map_err(|e| io::Error::other(e.to_string()))?;
         let tail: String = tail.iter().map(|b| format!("{b:02x}")).collect();
@@ -411,6 +421,9 @@ impl<'a> Temp<'a> {
             armed: true,
         };
         file.write_all(bytes)?;
+        // A new file takes its group from the folder or the process; keep the old one's
+        // SAFETY: an open fd; uid_t::MAX (-1) leaves the owner as it is
+        check(unsafe { libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, group) })?;
         // fchmod, which the umask doesn't narrow as it does a mode given at creation
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         // Before the rename, so a crash never leaves an empty file in the target's place
@@ -549,6 +562,30 @@ mod tests {
         ));
         assert_eq!(fs::read(&path).unwrap(), b"- [ ] one\n");
         assert_eq!(entries(dir.path()), ["todo.md"]);
+    }
+
+    #[test]
+    fn keeps_the_file_group() {
+        let (_dir, path) = file_with(b"- [ ] one\n");
+        let folder_group = fs::metadata(root(&path)).unwrap().gid();
+        let mut groups = [0 as libc::gid_t; 64];
+        // SAFETY: the buffer holds as many groups as it says
+        let n = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        let Some(&other) = groups[..n.max(0) as usize]
+            .iter()
+            .find(|&&g| g != folder_group)
+        else {
+            return;
+        };
+        let c = CString::new(path.clone().into_os_string().into_vec()).unwrap();
+        // SAFETY: a valid NUL-terminated path; uid_t::MAX leaves the owner as it is
+        assert_eq!(
+            unsafe { libc::chown(c.as_ptr(), libc::uid_t::MAX, other) },
+            0
+        );
+        let base = rev_of(b"- [ ] one\n");
+        write_source(root(&path), &path, &base, toggle(1, true)).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().gid(), other);
     }
 
     #[test]

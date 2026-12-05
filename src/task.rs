@@ -5,10 +5,15 @@ const BOM: &str = "\u{feff}";
 /// Sets the task marker on 1-based `line` to `[x]` or `[ ]`, touching that one byte. Only
 /// `[ ]`, `[x]` and `[X]` list items are tasks, as comrak reads them; an `X` stays when checked.
 ///
-/// Lines end at `\n`, `\r\n` or a lone `\r`, as they do for comrak's `data-sourcepos`.
+/// Lines end at `\n` or `\r\n`. A file with a lone `\r` is refused, as comrak counts it as a
+/// line end in the body but not in front matter.
 pub fn toggle_task(text: &str, line: usize, checked: bool) -> Result<String, String> {
     let not_a_task = || format!("line {line} is not a task");
     let index = line.checked_sub(1).ok_or_else(not_a_task)?;
+    // comrak ends body lines at a lone \r but counts front matter by \n alone
+    if has_lone_cr(text.as_bytes()) {
+        return Err("a lone carriage return makes the file's line numbers ambiguous".into());
+    }
     let (mut start, end) = line_span(text.as_bytes(), index).ok_or_else(not_a_task)?;
     if index == 0 && text[start..end].starts_with(BOM) {
         start += BOM.len();
@@ -22,6 +27,13 @@ pub fn toggle_task(text: &str, line: usize, checked: bool) -> Result<String, Str
     let mut out = text.to_string();
     out.replace_range(at..at + 1, next);
     Ok(out)
+}
+
+fn has_lone_cr(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
 }
 
 /// The byte range of the 0-based line `index`, without its line ending.
@@ -77,6 +89,9 @@ fn task_marker(line: &[u8]) -> Option<usize> {
             break after;
         }
         i = after;
+        while line.get(i) == Some(&b'>') {
+            i = blank(i + 1);
+        }
     };
     let marker = after + 1;
     if !matches!(line.get(marker), Some(b' ' | b'x' | b'X')) || line.get(marker + 1) != Some(&b']')
@@ -109,18 +124,16 @@ mod tests {
     }
 
     #[test]
-    fn counts_lines_as_comrak_does() {
+    fn refuses_a_file_with_a_lone_carriage_return() {
         assert_eq!(toggle_task("- [ ] a\r\n", 1, true).unwrap(), "- [x] a\r\n");
-        let text = "- [ ] a\r- [ ] b\n- [ ] c\r\n- [ ] d";
-        assert_eq!(
-            toggle_task(text, 2, true).unwrap(),
-            "- [ ] a\r- [x] b\n- [ ] c\r\n- [ ] d"
-        );
-        assert_eq!(
-            toggle_task(text, 4, true).unwrap(),
-            "- [ ] a\r- [ ] b\n- [ ] c\r\n- [x] d"
-        );
-        assert!(toggle_task(text, 5, true).is_err());
+        for text in [
+            "- [ ] a\r- [ ] b\n",
+            "---\ntitle: a\rb: c\n---\n- [ ] one\n- [ ] two\n",
+        ] {
+            for line in 1..=6 {
+                assert!(toggle_task(text, line, true).is_err(), "{text:?} {line}");
+            }
+        }
     }
 
     #[test]
@@ -129,6 +142,10 @@ mod tests {
         assert_eq!(
             toggle_task("1. * [x] a\n", 1, false).unwrap(),
             "1. * [ ] a\n"
+        );
+        assert_eq!(
+            toggle_task("- > - [ ] a\n", 1, true).unwrap(),
+            "- > - [x] a\n"
         );
         assert!(toggle_task("- - x\n", 1, true).is_err());
     }

@@ -22,7 +22,7 @@ use crate::diff_tree::{FolderDiff, Job, SyntaxId};
 use crate::render::{Features, Loaded, Style};
 use crate::task::toggle_task;
 use crate::theme::{ResolvedTheme, ThemeRegistry, Variant};
-use crate::write::write_source;
+use crate::write::{WriteError, write_source};
 use crate::{render, safety, template, watcher};
 
 /// A content update broadcast from the watcher or theme change.
@@ -1172,6 +1172,22 @@ impl Toggles {
     }
 }
 
+/// Sets the task on `line` of `path` when the disk holds `base`, off the runtime.
+async fn toggle_on_disk(
+    state: &AppState,
+    path: &StdPath,
+    base: &str,
+    line: usize,
+    checked: bool,
+) -> Result<crate::write::Written, WriteError> {
+    let (root, path, base) = (state.base_dir.clone(), path.to_path_buf(), base.to_string());
+    tokio::task::spawn_blocking(move || {
+        write_source(&root, &path, &base, |text| toggle_task(text, line, checked))
+    })
+    .await
+    .unwrap_or_else(|e| Err(WriteError::Io(std::io::Error::other(e))))
+}
+
 /// Toggles a checkbox, then answers the tab with the file as it now is: the
 /// new revision after a write, or what changed under a stale page.
 async fn handle_checkbox(
@@ -1192,19 +1208,23 @@ async fn handle_checkbox(
     if rev.is_empty() {
         eprintln!("birta: checkbox not toggled: the page named no revision");
     } else {
-        let base = toggles.base(&path, rev);
-        let (root, target, base_rev) = (state.base_dir.clone(), path.clone(), base.clone());
-        let written = tokio::task::spawn_blocking(move || {
-            write_source(&root, &target, &base_rev, |text| {
-                toggle_task(text, line, checked)
-            })
-        })
-        .await;
+        let mut base = toggles.base(&path, rev);
+        let mut written = toggle_on_disk(state, &path, &base, line, checked).await;
+        // The file came back to the very bytes the page shows, so the page's own revision holds
+        if let Err(WriteError::Changed { rev: now, .. }) = &written
+            && base != rev
+            && now == rev
+        {
+            base = rev.to_string();
+            written = toggle_on_disk(state, &path, &base, line, checked).await;
+        }
         match written {
-            Ok(Ok(written)) if !written.unchanged => toggles.wrote(&path, rev, &base, written.rev),
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => eprintln!("birta: checkbox not toggled: {e}"),
-            Err(e) => eprintln!("birta: checkbox not toggled: {e}"),
+            Ok(written) if !written.unchanged => toggles.wrote(&path, rev, &base, written.rev),
+            Ok(_) => {}
+            Err(e) => {
+                *toggles = Toggles::default();
+                eprintln!("birta: checkbox not toggled: {e}");
+            }
         }
     }
     let relpath = match relpath {
@@ -1839,6 +1859,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), now);
+    }
+
+    #[tokio::test]
+    async fn a_file_back_on_a_revision_the_tab_saw_still_toggles() {
+        let (_dir, file, state) = checklist(false);
+        let original = std::fs::read_to_string(&file).unwrap();
+        let shown = disk_rev(&file);
+        let mut tab = Toggles::default();
+        check_in(&mut tab, &state, 1, "todo.md", &shown)
+            .await
+            .unwrap();
+        // Another tab or an editor's undo puts the very same bytes back
+        std::fs::write(&file, &original).unwrap();
+        check_in(&mut tab, &state, 2, "todo.md", &shown)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "- [ ] one\n- [x] two\n"
+        );
+        check_in(&mut tab, &state, 1, "todo.md", &shown)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "- [x] one\n- [x] two\n"
+        );
     }
 
     #[tokio::test]
