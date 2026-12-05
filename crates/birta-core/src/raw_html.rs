@@ -9,7 +9,7 @@
 use std::ops::Range;
 
 /// The prefix of every id and name in a note, as on GitHub, so none matches the page's own.
-pub const ID_PREFIX: &str = "user-content-";
+pub(crate) const ID_PREFIX: &str = "user-content-";
 
 /// `html`, a raw HTML node of a note, made safe to place in the page.
 pub(crate) fn filter(html: &str) -> String {
@@ -39,12 +39,15 @@ const PAGE_TAGS: [&str; 3] = ["meta", "link", "base"];
 /// `<style/x>`, which a browser reads as `<style>`.
 fn filtered_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
+    let mut reader = Reader::new(html);
     let mut rest = html;
     while let Some(pos) = rest.find('<') {
         out.push_str(&rest[..pos]);
         rest = &rest[pos..];
         if tag_named(rest, &PAGE_TAGS).is_some() {
-            rest = &rest[tag_len(rest)..];
+            // A tag with no end takes the rest of the node with it
+            let at = html.len() - rest.len();
+            rest = &rest[reader.tag(at).map_or(rest.len(), |tag| tag.len)..];
             // Keep what the tag split apart from closing up: `<sty<meta>le>` must not become `<style>`.
             // At the end of an inline node, what follows is the next node's text
             let joins = |c: Option<char>| c.is_some_and(|c| !c.is_ascii_whitespace());
@@ -83,31 +86,6 @@ fn tag_named(html: &str, tags: &[&'static str]) -> Option<&'static str> {
     })
 }
 
-/// The length of the tag `html` starts with, up to the `>` a browser ends it at: the first one
-/// outside a quoted attribute value. Only a quote after `=` opens a value.
-fn tag_len(html: &str) -> usize {
-    let bytes = html.as_bytes();
-    let mut value_next = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            q @ (b'"' | b'\'') if value_next => {
-                match bytes[i + 1..].iter().position(|&b| b == q) {
-                    Some(end) => i += end + 1,
-                    None => return bytes.len(),
-                }
-                value_next = false;
-            }
-            b'>' => return i + 1,
-            b'=' => value_next = true,
-            b if b.is_ascii_whitespace() => {}
-            _ => value_next = false,
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
 /// Attributes that put an element in the top layer, above everything the page shows, or make
 /// it act on another element. GitHub drops them too.
 const DROPPED_ATTRIBUTES: [&str; 6] = [
@@ -120,10 +98,11 @@ const DROPPED_ATTRIBUTES: [&str; 6] = [
 ];
 
 /// Attributes naming an element by its id, or by its name for `name`.
-const ID_ATTRIBUTES: [&str; 6] = ["id", "name", "for", "form", "list", "anchor"];
+const ID_ATTRIBUTES: [&str; 5] = ["id", "name", "form", "list", "anchor"];
 
 /// Attributes naming elements by a space-separated list of ids.
-const ID_LIST_ATTRIBUTES: [&str; 10] = [
+const ID_LIST_ATTRIBUTES: [&str; 11] = [
+    "for",
     "aria-activedescendant",
     "aria-controls",
     "aria-describedby",
@@ -136,96 +115,287 @@ const ID_LIST_ATTRIBUTES: [&str; 10] = [
     "itemref",
 ];
 
-/// Rewrite the attributes of every start tag in `html`, read as a browser tokenizes it. A tag,
-/// comment or declaration still open at the end shows as text: the browser would finish it
-/// with whatever follows the node, which this pass never sees.
+/// Rewrite the attributes of every start tag in `html`, read as a browser tokenizes it. A tag
+/// or declaration still open at the end shows as text, and an open comment is closed: the
+/// browser would finish either with whatever follows the node, which this pass never sees.
 fn filtered_attributes(html: &str) -> String {
     let mut out = String::with_capacity(html.len() + 64);
-    let mut rest = html;
-    while let Some(pos) = rest.find('<') {
-        out.push_str(&rest[..pos]);
-        rest = &rest[pos..];
-        match markup(rest) {
+    let mut reader = Reader::new(html);
+    let mut at = 0;
+    while let Some(pos) = html[at..].find('<') {
+        out.push_str(&html[at..at + pos]);
+        at += pos;
+        match reader.markup(at) {
             Markup::Text => {
                 out.push('<');
-                rest = &rest[1..];
+                at += 1;
             }
             Markup::Open => {
                 out.push_str("&lt;");
-                rest = &rest[1..];
+                at += 1;
+            }
+            Markup::OpenComment => {
+                out.push_str(&html[at..]);
+                out.push_str("-->");
+                at = html.len();
             }
             Markup::Verbatim(len) => {
-                out.push_str(&rest[..len]);
-                rest = &rest[len..];
+                out.push_str(&html[at..at + len]);
+                at += len;
             }
             Markup::StartTag(tag) => {
-                write_tag(&mut out, &rest[..tag.len], &tag);
-                rest = &rest[tag.len..];
+                write_tag(&mut out, &html[at..at + tag.len], &tag);
+                at += tag.len;
             }
         }
     }
-    out.push_str(rest);
+    out.push_str(&html[at..]);
     out
 }
 
-/// What a browser makes of the `<` that `html` starts with.
+/// What a browser makes of a `<`.
 enum Markup {
     /// A `<` that is only text.
     Text,
     /// Markup with no end in this node.
     Open,
+    /// A comment with no end in this node.
+    OpenComment,
     /// A comment, an end tag or another construct with no attributes to keep, of this length.
     Verbatim(usize),
     StartTag(Tag),
 }
 
-fn markup(html: &str) -> Markup {
-    let bytes = html.as_bytes();
-    match bytes.get(1) {
-        Some(b) if b.is_ascii_alphabetic() => {
-            parse_tag(html).map_or(Markup::Open, Markup::StartTag)
-        }
-        // An end tag's attributes are ignored, but it still ends at a `>` outside quotes
-        Some(b'/') => match bytes.get(2) {
-            Some(b) if b.is_ascii_alphabetic() => {
-                parse_tag(html).map_or(Markup::Open, |tag| Markup::Verbatim(tag.len))
+/// Reads markup in one node as a browser does, in time linear in the node however much of it
+/// is left open: no stretch is read twice in the same state.
+struct Reader<'a> {
+    html: &'a str,
+    /// Per byte, the tag states from which reading on found no end.
+    dead: Vec<u8>,
+    /// The last `>`, before which every bogus comment ends.
+    last_gt: Option<usize>,
+    /// Where the `--` of the last `-->` or `--!>` starts, before which every comment ends.
+    last_comment_end: Option<usize>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(html: &'a str) -> Self {
+        let bytes = html.as_bytes();
+        let last_comment_end = html.rmatch_indices('>').find_map(|(k, _)| {
+            if bytes[..k].ends_with(b"--") {
+                Some(k - 2)
+            } else if bytes[..k].ends_with(b"--!") {
+                Some(k - 3)
+            } else {
+                None
             }
-            Some(b'>') => Markup::Verbatim(3),
-            Some(_) => bogus_comment(html),
-            None => Markup::Text,
-        },
-        Some(b'!') if html[2..].starts_with("--") => comment(html),
-        // A CDATA section ends where it does only inside SVG or MathML, so it shows as text
-        Some(b'!') if html[2..].starts_with("[CDATA[") => Markup::Open,
-        Some(b'!' | b'?') => bogus_comment(html),
-        _ => Markup::Text,
+        });
+        Reader {
+            html,
+            dead: vec![0; html.len()],
+            last_gt: html.rfind('>'),
+            last_comment_end,
+        }
+    }
+
+    fn markup(&mut self, at: usize) -> Markup {
+        let html = &self.html[at..];
+        let bytes = html.as_bytes();
+        match bytes.get(1) {
+            Some(b) if b.is_ascii_alphabetic() => {
+                self.tag(at).map_or(Markup::Open, Markup::StartTag)
+            }
+            // An end tag's attributes are ignored, but it still ends at a `>` outside quotes
+            Some(b'/') => match bytes.get(2) {
+                Some(b) if b.is_ascii_alphabetic() => self
+                    .tag(at)
+                    .map_or(Markup::Open, |tag| Markup::Verbatim(tag.len)),
+                Some(b'>') => Markup::Verbatim(3),
+                Some(_) => self.bogus_comment(at),
+                None => Markup::Text,
+            },
+            Some(b'!') if html[2..].starts_with("--") => self.comment(at),
+            // A CDATA section ends where it does only inside SVG or MathML, so it shows as text
+            Some(b'!') if html[2..].starts_with("[CDATA[") => Markup::Open,
+            Some(b'!' | b'?') => self.bogus_comment(at),
+            _ => Markup::Text,
+        }
+    }
+
+    /// `<!x`, `<?x` and `</` before anything but a letter end at the first `>`, quotes or not.
+    fn bogus_comment(&self, at: usize) -> Markup {
+        if self.last_gt.is_none_or(|gt| gt <= at) {
+            return Markup::Open;
+        }
+        self.html[at + 1..]
+            .find('>')
+            .map_or(Markup::Open, |end| Markup::Verbatim(end + 2))
+    }
+
+    /// A comment ends at `-->` or `--!>`, or at once as `<!-->` or `<!--->`.
+    fn comment(&self, at: usize) -> Markup {
+        let body = &self.html.as_bytes()[at + 4..];
+        if body.starts_with(b">") {
+            return Markup::Verbatim(5);
+        }
+        if body.starts_with(b"->") {
+            return Markup::Verbatim(6);
+        }
+        if self.last_comment_end.is_none_or(|end| end < at + 4) {
+            return Markup::OpenComment;
+        }
+        let end = self.html[at + 4..].match_indices('>').find_map(|(k, _)| {
+            (body[..k].ends_with(b"--") || body[..k].ends_with(b"--!")).then_some(k + 1)
+        });
+        end.map_or(Markup::OpenComment, |end| Markup::Verbatim(4 + end))
+    }
+
+    /// The tag at `at`, or `None` when it does not end in this node.
+    fn tag(&mut self, at: usize) -> Option<Tag> {
+        let html = &self.html[at..];
+        let bytes = html.as_bytes();
+        let name_start = if bytes[1] == b'/' { 2 } else { 1 };
+        let mut i = name_start;
+        let mut state = State::TagName;
+        let mut name = String::new();
+        let mut attributes = Vec::new();
+        let (mut start, mut name_end, mut from) = (0, 0, 0);
+        let mut seen = Vec::new();
+        let attribute =
+            |span: Range<usize>, name_end: usize, value: Option<Range<usize>>| Attribute {
+                name: html[span.start..name_end].to_ascii_lowercase(),
+                span,
+                value,
+            };
+        let len = loop {
+            let Some(&b) = bytes.get(i) else { break None };
+            if self.dead[at + i] & state.bit() != 0 {
+                break None;
+            }
+            seen.push((at + i, state.bit()));
+            match state {
+                State::TagName => {
+                    if b == b'>' || b == b'/' || is_space(b) {
+                        name = html[name_start..i].to_ascii_lowercase();
+                        if b == b'>' {
+                            break Some(i + 1);
+                        }
+                        state = State::BeforeName;
+                    }
+                }
+                // A `/` between attributes is read as whitespace unless a `>` follows it
+                State::BeforeName => match b {
+                    b'>' => break Some(i + 1),
+                    b'/' => {}
+                    b if is_space(b) => {}
+                    // The first character belongs to the name, even an `=`
+                    _ => {
+                        start = i;
+                        state = State::Name;
+                    }
+                },
+                State::Name => match b {
+                    b'=' => {
+                        name_end = i;
+                        state = State::BeforeValue;
+                    }
+                    b'>' | b'/' => {
+                        attributes.push(attribute(start..i, i, None));
+                        state = State::BeforeName;
+                        continue;
+                    }
+                    b if is_space(b) => {
+                        name_end = i;
+                        state = State::AfterName;
+                    }
+                    _ => {}
+                },
+                State::AfterName => match b {
+                    b'=' => state = State::BeforeValue,
+                    b if is_space(b) => {}
+                    _ => {
+                        attributes.push(attribute(start..name_end, name_end, None));
+                        state = State::BeforeName;
+                        continue;
+                    }
+                },
+                State::BeforeValue => match b {
+                    q @ (b'"' | b'\'') => {
+                        from = i + 1;
+                        state = State::Quoted(q);
+                    }
+                    // No value: the tag ends here
+                    b'>' => {
+                        attributes.push(attribute(start..i, name_end, None));
+                        break Some(i + 1);
+                    }
+                    b if is_space(b) => {}
+                    _ => {
+                        from = i;
+                        state = State::Unquoted;
+                        continue;
+                    }
+                },
+                State::Quoted(q) => {
+                    if b == q {
+                        attributes.push(attribute(start..i + 1, name_end, Some(from..i)));
+                        state = State::BeforeName;
+                    }
+                }
+                State::Unquoted => {
+                    if b == b'>' || is_space(b) {
+                        attributes.push(attribute(start..i, name_end, Some(from..i)));
+                        if b == b'>' {
+                            break Some(i + 1);
+                        }
+                        state = State::BeforeName;
+                    }
+                }
+            }
+            i += 1;
+        };
+        match len {
+            Some(len) => Some(Tag {
+                name,
+                attributes,
+                len,
+            }),
+            None => {
+                // Reading on from any of these states finds no end either
+                for (at, bit) in seen {
+                    self.dead[at] |= bit;
+                }
+                None
+            }
+        }
     }
 }
 
-/// `<!x`, `<?x` and `</` before anything but a letter end at the first `>`, quotes or not.
-fn bogus_comment(html: &str) -> Markup {
-    html[1..]
-        .find('>')
-        .map_or(Markup::Open, |end| Markup::Verbatim(end + 2))
+/// Where a browser is in a tag. Where it goes next depends only on this and the next byte.
+#[derive(Clone, Copy)]
+enum State {
+    TagName,
+    BeforeName,
+    Name,
+    AfterName,
+    BeforeValue,
+    Quoted(u8),
+    Unquoted,
 }
 
-/// A comment ends at `-->` or `--!>`, or at once as `<!-->` or `<!--->`.
-fn comment(html: &str) -> Markup {
-    let body = &html[4..];
-    if body.starts_with('>') {
-        return Markup::Verbatim(5);
+impl State {
+    fn bit(self) -> u8 {
+        match self {
+            State::TagName => 1,
+            State::BeforeName => 2,
+            State::Name => 4,
+            State::AfterName => 8,
+            State::BeforeValue => 16,
+            State::Quoted(b'"') => 32,
+            State::Quoted(_) => 64,
+            State::Unquoted => 128,
+        }
     }
-    if body.starts_with("->") {
-        return Markup::Verbatim(6);
-    }
-    let end = [
-        body.find("-->").map(|at| at + 3),
-        body.find("--!>").map(|at| at + 4),
-    ];
-    end.into_iter()
-        .flatten()
-        .min()
-        .map_or(Markup::Open, |end| Markup::Verbatim(4 + end))
 }
 
 /// A start or end tag as a browser tokenizes it.
@@ -250,79 +420,6 @@ struct Attribute {
 /// a line feed by the time a browser tokenizes.
 fn is_space(b: u8) -> bool {
     matches!(b, b'\t' | b'\n' | b'\x0C' | b'\r' | b' ')
-}
-
-/// The tag `html` starts with, or `None` when it does not end in `html`.
-fn parse_tag(html: &str) -> Option<Tag> {
-    let bytes = html.as_bytes();
-    let mut i = if bytes[1] == b'/' { 2 } else { 1 };
-    let name_start = i;
-    while i < bytes.len() && !is_space(bytes[i]) && !matches!(bytes[i], b'/' | b'>') {
-        i += 1;
-    }
-    let name = html[name_start..i].to_ascii_lowercase();
-    let mut attributes = Vec::new();
-    loop {
-        // A `/` between attributes is read as whitespace unless a `>` follows it
-        while i < bytes.len() && (is_space(bytes[i]) || bytes[i] == b'/') {
-            i += 1;
-        }
-        match bytes.get(i)? {
-            b'>' => {
-                return Some(Tag {
-                    name,
-                    attributes,
-                    len: i + 1,
-                });
-            }
-            _ => {
-                let start = i;
-                // The first character belongs to the name, even an `=`
-                i += 1;
-                while i < bytes.len()
-                    && !is_space(bytes[i])
-                    && !matches!(bytes[i], b'/' | b'>' | b'=')
-                {
-                    i += 1;
-                }
-                let name_end = i;
-                while i < bytes.len() && is_space(bytes[i]) {
-                    i += 1;
-                }
-                let mut end = name_end;
-                let mut value = None;
-                if *bytes.get(i)? == b'=' {
-                    i += 1;
-                    while i < bytes.len() && is_space(bytes[i]) {
-                        i += 1;
-                    }
-                    match *bytes.get(i)? {
-                        q @ (b'"' | b'\'') => {
-                            let from = i + 1;
-                            let len = bytes[from..].iter().position(|&b| b == q)?;
-                            value = Some(from..from + len);
-                            i = from + len + 1;
-                        }
-                        // No value: the tag ends here
-                        b'>' => {}
-                        _ => {
-                            let from = i;
-                            while i < bytes.len() && !is_space(bytes[i]) && bytes[i] != b'>' {
-                                i += 1;
-                            }
-                            value = Some(from..i);
-                        }
-                    }
-                    end = i;
-                }
-                attributes.push(Attribute {
-                    name: html[start..name_end].to_ascii_lowercase(),
-                    span: start..end,
-                    value,
-                });
-            }
-        }
-    }
 }
 
 /// Write `raw`, a start tag tokenized as `tag`, with its attributes rewritten.
@@ -368,34 +465,55 @@ fn rewrite(raw: &str, tag: &str, attribute: &Attribute) -> Option<(Range<usize>,
             .collect();
         return Some((range, ids.join(" ")));
     }
-    // A fragment naming an element of the note: a map, or what SVG uses, links or clones
+    // A fragment naming an element of the note: a map, or what SVG uses, links, clones or animates
     let fragment =
         name == "usemap" || (matches!(name, "href" | "xlink:href") && !matches!(tag, "a" | "area"));
-    if fragment && value.starts_with('#') {
-        return prefixed_at(1);
+    if fragment {
+        // A URL's leading spaces and control characters don't count
+        let lead = value.len() - value.trim_start_matches(|c: char| c <= ' ').len();
+        if value[lead..].starts_with('#') {
+            return prefixed_at(lead + 1);
+        }
+        // Anything else could still name the page's own element: a `&#35;`, or the page's URL
+        if ANIMATIONS.contains(&tag) {
+            return Some((attribute.span.clone(), String::new()));
+        }
     }
-    if value.contains("url(") {
+    if value.to_ascii_lowercase().contains("url(") {
         return Some((range, prefixed_urls(value)));
     }
     None
 }
 
-/// `value` with each `url(#id)` naming `#{ID_PREFIX}id`, quoted or not.
+/// SVG elements that change, or remove, the element their `href` names.
+const ANIMATIONS: [&str; 6] = [
+    "set",
+    "animate",
+    "animatemotion",
+    "animatetransform",
+    "animatecolor",
+    "discard",
+];
+
+/// `value` with each `url(#id)` naming `#{ID_PREFIX}id`, in any case, quoted or not.
 fn prefixed_urls(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
     let mut out = String::with_capacity(value.len() + ID_PREFIX.len());
-    let mut rest = value;
-    while let Some(pos) = rest.find("url(") {
+    let mut at = 0;
+    for (pos, _) in lower.match_indices("url(") {
         let after = pos + "url(".len();
-        out.push_str(&rest[..after]);
-        rest = &rest[after..];
-        let quote = rest.len() - rest.trim_start_matches(['"', '\'']).len();
-        if rest[quote..].starts_with('#') {
-            out.push_str(&rest[..=quote]);
+        let rest = &value[after..];
+        let lead = rest.len()
+            - rest
+                .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '"' || c == '\'')
+                .len();
+        if rest[lead..].starts_with('#') {
+            out.push_str(&value[at..after + lead + 1]);
             out.push_str(ID_PREFIX);
-            rest = &rest[quote + 1..];
+            at = after + lead + 1;
         }
     }
-    out.push_str(rest);
+    out.push_str(&value[at..]);
     out
 }
 
@@ -471,8 +589,8 @@ mod tests {
     #[test]
     fn id_references_name_the_notes_own_elements() {
         assert_eq!(
-            attrs(r#"<label for="edit-btn">x</label><button form=f>x</button>"#),
-            r#"<label for="user-content-edit-btn">x</label><button form=user-content-f>x</button>"#
+            attrs(r#"<label for="edit-btn">x</label><button form=f>x</button><output for="a b">"#),
+            r#"<label for="user-content-edit-btn">x</label><button form=user-content-f>x</button><output for="user-content-a user-content-b">"#
         );
         assert_eq!(
             attrs("<div aria-labelledby=\" a\tb \" headers=c>"),
@@ -504,12 +622,46 @@ mod tests {
         for (html, expected) in [
             ("<div title='", "&lt;div title='"),
             ("<div\n", "&lt;div\n"),
-            ("a <!-- b", "a &lt;!-- b"),
             ("<!x", "&lt;!x"),
             ("<?x", "&lt;?x"),
             ("</div", "&lt;/div"),
         ] {
             assert_eq!(attrs(html), expected);
+        }
+    }
+
+    #[test]
+    fn a_comment_left_open_is_closed_and_hides_the_rest() {
+        assert_eq!(attrs("a <!-- b <div popover>"), "a <!-- b <div popover>-->");
+        assert_eq!(attrs("<!-- b --"), "<!-- b ---->");
+    }
+
+    #[test]
+    fn animations_name_only_the_notes_own_elements() {
+        assert_eq!(
+            attrs(
+                r##"<set href=" #icon-sun"/><animate xlink:href="&#35;icon-sun"/><set href="notes.md#icon-sun"/><discard href="about:blank#edit-btn"/>"##
+            ),
+            r##"<set href=" #user-content-icon-sun"/><animate /><set /><discard />"##
+        );
+        // Anything but an animation keeps a URL it can only show
+        assert_eq!(
+            attrs(r##"<use href="icons.svg#x"/><image href="&#35;x"/>"##),
+            r##"<use href="icons.svg#x"/><image href="&#35;x"/>"##
+        );
+    }
+
+    #[test]
+    fn unclosed_markup_takes_linear_time() {
+        for unit in ["<a ", "<!--", "<a title='", "<!x", "<a b=' <c>", "<!-- > "] {
+            let html = unit.repeat(200_000);
+            let started = std::time::Instant::now();
+            let _ = filter(&html);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "{unit:?} took {:?}",
+                started.elapsed()
+            );
         }
     }
 
