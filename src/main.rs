@@ -66,6 +66,11 @@ struct Cli {
     #[arg(long, help_heading = "Server")]
     allow_hidden: bool,
 
+    /// Also answer requests for this host name (repeatable), e.g. a proxy's
+    /// name. IP addresses, localhost and *.ts.net are always answered
+    #[arg(long = "allow-host", value_name = "HOST", help_heading = "Server")]
+    allow_hosts: Vec<String>,
+
     /// Keep serving after the last tab closes, until Ctrl-C or SIGTERM
     #[arg(long, conflicts_with = "static_mode", help_heading = "Server")]
     keep_alive: bool,
@@ -285,6 +290,7 @@ async fn main() -> anyhow::Result<()> {
             keep_alive: cli.keep_alive,
             read_only: merged.read_only,
             allow_hidden: cli.allow_hidden,
+            allowed_hosts: cli.allow_hosts.clone(),
         };
         let Some(spec) = diff_spec else {
             anyhow::bail!("missing required argument: FILE");
@@ -313,6 +319,7 @@ async fn main() -> anyhow::Result<()> {
             keep_alive: cli.keep_alive,
             read_only: merged.read_only,
             allow_hidden: cli.allow_hidden,
+            allowed_hosts: cli.allow_hosts.clone(),
         };
         return birta::server::run_stdin(&markdown, opts).await;
     }
@@ -373,6 +380,7 @@ async fn main() -> anyhow::Result<()> {
         keep_alive: cli.keep_alive,
         read_only: merged.read_only,
         allow_hidden: cli.allow_hidden,
+        allowed_hosts: cli.allow_hosts.clone(),
     };
     birta::server::run(file, opts).await
 }

@@ -151,7 +151,7 @@ birta --static README.md                 # writes a temp birta-README/ folder an
 birta --static --out ./site README.md    # writes the bundle to ./site
 ```
 
-The bundle mirrors your source tree as `.html` files with relative links, so it works offline and can be zipped or moved. A linked text file becomes a code page beside it (`LICENSE` as `LICENSE.html`, `app.toml` as `app.toml.html`), and a text file can be the entry too. Links inside a text file are not followed. A text file and a markdown file that would land on the same page, such as `LICENSE` and `LICENSE.md`, stop the export with a collision error. Re-exporting an older bundle changes some URLs: a text entry is now `notes.txt.html`, not `notes.html`, and linked text files are pages rather than raw copies; export into an empty folder to drop the old files.
+The bundle mirrors your source tree as `.html` files with relative links, so it works offline and can be zipped or moved. A linked text file becomes a code page beside it (`LICENSE` as `LICENSE.html`, `app.toml` as `app.toml.html`), and a text file can be the entry too. Links inside a text file are not followed. A text file and a markdown file that would land on the same page, such as `LICENSE` and `LICENSE.md`, stop the export with a collision error. An embedded SVG is inlined into its page as an image, and a link to one shows its source; files a browser would run script in when opened on their own (`.html`, `.svg`, `.xml` and the like) are never copied into the bundle. Re-exporting an older bundle changes some URLs: a text entry is now `notes.txt.html`, not `notes.html`, and linked text files are pages rather than raw copies; export into an empty folder to drop the old files.
 
 Diff two files, live: the view updates when either file changes:
 
@@ -229,6 +229,12 @@ birta --keep-alive --port 8080 notes.md
 ```
 
 birta then stops only on Ctrl-C or SIGTERM. An open page reconnects by itself and shows any changes it missed. birta listens on `127.0.0.1` only, so put a proxy such as Tailscale Serve in front of it to reach it from another device. The proxy must pass the original `Host` header through: birta refuses live updates to a page whose origin doesn't match it.
+
+birta answers only requests addressed to an IP address, `localhost` (or a `*.localhost` name) or a Tailscale name (`*.ts.net`). This stops a web page from reaching it by pointing its own domain at `127.0.0.1` (DNS rebinding). Behind a proxy with another name, allow that name:
+
+```bash
+birta --allow-host notes.example.org --keep-alive notes.md
+```
 
 Serve files that readers must not change:
 
