@@ -158,7 +158,7 @@ fn open_dir(at: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<libc
     // SAFETY: `at` is AT_FDCWD or an open folder fd, and `name` is NUL-terminated
     let open = |flags| check(unsafe { libc::openat(at, name.as_ptr(), flags) });
     match open(flags) {
-        // macOS before O_SEARCH existed; O_NOFOLLOW carries over
+        // A kernel that refuses the flag; older macOS ignores O_EXEC and opens readable anyway
         Err(e) if e.raw_os_error() == Some(libc::EINVAL) && flags & SEARCH == SEARCH => {
             open(flags & !SEARCH | libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
         }
