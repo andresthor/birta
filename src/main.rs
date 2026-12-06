@@ -312,6 +312,7 @@ impl From<DiffLayout> for birta_core::diff::Layout {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let annotate = cli.annotate_flag();
 
     // Before anything else, so a listing writes nothing outside the state directory
     if let Some(annotated) = &cli.annotations {
@@ -411,11 +412,7 @@ async fn main() -> anyhow::Result<()> {
         reading_mode: cli.reading_mode,
         raw_mode: cli.raw,
         read_only: cli.read_only,
-        annotate: match (cli.annotate, cli.no_annotate) {
-            (true, _) => Some(true),
-            (_, true) => Some(false),
-            _ => None,
-        },
+        annotate,
         no_header: cli.no_header,
         no_theme_swap: cli.no_theme_swap,
         no_toggle: cli.no_toggle,
@@ -586,17 +583,28 @@ fn annotations(
     mode: birta::options::Annotate,
 ) -> anyhow::Result<Option<birta::server::Annotations>> {
     use birta::options::Annotate;
-    let everywhere = match mode {
+    let remote = match mode {
         Annotate::Off => return Ok(None),
         Annotate::Local => false,
         Annotate::Everywhere => true,
     };
     match birta::annotations::Store::open_default() {
-        Ok(store) => Ok(Some(birta::server::Annotations { store, everywhere })),
-        Err(e) if everywhere => Err(e.into()),
+        Ok(store) => Ok(Some(birta::server::Annotations { store, remote })),
+        Err(e) if remote => Err(e.into()),
         Err(e) => {
             eprintln!("birta: annotations are off: {e}");
             Ok(None)
+        }
+    }
+}
+
+impl Cli {
+    /// `--annotate` or `--no-annotate`, whichever came last; clap keeps only that one set.
+    fn annotate_flag(&self) -> Option<bool> {
+        match (self.annotate, self.no_annotate) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
         }
     }
 }
@@ -669,4 +677,22 @@ fn run_static(file: &std::path::Path, opts: StaticOptions<'_>) -> anyhow::Result
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn annotate_flag(args: &[&str]) -> Option<bool> {
+        Cli::parse_from(["birta"].iter().chain(args).chain(&["notes.md"])).annotate_flag()
+    }
+
+    #[test]
+    fn the_last_annotate_flag_wins() {
+        assert_eq!(annotate_flag(&[]), None);
+        assert_eq!(annotate_flag(&["--annotate"]), Some(true));
+        assert_eq!(annotate_flag(&["--no-annotate"]), Some(false));
+        assert_eq!(annotate_flag(&["--annotate", "--no-annotate"]), Some(false));
+        assert_eq!(annotate_flag(&["--no-annotate", "--annotate"]), Some(true));
+    }
 }

@@ -370,7 +370,7 @@ impl Refusal {
     const OFF: Self = Self(
         StatusCode::FORBIDDEN,
         "annotations_off",
-        "annotations are off: birta runs with --no-annotate, or shows a diff or stdin",
+        "annotations are off for this server: --no-annotate, a diff or stdin, or a state directory birta couldn't use (see its log)",
     );
     const REMOTE: Self = Self(
         StatusCode::FORBIDDEN,

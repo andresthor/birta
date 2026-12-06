@@ -2,7 +2,7 @@
 
 An annotation is a note a reader leaves on a part of a served file: a **comment** about the text, or a request to **delete** it. birta stores annotations apart from the file and never changes the file for them. A tool or an agent reads them with `birta --annotations`, applies them, and clears the ones it applied. The agent can then leave [**agent notes**](#agent-notes) on the text it changed, for the reader to review.
 
-A browser on birta's own machine can annotate in the viewer by default. To let readers through a proxy or the tailnet annotate too, start birta with `--annotate` (or set `annotate = true` in the config); `--no-annotate` (or `annotate = false`) turns annotations off. This page covers the viewer, how annotations are stored, and the command that reads and clears them. Flags are listed in `birta --help`. Who can annotate, and what `--annotate` opens to whoever can reach the server, is in [security.md](security.md#annotations).
+A browser on birta's own machine can annotate in the viewer by default. To let readers through a proxy or the tailnet annotate too, start birta with `--annotate` (or set `annotate = true` in the config); `--no-annotate` (or `annotate = false`) turns annotations off. Leave `annotate` out of the config for the default. This page covers the viewer, how annotations are stored, and the command that reads and clears them. Flags are listed in `birta --help`. Who can annotate, and what `--annotate` opens to whoever can reach the server, is in [security.md](security.md#annotations).
 
 ## In the viewer
 
