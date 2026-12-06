@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use std::net::SocketAddr;
+
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Method, StatusCode, header};
 use axum::response::Response;
 use serde_json::{Value, json};
@@ -21,6 +24,12 @@ struct Fixture {
     state: Arc<AppState>,
 }
 
+fn loopback() -> ConnectInfo<SocketAddr> {
+    ConnectInfo("127.0.0.1:50000".parse().unwrap())
+}
+
+/// A server with annotations on as birta's default (`true`), taking them from loopback only, or
+/// off as under `--no-annotate`.
 fn fixture(annotate: bool, read_only: bool) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -58,13 +67,28 @@ fn new_comment(rev: &str) -> Value {
     })
 }
 
-/// A request as the page sends it: same-origin, JSON.
+/// The fixture's server as `--annotate` starts it, taking annotations from every client.
+fn everywhere(f: &Fixture) -> Arc<AppState> {
+    Arc::new(AppState {
+        annotations: Some(Store::new(&f.store_dir)),
+        remote_annotations: true,
+        ..Arc::into_inner(state_for(
+            f.base.clone(),
+            Some(f.base.join("notes.md")),
+            false,
+        ))
+        .unwrap()
+    })
+}
+
+/// A request as the page on loopback sends it: same-origin, JSON, from a loopback peer.
 fn request(method: Method, path: &str, body: Option<&Value>) -> axum::http::Request<Body> {
     let builder = axum::http::Request::builder()
         .method(method)
         .uri(format!("/api/annotations/{path}"))
         .header(header::HOST, "127.0.0.1:4000")
-        .header(header::ORIGIN, "http://127.0.0.1:4000");
+        .header(header::ORIGIN, "http://127.0.0.1:4000")
+        .extension(loopback());
     match body {
         Some(body) => builder
             .header(header::CONTENT_TYPE, "application/json")
@@ -279,6 +303,8 @@ async fn pages_show_controls_only_for_markdown_with_annotate_on() {
     let page = |state: Arc<AppState>, path: &'static str| async move {
         let request = axum::http::Request::builder()
             .uri(format!("/view/{path}"))
+            .header(header::HOST, "127.0.0.1:4000")
+            .extension(loopback())
             .body(Body::empty())
             .unwrap();
         body_text(send(&state, request).await).await
@@ -353,7 +379,8 @@ async fn writes_must_be_json() {
             let mut builder = axum::http::Request::builder()
                 .method(method.clone())
                 .uri("/api/annotations/notes.md")
-                .header(header::HOST, "127.0.0.1:4000");
+                .header(header::HOST, "127.0.0.1:4000")
+                .extension(loopback());
             if let Some(content_type) = content_type {
                 builder = builder.header(header::CONTENT_TYPE, content_type);
             }
@@ -629,4 +656,126 @@ async fn the_page_cannot_post_an_unknown_kind() {
     let refused = send(&f.state, request(Method::POST, "notes.md", Some(&other))).await;
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     assert!(files_in(&f.store_dir).is_empty());
+}
+
+/// `request` as it arrives relayed from beyond the machine: Tailscale Serve passes the public
+/// name through and connects from loopback; other proxies say they forwarded it.
+fn remote_requests(method: Method, body: Option<&Value>) -> Vec<axum::http::Request<Body>> {
+    let ts = "birta.tail1234.ts.net";
+    let mut tailnet = request(method.clone(), "notes.md", body);
+    let headers = tailnet.headers_mut();
+    headers.insert(header::HOST, ts.parse().unwrap());
+    headers.insert(header::ORIGIN, format!("https://{ts}").parse().unwrap());
+    let mut forwarded = request(method.clone(), "notes.md", body);
+    forwarded
+        .headers_mut()
+        .insert("x-forwarded-for", "100.101.102.103".parse().unwrap());
+    let mut tagged = request(method.clone(), "notes.md", body);
+    tagged.headers_mut().insert(
+        "tailscale-user-login",
+        "someone@example.org".parse().unwrap(),
+    );
+    let mut no_peer = request(method, "notes.md", body);
+    no_peer.extensions_mut().remove::<ConnectInfo<SocketAddr>>();
+    vec![tailnet, forwarded, tagged, no_peer]
+}
+
+#[tokio::test]
+async fn by_default_annotations_are_taken_only_from_loopback() {
+    let f = fixture(true, false);
+    // Seeded from loopback, so a refused read has something it would have leaked
+    let body = new_comment(&rev(NOTE));
+    let added = send(&f.state, request(Method::POST, "notes.md", Some(&body))).await;
+    assert_eq!(added.status(), StatusCode::CREATED);
+    let stored = files_in(&f.store_dir);
+
+    let removal = json!({ "ids": [1] });
+    for (method, body) in [
+        (Method::GET, None),
+        (Method::POST, Some(&body)),
+        (Method::DELETE, Some(&removal)),
+    ] {
+        for remote in remote_requests(method.clone(), body) {
+            let refused = send(&f.state, remote).await;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{method}");
+            let refused = json_of(refused).await;
+            assert_eq!(refused["code"], "remote");
+            assert!(refused.get("annotations").is_none());
+        }
+    }
+    assert_eq!(files_in(&f.store_dir), stored);
+    let listed = json_of(send(&f.state, request(Method::GET, "notes.md", None)).await).await;
+    assert_eq!(listed["annotations"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn annotate_takes_annotations_through_a_proxy() {
+    let f = fixture(true, false);
+    let state = everywhere(&f);
+    let body = new_comment(&rev(NOTE));
+    for remote in remote_requests(Method::POST, Some(&body)) {
+        let added = send(&state, remote).await;
+        assert_eq!(added.status(), StatusCode::CREATED);
+    }
+    for remote in remote_requests(Method::GET, None) {
+        let listed = send(&state, remote).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        assert_eq!(
+            json_of(listed).await["annotations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+    let removal = json!({ "ids": [1, 2, 3, 4] });
+    let mut remote = remote_requests(Method::DELETE, Some(&removal));
+    let removed = send(&state, remote.remove(0)).await;
+    assert_eq!(removed.status(), StatusCode::OK);
+    assert_eq!(json_of(removed).await["annotations"], json!([]));
+}
+
+#[tokio::test]
+async fn no_annotate_refuses_loopback_too() {
+    let f = fixture(false, false);
+    let body = new_comment(&rev(NOTE));
+    for request in [
+        request(Method::GET, "notes.md", None),
+        request(Method::POST, "notes.md", Some(&body)),
+        request(Method::DELETE, "notes.md", Some(&json!({ "ids": [1] }))),
+    ] {
+        let refused = send(&f.state, request).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(json_of(refused).await["code"], "annotations_off");
+    }
+    assert!(!f.store_dir.exists());
+}
+
+#[tokio::test]
+async fn a_remote_viewer_gets_controls_only_with_annotate() {
+    let f = fixture(true, false);
+    let view = |state: Arc<AppState>, request: axum::http::Request<Body>| async move {
+        let (mut parts, body) = request.into_parts();
+        parts.uri = "/view/notes.md".parse().unwrap();
+        parts.method = Method::GET;
+        let request = axum::http::Request::from_parts(parts, body);
+        body_text(send(&state, request).await).await
+    };
+    let local = view(f.state.clone(), request(Method::GET, "notes.md", None)).await;
+    assert!(local.contains("var ANNOTATE = true;"));
+    for remote in remote_requests(Method::GET, None) {
+        assert!(
+            view(f.state.clone(), remote)
+                .await
+                .contains("var ANNOTATE = false;")
+        );
+    }
+    let state = everywhere(&f);
+    for remote in remote_requests(Method::GET, None) {
+        assert!(
+            view(state.clone(), remote)
+                .await
+                .contains("var ANNOTATE = true;")
+        );
+    }
 }

@@ -2,7 +2,7 @@
 
 An annotation is a note a reader leaves on a part of a served file: a **comment** about the text, or a request to **delete** it. birta stores annotations apart from the file and never changes the file for them. A tool or an agent reads them with `birta --annotations`, applies them, and clears the ones it applied. The agent can then leave [**agent notes**](#agent-notes) on the text it changed, for the reader to review.
 
-Start birta with `--annotate`, or set `annotate = true` in the config, to annotate in the viewer. This page covers the viewer, how annotations are stored, and the command that reads and clears them. Flags are listed in `birta --help`. What `--annotate` opens to whoever can reach the server is in [security.md](security.md#annotations).
+A browser on birta's own machine can annotate in the viewer by default. To let readers through a proxy or the tailnet annotate too, start birta with `--annotate` (or set `annotate = true` in the config); `--no-annotate` (or `annotate = false`) turns annotations off. This page covers the viewer, how annotations are stored, and the command that reads and clears them. Flags are listed in `birta --help`. Who can annotate, and what `--annotate` opens to whoever can reach the server, is in [security.md](security.md#annotations).
 
 ## In the viewer
 
@@ -146,6 +146,7 @@ A tie for nearest counts as no match.
 ## Storage
 
 - Annotations live in `$XDG_STATE_HOME/birta/annotations/`, else in `~/.local/state/birta/annotations/`. A relative `XDG_STATE_HOME` is ignored. birta never writes them next to the note or in a temp folder.
+- birta creates the folder when it starts serving a markdown file. If it can't, it serves without annotations and says why; with `--annotate` it refuses to start instead.
 - Each annotated file has one JSON file, named by the blake3 hash of the file's canonical path. The JSON holds that path. The folder is `0700`, the files `0600`.
 - Every change takes a lock on the folder, re-reads the file and replaces it with one atomic rename. The viewer and `--clear` can therefore run at the same time without losing changes.
 - A state file that doesn't parse is reported and left as it is, never overwritten. Fields a later birta adds are kept when this one rewrites the file.

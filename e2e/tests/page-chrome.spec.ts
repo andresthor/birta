@@ -106,7 +106,7 @@ test.beforeAll(async () => {
   );
   await b.close();
   fs.writeFileSync(path.join(dir, "clash.md"), clashNote(chromeIds));
-  await serve(READ_ONLY, ["--read-only", path.join(dir, "notes.md")]);
+  await serve(READ_ONLY, ["--read-only", "--no-annotate", path.join(dir, "notes.md")]);
 });
 
 test.beforeEach(() => {

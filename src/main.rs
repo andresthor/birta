@@ -180,12 +180,17 @@ struct Cli {
     #[arg(long, help_heading = "Server")]
     read_only: bool,
 
-    /// Let readers select text and leave annotations (comment / delete) on markdown
-    /// files. They are kept in birta's state directory, never in the served files, so
-    /// this works with --read-only too. Anyone who can reach the server can add and
-    /// remove them. Off for --diff, stdin and --static
-    #[arg(long, help_heading = "Server")]
+    /// Take annotations from every client, as through a proxy or the tailnet. Without it,
+    /// annotations are on for a browser on this machine only. They are kept in birta's state
+    /// directory, never in the served files, so this works with --read-only too. Anyone who
+    /// can reach the server can then read, add and remove them. Off for --diff, stdin and
+    /// --static
+    #[arg(long, overrides_with = "no_annotate", help_heading = "Server")]
     annotate: bool,
+
+    /// Turn annotations off, for a browser on this machine too
+    #[arg(long, overrides_with = "annotate", help_heading = "Server")]
+    no_annotate: bool,
 
     /// Serve hidden files and folders (.github/, .context/) below the served
     /// folder. Secrets (.env*, .git, keys) are refused regardless
@@ -406,7 +411,11 @@ async fn main() -> anyhow::Result<()> {
         reading_mode: cli.reading_mode,
         raw_mode: cli.raw,
         read_only: cli.read_only,
-        annotate: cli.annotate,
+        annotate: match (cli.annotate, cli.no_annotate) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        },
         no_header: cli.no_header,
         no_theme_swap: cli.no_theme_swap,
         no_toggle: cli.no_toggle,
@@ -567,12 +576,29 @@ async fn main() -> anyhow::Result<()> {
         allow_hidden: cli.allow_hidden,
         allowed_hosts: cli.allow_hosts.clone(),
         remote_edits: merged.remote_edits,
-        annotations: merged
-            .annotate
-            .then(birta::annotations::Store::open_default)
-            .transpose()?,
+        annotations: annotations(merged.annotate)?,
     };
     birta::server::run(file, opts).await
+}
+
+/// The annotation store `mode` serves, if any. Only an explicit `--annotate` fails without one.
+fn annotations(
+    mode: birta::options::Annotate,
+) -> anyhow::Result<Option<birta::server::Annotations>> {
+    use birta::options::Annotate;
+    let everywhere = match mode {
+        Annotate::Off => return Ok(None),
+        Annotate::Local => false,
+        Annotate::Everywhere => true,
+    };
+    match birta::annotations::Store::open_default() {
+        Ok(store) => Ok(Some(birta::server::Annotations { store, everywhere })),
+        Err(e) if everywhere => Err(e.into()),
+        Err(e) => {
+            eprintln!("birta: annotations are off: {e}");
+            Ok(None)
+        }
+    }
 }
 
 struct StaticOptions<'a> {

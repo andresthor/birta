@@ -61,7 +61,7 @@ The swap makes a new file, so hard links to the old one keep the old text, and e
 
 birta takes edits of the markdown files it serves over HTTP ([usage.md](usage.md#editing-over-http)). A save goes through the same guarded write as a checkbox toggle: it names the revision it was made against, is refused with the text now on disk if that changed, and swaps in by one rename. It is also refused when the file isn't UTF-8 or mixes line endings, when the text mixes them, and when an empty text would replace a non-empty file without `"allow_empty": true`.
 
-Edits are off under `--read-only`, for `--diff`, stdin and `--static`. Otherwise birta takes them only from a client on its own machine, which it decides by three checks on each request:
+Edits are off under `--read-only`, for `--diff`, stdin and `--static`. Otherwise birta takes them only from a client on its own machine, which it decides by three checks on each request (the same checks decide who may [annotate](#annotations) by default):
 
 - the connection comes from a loopback address;
 - the `Host` header names loopback: `localhost`, a `*.localhost` name, `127.0.0.1` or `[::1]`;
@@ -87,9 +87,11 @@ Checkboxes then show but can't be clicked, and birta refuses toggles and edits, 
 
 ## Annotations
 
-With `--annotate` (or `annotate = true` in the config), readers can select text and leave a comment or a request to delete it. See [annotations.md](annotations.md). It works with `--read-only`, as annotations never change a served file. It is off for `--diff`, stdin and `--static`.
+Readers can select text and leave a comment or a request to delete it. See [annotations.md](annotations.md). It works with `--read-only`, as annotations never change a served file. It is off for `--diff`, stdin and `--static`, and `--no-annotate` (or `annotate = false` in the config) turns it off everywhere.
 
-Anyone who can reach the server can then:
+By default birta takes annotations only from a client on its own machine, by the same three checks as [edits](#edits). Every annotation route, reads included, refuses any other request, and a page served to it shows no annotation controls. So by default only processes on this machine, and pages that pass the [Host](#host-names) and `Origin` checks, can read or change annotations; a proxy or the tailnet can't. The forwarders that edits warn about can't be told from a local client here either.
+
+With `--annotate` (or `annotate = true` in the config), birta takes annotations from every client that passes the host check, as through Tailscale Serve. Anyone who can reach the server can then:
 
 - read every annotation on the markdown files birta serves, and add or remove them;
 - read annotations left in earlier sessions, orphaned ones included, whose quotes may hold text since removed from the file. Clear them with `birta --annotations FILE --clear` before serving a file to others;

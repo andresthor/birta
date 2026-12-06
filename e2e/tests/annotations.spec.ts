@@ -45,9 +45,10 @@ test.beforeAll(async () => {
     `<svg xmlns="http://www.w3.org/2000/svg"><script>${post("notes.md")}</script></svg>\n`
   );
 
+  // No --annotate: a browser on this machine annotates by default
   proc = spawn(
     "cargo",
-    ["run", "--", "--no-open", "--annotate", "--light", "--port", String(PORT), file],
+    ["run", "--", "--no-open", "--light", "--port", String(PORT), file],
     { cwd, stdio: "pipe", env }
   );
   for (let i = 0; i < 240; i++) {
