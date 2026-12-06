@@ -4,7 +4,8 @@ use predicates::prelude::*;
 /// `birta` with HOME at `home`, so the developer's own config and themes stay out
 fn birta(home: &std::path::Path) -> Command {
     let mut cmd = Command::cargo_bin("birta").unwrap();
-    cmd.env("HOME", home);
+    cmd.env("HOME", home)
+        .env("XDG_STATE_HOME", home.join(".local/state"));
     cmd
 }
 

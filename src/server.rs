@@ -70,9 +70,17 @@ pub struct ServerOptions {
     /// Host names to answer to besides addresses, `localhost` and `*.ts.net`,
     /// each as [`parse_allowed_host`] returns it.
     pub allowed_hosts: Vec<String>,
-    /// Where readers' annotations go; `None` turns annotating off. Only a markdown file
-    /// served from disk takes them: a diff or stdin ignores this.
-    pub annotations: Option<crate::annotations::Store>,
+    /// Where readers' annotations go, and from whom; `None` turns annotating off. Only a
+    /// markdown file served from disk takes them: a diff or stdin ignores this.
+    pub annotations: Option<Annotations>,
+}
+
+/// The annotation store a server serves, and who may use it.
+pub struct Annotations {
+    pub store: crate::annotations::Store,
+    /// Take annotations from any client that passes the Host and Origin checks, not only
+    /// from loopback without a proxy in between.
+    pub remote: bool,
 }
 
 /// One side of a diff. Pipes and devices (`<(git show ...)`, `/dev/null`) are
@@ -302,6 +310,8 @@ pub(crate) struct AppState {
     pub(crate) watched_text: std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
     /// Where annotations go; `None` when annotating is off.
     pub(crate) annotations: Option<crate::annotations::Store>,
+    /// Annotations are taken from clients beyond loopback, as through a proxy.
+    pub(crate) remote_annotations: bool,
     /// Tells every tab that some file's annotations changed.
     pub(crate) annotations_tx: broadcast::Sender<()>,
 }
@@ -397,6 +407,7 @@ pub async fn run_stdin(markdown: &str, opts: ServerOptions) -> anyhow::Result<()
         remote_edits: opts.remote_edits,
         editor_vim: opts.editor_vim,
         annotations: None,
+        remote_annotations: false,
         annotations_tx: broadcast::channel(16).0,
         last_request: AtomicU64::new(now_secs()),
     });
@@ -466,6 +477,21 @@ pub async fn start(
         .unwrap_or_default()
         .as_secs();
 
+    let annotations_tx = broadcast::channel(16).0;
+    let mut annotations = opts.annotations;
+    let mut _annotation_watcher = None;
+    if let Some(a) = &annotations {
+        match watcher::watch_annotations(&a.store, annotations_tx.clone()) {
+            Ok(watcher) => _annotation_watcher = Some(watcher),
+            Err(e) if a.remote => return Err(e),
+            // Only the default is on without being asked for, so only it gives way
+            Err(e) => {
+                eprintln!("birta: annotations are off: {e:#}");
+                annotations = None;
+            }
+        }
+    }
+
     let state = Arc::new(AppState {
         base_dir,
         source_file: Some(canonical_file),
@@ -499,8 +525,9 @@ pub async fn start(
         last_request: AtomicU64::new(now_secs),
         remote_edits: opts.remote_edits,
         editor_vim: opts.editor_vim,
-        annotations: opts.annotations,
-        annotations_tx: broadcast::channel(16).0,
+        remote_annotations: annotations.as_ref().is_some_and(|a| a.remote),
+        annotations: annotations.map(|a| a.store),
+        annotations_tx,
     });
 
     let state_for_task = Arc::clone(&state);
@@ -520,13 +547,6 @@ pub async fn start(
 
     let state_for_watcher = Arc::clone(&state);
     let _debouncer = watcher::watch_dir(state.base_dir.clone(), tx, state_for_watcher)?;
-    let _annotation_watcher = match &state.annotations {
-        Some(store) => Some(watcher::watch_annotations(
-            store,
-            state.annotations_tx.clone(),
-        )?),
-        None => None,
-    };
 
     let app = router(state.clone());
     axum::serve(
@@ -640,6 +660,7 @@ fn diff_state(
         remote_edits: opts.remote_edits,
         editor_vim: opts.editor_vim,
         annotations: None,
+        remote_annotations: false,
         annotations_tx: broadcast::channel(16).0,
         last_request: AtomicU64::new(now_secs()),
     });
@@ -995,6 +1016,23 @@ fn is_refused(state: &AppState, relative: &str, canonical: &StdPath) -> bool {
     safety::is_refused(canonical, true)
         || safety::is_refused(StdPath::new(relative), allow_hidden)
         || safety::is_refused(inside, allow_hidden)
+        || in_annotation_store(state, canonical)
+}
+
+/// Whether `canonical` lies in an annotation store, which only the annotation routes may
+/// read, with their own check of who asks. The default store counts in every mode, as an
+/// earlier run may have filled it.
+fn in_annotation_store(state: &AppState, canonical: &StdPath) -> bool {
+    let default = crate::annotations::default_dir().ok();
+    let ours = state
+        .annotations
+        .as_ref()
+        .map(|store| store.dir().to_path_buf());
+    [default, ours]
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .any(|dir| canonical.starts_with(dir))
 }
 
 /// One of birta's own pages, whose scripts carry `nonce`.
@@ -1081,8 +1119,14 @@ fn download_url(relpath: &str) -> String {
 
 /// Serve a file from the served folder as a page: markdown rendered, other
 /// text as code. Binary and oversized files redirect to their download.
-async fn view_handler(Path(path): Path<String>, State(state): State<Arc<AppState>>) -> Response {
+async fn view_handler(
+    Path(path): Path<String>,
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+) -> Response {
     state.last_request.store(now_secs(), Ordering::Relaxed);
+    // Asked as the annotation routes will ask, so a viewer they'd refuse gets no controls
+    let annotate = crate::annotate::offered(&state, crate::loopback::local_client(&request));
 
     let canonical = match resolve_safe_path(&state, &path).await {
         Ok(p) => p,
@@ -1118,7 +1162,7 @@ async fn view_handler(Path(path): Path<String>, State(state): State<Arc<AppState
         variant_explicit: state.variant_explicit,
         static_mode: false,
         read_only: state.read_only,
-        annotate: state.annotations.is_some() && !file.text,
+        annotate: annotate && !file.text,
         edit: crate::edit::edits_on(&state) && !file.text,
         editor_vim: state.editor_vim,
         keybindings_json: &state.keybindings_json,
@@ -1709,6 +1753,7 @@ pub(crate) mod tests {
             remote_edits: false,
             editor_vim: false,
             annotations: None,
+            remote_annotations: false,
             annotations_tx: broadcast::channel(16).0,
         })
     }
@@ -2201,6 +2246,7 @@ pub(crate) mod tests {
             remote_edits: false,
             editor_vim: false,
             annotations: None,
+            remote_annotations: false,
             annotations_tx: broadcast::channel(16).0,
         });
         router(state)
@@ -2368,6 +2414,7 @@ pub(crate) mod tests {
             remote_edits: false,
             editor_vim: false,
             annotations: None,
+            remote_annotations: false,
             annotations_tx: broadcast::channel(16).0,
         });
         let app = router(state);

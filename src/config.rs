@@ -306,6 +306,9 @@ name = "github"
     fn parse_annotate() {
         let config: Config = toml::from_str("annotate = true").unwrap();
         assert_eq!(config.annotate, Some(true));
+        let config: Config = toml::from_str("annotate = false").unwrap();
+        assert_eq!(config.annotate, Some(false));
+        assert_eq!(Config::default().annotate, None);
     }
 
     #[test]

@@ -18,7 +18,8 @@ pub struct CliOptions {
     pub reading_mode: bool,
     pub raw_mode: bool,
     pub read_only: bool,
-    pub annotate: bool,
+    /// `Some(true)` for `--annotate`, `Some(false)` for `--no-annotate`.
+    pub annotate: Option<bool>,
     pub no_header: bool,
     pub no_theme_swap: bool,
     pub no_toggle: bool,
@@ -41,8 +42,8 @@ pub struct MergedOptions {
     pub reading_mode: bool,
     pub raw_mode: bool,
     pub read_only: bool,
-    /// Readers may leave annotations, kept in birta's state directory.
-    pub annotate: bool,
+    /// Who may leave annotations, kept in birta's state directory.
+    pub annotate: Annotate,
     /// Edits are taken from beyond loopback; a config key only.
     pub remote_edits: bool,
     /// The editor takes vim keys; a config key only.
@@ -51,6 +52,18 @@ pub struct MergedOptions {
     pub enable_toggle: bool,
     pub show_header: bool,
     pub features: Features,
+}
+
+/// Who may read and leave annotations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Annotate {
+    /// Nobody: `--no-annotate` or `annotate = false`.
+    Off,
+    /// Only a client on birta's own machine, as edits are; the default.
+    #[default]
+    Local,
+    /// Any client that passes the Host and Origin checks: `--annotate` or `annotate = true`.
+    Everywhere,
 }
 
 /// Merge CLI options with config, applying priority rules:
@@ -64,7 +77,9 @@ pub struct MergedOptions {
 /// `--no-front-matter`/`--no-embeds` or `= false` in config turns them off.
 /// `tags` is off unless `--tags` or `tags = true` turns it on.
 ///
-/// `no_open`, `reading_mode`, `read_only` and `annotate` use OR logic: either source being true
+/// `annotate` comes from `--annotate`/`--no-annotate`, else from config, else [`Annotate::Local`].
+///
+/// `no_open`, `reading_mode` and `read_only` use OR logic: either source being true
 /// enables the behavior.
 ///
 /// Variant preference: CLI `--light`/`--dark` flags take priority over
@@ -94,7 +109,11 @@ pub fn merge(cli: CliOptions, config: &Config) -> MergedOptions {
     let reading_mode = cli.reading_mode || config.reading_mode.unwrap_or(false);
     let raw_mode = cli.raw_mode || config.raw_mode.unwrap_or(false);
     let read_only = cli.read_only || config.read_only.unwrap_or(false);
-    let annotate = cli.annotate || config.annotate.unwrap_or(false);
+    let annotate = match cli.annotate.or(config.annotate) {
+        Some(true) => Annotate::Everywhere,
+        Some(false) => Annotate::Off,
+        None => Annotate::Local,
+    };
 
     // CLI --light/--dark override config variant preference
     let (light, dark) = if cli.light || cli.dark {
@@ -206,18 +225,40 @@ mod tests {
     }
 
     #[test]
-    fn merge_annotate_from_cli_or_config() {
-        let cli = CliOptions {
-            annotate: true,
-            ..Default::default()
-        };
-        assert!(merge(cli, &default_config()).annotate);
-        let config = Config {
-            annotate: Some(true),
-            ..Default::default()
-        };
-        assert!(merge(CliOptions::default(), &config).annotate);
-        assert!(!merge(CliOptions::default(), &default_config()).annotate);
+    fn merge_annotate_defaults_to_local() {
+        assert_eq!(
+            merge(CliOptions::default(), &default_config()).annotate,
+            Annotate::Local
+        );
+    }
+
+    #[test]
+    fn merge_annotate_from_config() {
+        for (key, mode) in [(true, Annotate::Everywhere), (false, Annotate::Off)] {
+            let config = Config {
+                annotate: Some(key),
+                ..default_config()
+            };
+            assert_eq!(merge(CliOptions::default(), &config).annotate, mode);
+        }
+    }
+
+    #[test]
+    fn merge_annotate_cli_beats_config_both_ways() {
+        for (flag, key, mode) in [
+            (true, false, Annotate::Everywhere),
+            (false, true, Annotate::Off),
+        ] {
+            let cli = CliOptions {
+                annotate: Some(flag),
+                ..Default::default()
+            };
+            let config = Config {
+                annotate: Some(key),
+                ..default_config()
+            };
+            assert_eq!(merge(cli, &config).annotate, mode);
+        }
     }
 
     #[test]

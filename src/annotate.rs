@@ -4,20 +4,25 @@
 //! canonical path, and write only to the annotation store. The router puts them behind the
 //! cross-origin and Host checks; writes must also be `application/json`, which a cross-site
 //! form can't send and a cross-site script can't send without a preflight birta never answers.
+//!
+//! Unless birta was started with `--annotate`, they answer only a [local
+//! client](crate::loopback), reads included: a proxy must not open them to the tailnet.
 
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{Path, Request, State};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
 use birta_core::locate::Selection;
 
-use crate::annotations::{self, Error, Kind, Request, Store};
+use crate::annotations::{self, Error, Kind, Store};
+use crate::loopback::local_client;
 use crate::render::{self, Style};
 use crate::server::{AppState, resolve_safe_path};
 
@@ -55,8 +60,12 @@ struct Removal {
 }
 
 /// The annotations on a file, re-anchored in it as it is now.
-pub(crate) async fn list(Path(path): Path<String>, State(state): State<Arc<AppState>>) -> Response {
-    let (store, file) = match target(&state, &path).await {
+pub(crate) async fn list(
+    Path(path): Path<String>,
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let (store, file) = match target(&state, &path, local_client(&request)).await {
         Ok(target) => target,
         Err(refused) => return refused.into_response(),
     };
@@ -67,14 +76,13 @@ pub(crate) async fn list(Path(path): Path<String>, State(state): State<Arc<AppSt
 pub(crate) async fn add(
     Path(path): Path<String>,
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Body,
+    request: Request,
 ) -> Response {
-    let (store, file) = match target(&state, &path).await {
+    let (store, file) = match target(&state, &path, local_client(&request)).await {
         Ok(target) => target,
         Err(refused) => return refused.into_response(),
     };
-    let new: NewAnnotation = match json_body(&headers, body).await {
+    let new: NewAnnotation = match json_body(request).await {
         Ok(new) => new,
         Err(refused) => return refused.into_response(),
     };
@@ -107,7 +115,7 @@ pub(crate) async fn add(
         let prefix = last_chars(&new.prefix, CONTEXT_CHARS);
         let suffix = first_chars(&new.suffix, CONTEXT_CHARS);
         let opts = render::render_options(Style::new(None, features), None);
-        let request = Request {
+        let request = annotations::Request {
             kind: new.kind,
             comment: &new.comment,
             selection: Selection {
@@ -133,14 +141,13 @@ pub(crate) async fn add(
 pub(crate) async fn remove(
     Path(path): Path<String>,
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Body,
+    request: Request,
 ) -> Response {
-    let (store, file) = match target(&state, &path).await {
+    let (store, file) = match target(&state, &path, local_client(&request)).await {
         Ok(target) => target,
         Err(refused) => return refused.into_response(),
     };
-    let removal: Removal = match json_body(&headers, body).await {
+    let removal: Removal = match json_body(request).await {
         Ok(removal) => removal,
         Err(refused) => return refused.into_response(),
     };
@@ -166,18 +173,42 @@ pub(crate) async fn remove(
     response
 }
 
-/// The store and the canonical markdown file `relpath` names, or the refusal to send.
-async fn target(state: &AppState, relpath: &str) -> Result<(Store, PathBuf), Refusal> {
-    let store = match &state.annotations {
-        Some(store) if state.diff.is_none() && state.source_file.is_some() => store.clone(),
-        _ => {
-            return Err(Refusal(
-                StatusCode::FORBIDDEN,
-                "annotations are off: start birta with --annotate",
-            ));
-        }
+/// The store, when this server takes annotations at all, before asking who sends them.
+fn store(state: &AppState) -> Option<&Store> {
+    state
+        .annotations
+        .as_ref()
+        .filter(|_| state.diff.is_none() && state.source_file.is_some())
+}
+
+/// Whether a page served to a client `local` or not should offer annotations.
+pub(crate) fn offered(state: &AppState, local: bool) -> bool {
+    store(state).is_some() && (local || state.remote_annotations)
+}
+
+/// The store and the canonical markdown file `relpath` names, when a client `local` or not
+/// may annotate it, or the refusal to send.
+async fn target(state: &AppState, relpath: &str, local: bool) -> Result<(Store, PathBuf), Refusal> {
+    let Some(store) = store(state).cloned() else {
+        return Err(Refusal::OFF);
     };
-    let not_served = || Refusal(StatusCode::NOT_FOUND, "not a markdown file birta serves");
+    if !state.remote_annotations && !local {
+        // Once only: a client on the tailnet could otherwise flood the log
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "birta: refused an annotation request from beyond loopback; start birta with --annotate to take them"
+            );
+        }
+        return Err(Refusal::REMOTE);
+    }
+    let not_served = || {
+        Refusal(
+            StatusCode::NOT_FOUND,
+            "not_served",
+            "not a markdown file birta serves",
+        )
+    };
     let canonical = resolve_safe_path(state, relpath)
         .await
         .map_err(|_| not_served())?;
@@ -192,11 +223,9 @@ async fn target(state: &AppState, relpath: &str) -> Result<(Store, PathBuf), Ref
 }
 
 /// The body as `T`, once it is checked to be JSON within [`BODY_LIMIT`].
-async fn json_body<T: serde::de::DeserializeOwned>(
-    headers: &HeaderMap,
-    body: Body,
-) -> Result<T, Refusal> {
-    let is_json = headers
+async fn json_body<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Refusal> {
+    let is_json = request
+        .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next())
@@ -204,14 +233,25 @@ async fn json_body<T: serde::de::DeserializeOwned>(
     if !is_json {
         return Err(Refusal(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "not_json",
             "send application/json",
         ));
     }
-    let bytes: Bytes = axum::body::to_bytes(body, BODY_LIMIT)
-        .await
-        .map_err(|_| Refusal(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large"))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| Refusal(StatusCode::BAD_REQUEST, "not a valid annotation request"))
+    let body: Body = request.into_body();
+    let bytes: Bytes = axum::body::to_bytes(body, BODY_LIMIT).await.map_err(|_| {
+        Refusal(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "the request is too large",
+        )
+    })?;
+    serde_json::from_slice(&bytes).map_err(|_| {
+        Refusal(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "not a valid annotation request",
+        )
+    })
 }
 
 /// Runs store work off the runtime: it locks a file and may wait for another process.
@@ -322,12 +362,27 @@ fn error_response(e: Error) -> Response {
     refusal(status, &e.to_string())
 }
 
-/// A request turned away before any store work, with the reason the page shows.
-struct Refusal(StatusCode, &'static str);
+/// A request turned away before any store work: its status, a `code` the page can act on,
+/// and the reason it shows.
+struct Refusal(StatusCode, &'static str, &'static str);
+
+impl Refusal {
+    const OFF: Self = Self(
+        StatusCode::FORBIDDEN,
+        "annotations_off",
+        "annotations are off for this server: --no-annotate, a diff or stdin, or a state directory birta couldn't use (see its log)",
+    );
+    const REMOTE: Self = Self(
+        StatusCode::FORBIDDEN,
+        "remote",
+        "annotations are taken only on loopback; start birta with --annotate to take them from here",
+    );
+}
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
-        refusal(self.0, self.1)
+        let body = json!({ "error": self.2, "code": self.1 });
+        (self.0, axum::Json(body)).into_response()
     }
 }
 

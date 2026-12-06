@@ -32,6 +32,7 @@ fn spawn(home: &Path, args: &[&str]) -> Server {
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn birta");
@@ -148,4 +149,71 @@ async fn get_health(port: u16) -> String {
     let mut response = String::new();
     stream.read_to_string(&mut response).await.unwrap();
     response.rsplit("\r\n\r\n").next().unwrap_or("").to_string()
+}
+
+/// birta on `a.md` with its state directory under a regular file, so the store can't be made.
+fn spawn_without_state_dir(dir: &Path, args: &[&str]) -> Child {
+    let blocker = dir.join("state-is-a-file");
+    std::fs::write(&blocker, "").unwrap();
+    Command::new(env!("CARGO_BIN_EXE_birta"))
+        .args(["--no-open"])
+        .args(args)
+        .arg(dir.join("a.md"))
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_STATE_HOME", &blocker)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn birta")
+}
+
+/// Lines of `child`'s stderr, read on a thread, so a test can wait for one with a limit.
+fn stderr_lines(child: &mut Child) -> std::sync::mpsc::Receiver<String> {
+    let stderr = BufReader::new(child.stderr.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn wait_for_line(lines: &std::sync::mpsc::Receiver<String>, needle: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match lines.recv_timeout(left) {
+            Ok(line) if line.contains(needle) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[test]
+fn a_default_run_serves_without_annotations_when_the_store_cannot_be_made() {
+    let dir = fixture();
+    let mut child = spawn_without_state_dir(dir.path(), &[]);
+    let lines = stderr_lines(&mut child);
+    let warned = wait_for_line(&lines, "annotations are off");
+    let still_running = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(warned);
+    assert!(still_running);
+}
+
+#[test]
+fn annotate_refuses_to_start_when_the_store_cannot_be_made() {
+    let dir = fixture();
+    let mut child = spawn_without_state_dir(dir.path(), &["--annotate"]);
+    let _lines = stderr_lines(&mut child);
+    // Dropped as a Server, so a birta that wrongly keeps serving is killed
+    let mut server = Server { child, port: 0 };
+    assert!(exited_within(&mut server, Duration::from_secs(20)));
+    assert!(!server.child.wait().unwrap().success());
 }

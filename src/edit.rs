@@ -7,25 +7,23 @@
 //! without a preflight birta never answers.
 //!
 //! Edits are off under `--read-only`, for diffs and for stdin. Unless the config sets
-//! `remote_edits = true`, they are taken only from a client on loopback that addressed birta by
-//! a loopback name, with no sign of a proxy in between: birta binds to loopback, so a request
-//! a proxy relays from the tailnet arrives from loopback too, and only its headers tell.
+//! `remote_edits = true`, they are taken only from a [local client](crate::loopback).
 
 use std::io::Read;
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::loopback::local_client;
 use crate::render::{self, TEXT_LIMIT};
-use crate::server::{AppState, host_name, resolve_safe_path};
+use crate::server::{AppState, resolve_safe_path};
 use crate::write::{WriteError, rev_of, write_source};
 
 /// Most bytes in a save's body: a note at [`TEXT_LIMIT`] with room to double in JSON escaping.
@@ -55,17 +53,6 @@ pub(crate) async fn editor_script() -> Response {
     )
         .into_response()
 }
-
-/// Headers a proxy adds to say where a request came from.
-const PROXY_HEADERS: &[&str] = &[
-    "forwarded",
-    "via",
-    "x-real-ip",
-    "x-client-ip",
-    "true-client-ip",
-    "cf-connecting-ip",
-];
-const PROXY_HEADER_PREFIXES: &[&str] = &["x-forwarded-", "tailscale-"];
 
 /// A save, as the page sends it.
 #[derive(Deserialize)]
@@ -189,42 +176,9 @@ async fn target(state: &AppState, relpath: &str, local: bool) -> Result<PathBuf,
     Ok(canonical)
 }
 
-/// Whether the request came from loopback, addressed to a loopback name, without a proxy
-/// saying it relayed it. A proxy on loopback that rewrites Host and adds none of
-/// [`PROXY_HEADERS`] can't be told from a local client.
-fn local_client(request: &Request) -> bool {
-    let peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip());
-    if !peer.is_some_and(is_loopback) {
-        return false;
-    }
-    let headers = request.headers();
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .and_then(host_name);
-    let loopback_host = host.is_some_and(|name| {
-        name == "localhost"
-            || name.ends_with(".localhost")
-            || name.parse::<IpAddr>().is_ok_and(is_loopback)
-    });
-    loopback_host && !headers.keys().any(|name| is_proxy_header(name.as_str()))
-}
-
 /// Empty but for a byte order mark, which a save over a file with one puts back anyway.
 fn is_empty(text: &str) -> bool {
     text.strip_prefix('\u{feff}').unwrap_or(text).is_empty()
-}
-
-fn is_loopback(ip: IpAddr) -> bool {
-    ip.to_canonical().is_loopback()
-}
-
-/// `name` is lower case, as the http crate keeps header names.
-fn is_proxy_header(name: &str) -> bool {
-    PROXY_HEADERS.contains(&name) || PROXY_HEADER_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// The bytes of the regular file at `path`, within the limits birta shows a file under.

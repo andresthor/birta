@@ -180,12 +180,17 @@ struct Cli {
     #[arg(long, help_heading = "Server")]
     read_only: bool,
 
-    /// Let readers select text and leave annotations (comment / delete) on markdown
-    /// files. They are kept in birta's state directory, never in the served files, so
-    /// this works with --read-only too. Anyone who can reach the server can add and
-    /// remove them. Off for --diff, stdin and --static
-    #[arg(long, help_heading = "Server")]
+    /// Take annotations from every client, as through a proxy or the tailnet. Without it,
+    /// annotations are on for a browser on this machine only. They are kept in birta's state
+    /// directory, never in the served files, so this works with --read-only too. Anyone who
+    /// can reach the server can then read, add and remove them. Off for --diff, stdin and
+    /// --static
+    #[arg(long, overrides_with = "no_annotate", help_heading = "Server")]
     annotate: bool,
+
+    /// Turn annotations off, for a browser on this machine too
+    #[arg(long, overrides_with = "annotate", help_heading = "Server")]
+    no_annotate: bool,
 
     /// Serve hidden files and folders (.github/, .context/) below the served
     /// folder. Secrets (.env*, .git, keys) are refused regardless
@@ -307,6 +312,7 @@ impl From<DiffLayout> for birta_core::diff::Layout {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let annotate = cli.annotate_flag();
 
     // Before anything else, so a listing writes nothing outside the state directory
     if let Some(annotated) = &cli.annotations {
@@ -406,7 +412,7 @@ async fn main() -> anyhow::Result<()> {
         reading_mode: cli.reading_mode,
         raw_mode: cli.raw,
         read_only: cli.read_only,
-        annotate: cli.annotate,
+        annotate,
         no_header: cli.no_header,
         no_theme_swap: cli.no_theme_swap,
         no_toggle: cli.no_toggle,
@@ -570,12 +576,40 @@ async fn main() -> anyhow::Result<()> {
         allowed_hosts: cli.allow_hosts.clone(),
         remote_edits: merged.remote_edits,
         editor_vim: merged.editor_vim,
-        annotations: merged
-            .annotate
-            .then(birta::annotations::Store::open_default)
-            .transpose()?,
+        annotations: annotations(merged.annotate)?,
     };
     birta::server::run(file, opts).await
+}
+
+/// The annotation store `mode` serves, if any. Only an explicit `--annotate` fails without one.
+fn annotations(
+    mode: birta::options::Annotate,
+) -> anyhow::Result<Option<birta::server::Annotations>> {
+    use birta::options::Annotate;
+    let remote = match mode {
+        Annotate::Off => return Ok(None),
+        Annotate::Local => false,
+        Annotate::Everywhere => true,
+    };
+    match birta::annotations::Store::open_default() {
+        Ok(store) => Ok(Some(birta::server::Annotations { store, remote })),
+        Err(e) if remote => Err(e.into()),
+        Err(e) => {
+            eprintln!("birta: annotations are off: {e}");
+            Ok(None)
+        }
+    }
+}
+
+impl Cli {
+    /// `--annotate` or `--no-annotate`, whichever came last; clap keeps only that one set.
+    fn annotate_flag(&self) -> Option<bool> {
+        match (self.annotate, self.no_annotate) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        }
+    }
 }
 
 struct StaticOptions<'a> {
@@ -646,4 +680,22 @@ fn run_static(file: &std::path::Path, opts: StaticOptions<'_>) -> anyhow::Result
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn annotate_flag(args: &[&str]) -> Option<bool> {
+        Cli::parse_from(["birta"].iter().chain(args).chain(&["notes.md"])).annotate_flag()
+    }
+
+    #[test]
+    fn the_last_annotate_flag_wins() {
+        assert_eq!(annotate_flag(&[]), None);
+        assert_eq!(annotate_flag(&["--annotate"]), Some(true));
+        assert_eq!(annotate_flag(&["--no-annotate"]), Some(false));
+        assert_eq!(annotate_flag(&["--annotate", "--no-annotate"]), Some(false));
+        assert_eq!(annotate_flag(&["--no-annotate", "--annotate"]), Some(true));
+    }
 }
