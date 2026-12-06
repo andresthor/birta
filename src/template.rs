@@ -37,6 +37,8 @@ pub struct PageOptions<'a> {
     pub annotate: bool,
     /// The server may take edits of this file; it still refuses clients beyond loopback.
     pub edit: bool,
+    /// The editor takes vim keys, where the page has a fine pointer.
+    pub editor_vim: bool,
     pub keybindings_json: &'a str,
     pub current_path: Option<&'a str>,
     /// The revision of the file shown, which the page names when it toggles a checkbox.
@@ -217,6 +219,16 @@ pub fn render_page(opts: &PageOptions<'_>) -> String {
             ("READ_ONLY", if opts.read_only { "true" } else { "false" }),
             ("ANNOTATE", if opts.annotate { "true" } else { "false" }),
             ("EDIT", if opts.edit { "true" } else { "false" }),
+            ("EDITOR_VIM", if opts.editor_vim { "true" } else { "false" }),
+            // Pages that take no edits don't name the editor's script at all
+            (
+                "EDITOR_SRC_JSON",
+                &script_json(if opts.edit {
+                    crate::edit::editor_path()
+                } else {
+                    ""
+                }),
+            ),
             (
                 "KEYBINDINGS_JSON",
                 &opts.keybindings_json.replace('<', "\\u003c"),
@@ -335,6 +347,7 @@ mod tests {
             read_only: false,
             annotate: false,
             edit: false,
+            editor_vim: false,
             keybindings_json: "{}",
             current_path: None,
             rev: "",
@@ -407,6 +420,7 @@ mod tests {
             read_only: false,
             annotate: false,
             edit: false,
+            editor_vim: false,
             keybindings_json: "{}",
             current_path: None,
             rev: "",
@@ -544,6 +558,7 @@ mod tests {
             read_only: false,
             annotate: false,
             edit: false,
+            editor_vim: false,
             keybindings_json: "{}",
             current_path: None,
             rev: "",
@@ -670,6 +685,7 @@ mod tests {
             read_only: false,
             annotate: false,
             edit: false,
+            editor_vim: false,
             keybindings_json: "{}",
             current_path: None,
             rev: "",
@@ -772,6 +788,7 @@ mod tests {
             read_only: false,
             annotate: false,
             edit: false,
+            editor_vim: false,
             keybindings_json: "{}",
             current_path: None,
             rev: "",

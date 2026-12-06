@@ -1,4 +1,4 @@
-//! The editor's routes: `GET` and `PUT /api/source/{path}`.
+//! The editor's routes: `GET` and `PUT /api/source/{path}`, and the editor's script.
 //!
 //! They read and replace only markdown files birta serves from disk, through
 //! [`write_source`], so a save made against a revision no longer on disk is refused with what
@@ -11,8 +11,8 @@
 
 use std::io::Read;
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Request, State};
@@ -28,6 +28,31 @@ use crate::write::{WriteError, rev_of, write_source};
 
 /// Most bytes in a save's body: a note at [`TEXT_LIMIT`] with room to double in JSON escaping.
 pub(crate) const BODY_LIMIT: usize = 2 * TEXT_LIMIT as usize + 64 * 1024;
+
+/// The editor, built by `editor/build.mjs` from pinned CodeMirror packages.
+const EDITOR_JS: &[u8] = include_bytes!("../assets/editor.js");
+
+/// Where the editor's script is served; named by its hash, so a browser may keep it for good.
+pub(crate) fn editor_path() -> &'static str {
+    static PATH: LazyLock<String> = LazyLock::new(|| {
+        let hash = blake3::hash(EDITOR_JS).to_hex();
+        format!("/assets/editor-{}.js", &hash[..16])
+    });
+    &PATH
+}
+
+/// The editor's script; a page runs it only through a `<script>` carrying its nonce.
+pub(crate) async fn editor_script() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        EDITOR_JS,
+    )
+        .into_response()
+}
 
 /// A save, as the page sends it.
 #[derive(Deserialize)]

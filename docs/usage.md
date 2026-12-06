@@ -25,7 +25,13 @@ birta --reading-mode --no-header README.md
 
 ## Editing in the browser
 
-The pencil button in raw view, or `e` in either view, opens the markdown file in an editor, as GitHub's "Edit file" does. Ctrl+S (⌘S on a Mac) saves and keeps editing; **Save** saves and closes. Esc or **Cancel changes** closes, and asks first when there are unsaved changes, as does leaving the page.
+The pencil button in raw view, or `e` in either view, opens the markdown file in an editor, as GitHub's "Edit file" does: CodeMirror, with line numbers, wrapped lines and markdown highlighting in the theme's colours. Ctrl+S (⌘S on a Mac) saves and keeps editing; **Save** saves and closes. Esc or **Cancel changes** closes, and asks first when there are unsaved changes, as does leaving the page. The editor types only what you type: Enter adds a bare line break, with no indentation, list markers or closing brackets of its own.
+
+### Vim keys
+
+Set `editor_vim = true` in the config for vim keys in the editor; it has no flag. Esc in the text is then vim's own and never closes the editor. `:w` saves, `:wq` and `:x` save and close, and `:q` closes; `:q` and `:q!` both ask first when there are unsaved changes. Ctrl+S, **Save** and **Close** work as without vim. As in vim, `o` and `O` start the new line with the current line's indentation. A status line under the text shows the mode.
+
+Vim stays off on a touch screen (a coarse pointer), whose keyboard has no Esc.
 
 A save names the version of the file it started from. If the file changed on disk in the meantime, birta saves nothing and shows a bar: **Reload** takes the file as it is now and drops your changes, **Overwrite** saves your text over it, and **Copy mine** puts your text on the clipboard. While you have unsaved changes the page doesn't follow live updates or an editor's scroll; with none, the editor follows the file on disk.
 

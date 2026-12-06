@@ -46,6 +46,8 @@ pub struct MergedOptions {
     pub annotate: Annotate,
     /// Edits are taken from beyond loopback; a config key only.
     pub remote_edits: bool,
+    /// The editor takes vim keys; a config key only.
+    pub editor_vim: bool,
     pub enable_swap: bool,
     pub enable_toggle: bool,
     pub show_header: bool,
@@ -145,6 +147,7 @@ pub fn merge(cli: CliOptions, config: &Config) -> MergedOptions {
         read_only,
         annotate,
         remote_edits: config.remote_edits.unwrap_or(false),
+        editor_vim: config.editor_vim.unwrap_or(false),
         enable_swap,
         enable_toggle,
         show_header,

@@ -36,3 +36,20 @@ jobs:
             echo "::error::THIRD-PARTY-LICENSES is stale; run: cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES"
             exit 1
           }
+
+  editor-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check assets/editor.js and about.hbs match editor/
+        working-directory: editor
+        run: |
+          npm ci
+          npm run build
+          git diff --exit-code ../assets/editor.js ../about.hbs || {
+            echo "::error::the editor bundle is stale; run: cd editor && npm ci && npm run build"
+            exit 1
+          }

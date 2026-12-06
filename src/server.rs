@@ -63,6 +63,8 @@ pub struct ServerOptions {
     /// Take edits from any client that passes the Host and Origin checks, not only from
     /// loopback without a proxy in between.
     pub remote_edits: bool,
+    /// The editor takes vim keys on pages with a fine pointer.
+    pub editor_vim: bool,
     /// Serve hidden paths below the served folder; secrets stay refused.
     pub allow_hidden: bool,
     /// Host names to answer to besides addresses, `localhost` and `*.ts.net`,
@@ -297,6 +299,8 @@ pub(crate) struct AppState {
     pub(crate) read_only: bool,
     /// Edits are taken from clients beyond loopback, as through a proxy.
     pub(crate) remote_edits: bool,
+    /// The editor takes vim keys, where the page has a fine pointer.
+    pub(crate) editor_vim: bool,
     /// Serve hidden paths below the served folder; secrets stay refused.
     pub(crate) allow_hidden: bool,
     /// Host names to answer to besides addresses, `localhost` and `*.ts.net`.
@@ -401,6 +405,7 @@ pub async fn run_stdin(markdown: &str, opts: ServerOptions) -> anyhow::Result<()
         allowed_hosts: opts.allowed_hosts.clone(),
         watched_text: Default::default(),
         remote_edits: opts.remote_edits,
+        editor_vim: opts.editor_vim,
         annotations: None,
         remote_annotations: false,
         annotations_tx: broadcast::channel(16).0,
@@ -519,6 +524,7 @@ pub async fn start(
         watched_text: Default::default(),
         last_request: AtomicU64::new(now_secs),
         remote_edits: opts.remote_edits,
+        editor_vim: opts.editor_vim,
         remote_annotations: annotations.as_ref().is_some_and(|a| a.remote),
         annotations: annotations.map(|a| a.store),
         annotations_tx,
@@ -652,6 +658,7 @@ fn diff_state(
         allowed_hosts: opts.allowed_hosts.clone(),
         watched_text: Default::default(),
         remote_edits: opts.remote_edits,
+        editor_vim: opts.editor_vim,
         annotations: None,
         remote_annotations: false,
         annotations_tx: broadcast::channel(16).0,
@@ -769,7 +776,8 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route("/", get(index_handler))
         .route("/health", get(|| async { "ok" }))
         .route("/favicon.png", get(favicon_handler))
-        .route("/favicon.ico", get(favicon_handler));
+        .route("/favicon.ico", get(favicon_handler))
+        .route(crate::edit::editor_path(), get(crate::edit::editor_script));
     // A diff page links to no files, and a /dev/null side must not expose /dev
     if state.diff.is_none() {
         router = router
@@ -962,6 +970,7 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
         read_only: state.read_only,
         annotate: false,
         edit: false,
+        editor_vim: false,
         keybindings_json: &state.keybindings_json,
         current_path: None,
         rev: "",
@@ -1155,6 +1164,7 @@ async fn view_handler(
         read_only: state.read_only,
         annotate: annotate && !file.text,
         edit: crate::edit::edits_on(&state) && !file.text,
+        editor_vim: state.editor_vim,
         keybindings_json: &state.keybindings_json,
         current_path: Some(&path),
         rev: &file.rev,
@@ -1741,6 +1751,7 @@ pub(crate) mod tests {
             allowed_hosts: Vec::new(),
             watched_text: Default::default(),
             remote_edits: false,
+            editor_vim: false,
             annotations: None,
             remote_annotations: false,
             annotations_tx: broadcast::channel(16).0,
@@ -2233,6 +2244,7 @@ pub(crate) mod tests {
             allowed_hosts: Vec::new(),
             watched_text: Default::default(),
             remote_edits: false,
+            editor_vim: false,
             annotations: None,
             remote_annotations: false,
             annotations_tx: broadcast::channel(16).0,
@@ -2400,6 +2412,7 @@ pub(crate) mod tests {
             allowed_hosts: Vec::new(),
             watched_text: Default::default(),
             remote_edits: false,
+            editor_vim: false,
             annotations: None,
             remote_annotations: false,
             annotations_tx: broadcast::channel(16).0,
@@ -2532,6 +2545,7 @@ pub(crate) mod tests {
             allow_hidden: false,
             allowed_hosts: Vec::new(),
             remote_edits: false,
+            editor_vim: false,
             annotations: None,
         }
     }
@@ -3168,6 +3182,26 @@ pub(crate) mod tests {
         let tagged = page.matches(&format!("<script nonce=\"{nonce}\"")).count();
         assert_eq!(page.matches("<script").count(), tagged);
         assert!(page.contains("&lt;script>alert(1)&lt;/script>"));
+    }
+
+    #[tokio::test]
+    async fn the_editor_script_is_served_for_good() {
+        let path = crate::edit::editor_path();
+        let response = get(test_router(), path).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(headers["content-type"], "text/javascript; charset=utf-8");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert!(
+            headers["cache-control"]
+                .to_str()
+                .unwrap()
+                .contains("immutable")
+        );
+        assert!(body_text(response).await.contains("birtaEditor"));
+
+        let page = body_text(get(test_router(), "/").await).await;
+        assert!(!page.contains("/assets/editor-"), "stdin takes no edits");
     }
 
     #[tokio::test]
