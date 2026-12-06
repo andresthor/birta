@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0](https://github.com/hugvit/birta/compare/v0.23.0...v0.24.0) - 2026-12-06
+
+### Added
+
+- [**breaking**] turn annotations on by default for local use
+- *(edit)* replace the textarea with CodeMirror, with optional vim keys
+
+### Fixed
+
+- never serve the annotation store through the file routes
+- *(edit)* keep Shift-Enter and Mod-Enter to a bare newline, and check the bundle in CI
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into feat-annotate-default
+- keep spawned birta processes out of the real state directory
+- cover the annotate flags and the store fallback
+- *(edit)* note that vim's o and O keep the line's indentation
+- *(editor)* vendor a CodeMirror 6 and vim bundle
+
 ## [0.23.0](https://github.com/hugvit/birta/compare/v0.22.0...v0.23.0) - 2026-12-06
 
 ### Added
