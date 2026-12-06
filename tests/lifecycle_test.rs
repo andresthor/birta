@@ -32,6 +32,7 @@ fn spawn(home: &Path, args: &[&str]) -> Server {
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn birta");
