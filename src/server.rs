@@ -291,6 +291,7 @@ pub(crate) struct AppState {
     pub(crate) read_only: bool,
     /// Edits are taken from clients beyond loopback, as through a proxy.
     pub(crate) remote_edits: bool,
+    /// The editor takes vim keys, where the page has a fine pointer.
     pub(crate) editor_vim: bool,
     /// Serve hidden paths below the served folder; secrets stay refused.
     pub(crate) allow_hidden: bool,

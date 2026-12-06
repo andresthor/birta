@@ -192,9 +192,10 @@ test("Enter adds a bare line break, never indentation or list markers", async ({
   await text.press("ControlOrMeta+End");
   await text.press("ArrowUp");
   await text.press("End");
-  await text.press("Enter");
+  await text.press("Shift+Enter");
+  await text.press("ControlOrMeta+Enter");
   await text.press("ControlOrMeta+s");
-  await expect.poll(disk).toBe("- item\n\n    code\n\n");
+  await expect.poll(disk).toBe("- item\n\n    code\n\n\n");
 });
 
 test("the theme's dark variant reaches the open editor", async ({ page }) => {

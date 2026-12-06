@@ -1815,8 +1815,8 @@
             script.src = EDITOR_SRC;
             // The script hands its API to its own element, which nothing on the page can stand in for
             script.onload = function() {
-              var api = script.birtaEditor;
-              if (api && typeof api.create === 'function') resolve(api);
+              var mod = script.birtaEditor;
+              if (mod && typeof mod.create === 'function') resolve(mod);
               else reject(new Error('no editor'));
             };
             script.onerror = function() { script.remove(); reject(new Error('no editor')); };

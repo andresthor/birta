@@ -109,8 +109,13 @@ function create(opts) {
       language,
       syntaxHighlighting(highlight),
       theme.of(EditorView.darkTheme.of(dark)),
-      // A plain newline: indentation the reader didn't type would land in the file
-      keymap.of([{ key: "Enter", run: insertNewline }, ...historyKeymap, ...defaultKeymap]),
+      // A plain newline, Shift and Mod too: indentation the reader didn't type would land in the file
+      keymap.of([
+        { key: "Enter", run: insertNewline, shift: insertNewline },
+        { key: "Mod-Enter", run: insertNewline },
+        ...historyKeymap,
+        ...defaultKeymap,
+      ]),
       EditorView.contentAttributes.of({
         "aria-label": opts.label,
         spellcheck: "false",

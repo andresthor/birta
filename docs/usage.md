@@ -29,7 +29,7 @@ The pencil button in raw view, or `e` in either view, opens the markdown file in
 
 ### Vim keys
 
-Set `editor_vim = true` in the config for vim keys in the editor; it has no flag. Esc is then vim's own and never closes the editor. `:w` saves, `:wq` and `:x` save and close, and `:q` closes; `:q` and `:q!` both ask first when there are unsaved changes. Ctrl+S, **Save** and **Close** work as without vim. As in vim, `o` and `O` start the new line with the current line's indentation. A status line under the text shows the mode.
+Set `editor_vim = true` in the config for vim keys in the editor; it has no flag. Esc in the text is then vim's own and never closes the editor. `:w` saves, `:wq` and `:x` save and close, and `:q` closes; `:q` and `:q!` both ask first when there are unsaved changes. Ctrl+S, **Save** and **Close** work as without vim. As in vim, `o` and `O` start the new line with the current line's indentation. A status line under the text shows the mode.
 
 Vim stays off on a touch screen (a coarse pointer), whose keyboard has no Esc.
 
