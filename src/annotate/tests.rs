@@ -779,3 +779,37 @@ async fn a_remote_viewer_gets_controls_only_with_annotate() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_store_is_never_served_as_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    std::fs::write(base.join("notes.md"), NOTE).unwrap();
+    // A store inside the served folder, as under `--allow-hidden` with the home folder served
+    let store_dir = base.join("state");
+    std::fs::create_dir(&store_dir).unwrap();
+    std::fs::write(store_dir.join("abc.json"), "{\"comment\":\"secret\"}").unwrap();
+    std::fs::write(store_dir.join("abc.md"), "# secret\n").unwrap();
+    let state = Arc::new(AppState {
+        annotations: Some(Store::new(&store_dir)),
+        allow_hidden: true,
+        ..Arc::into_inner(state_for(base.clone(), Some(base.join("notes.md")), false)).unwrap()
+    });
+    for uri in [
+        "/local/state/abc.json",
+        "/view/state/abc.json",
+        "/view/state/abc.md",
+    ] {
+        let request = axum::http::Request::builder()
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:4000")
+            .extension(loopback())
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            send(&state, request).await.status(),
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+}

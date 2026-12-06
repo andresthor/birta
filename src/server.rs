@@ -78,7 +78,7 @@ pub struct Annotations {
     pub store: crate::annotations::Store,
     /// Take annotations from any client that passes the Host and Origin checks, not only
     /// from loopback without a proxy in between.
-    pub everywhere: bool,
+    pub remote: bool,
 }
 
 /// One side of a diff. Pipes and devices (`<(git show ...)`, `/dev/null`) are
@@ -478,7 +478,7 @@ pub async fn start(
     if let Some(a) = &annotations {
         match watcher::watch_annotations(&a.store, annotations_tx.clone()) {
             Ok(watcher) => _annotation_watcher = Some(watcher),
-            Err(e) if a.everywhere => return Err(e),
+            Err(e) if a.remote => return Err(e),
             // Only the default is on without being asked for, so only it gives way
             Err(e) => {
                 eprintln!("birta: annotations are off: {e:#}");
@@ -519,7 +519,7 @@ pub async fn start(
         watched_text: Default::default(),
         last_request: AtomicU64::new(now_secs),
         remote_edits: opts.remote_edits,
-        remote_annotations: annotations.as_ref().is_some_and(|a| a.everywhere),
+        remote_annotations: annotations.as_ref().is_some_and(|a| a.remote),
         annotations: annotations.map(|a| a.store),
         annotations_tx,
     });
@@ -1007,6 +1007,23 @@ fn is_refused(state: &AppState, relative: &str, canonical: &StdPath) -> bool {
     safety::is_refused(canonical, true)
         || safety::is_refused(StdPath::new(relative), allow_hidden)
         || safety::is_refused(inside, allow_hidden)
+        || in_annotation_store(state, canonical)
+}
+
+/// Whether `canonical` lies in an annotation store, which only the annotation routes may
+/// read, with their own check of who asks. The default store counts in every mode, as an
+/// earlier run may have filled it.
+fn in_annotation_store(state: &AppState, canonical: &StdPath) -> bool {
+    let default = crate::annotations::default_dir().ok();
+    let ours = state
+        .annotations
+        .as_ref()
+        .map(|store| store.dir().to_path_buf());
+    [default, ours]
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .any(|dir| canonical.starts_with(dir))
 }
 
 /// One of birta's own pages, whose scripts carry `nonce`.
