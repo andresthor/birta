@@ -14,3 +14,5 @@ Release archives ship `THIRD-PARTY-LICENSES` for the crates compiled into birta.
 ```sh
 cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES
 ```
+
+Release archives also cover the npm packages bundled into the editor (`assets/editor.js`). `editor/build.mjs` writes their licences into `about.hbs`, so rebuild the editor (see `editor/README.md`) before regenerating the file.

@@ -1,0 +1,21 @@
+{
+  "name": "birta-editor",
+  "private": true,
+  "description": "Builds assets/editor.js, the CodeMirror 6 editor birta serves in edit mode",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@codemirror/commands": "6.11.1",
+    "@codemirror/lang-markdown": "6.5.2",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/search": "6.7.2",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.43.15",
+    "@lezer/highlight": "1.2.5",
+    "@replit/codemirror-vim": "6.4.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}
