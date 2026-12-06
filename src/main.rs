@@ -473,6 +473,7 @@ async fn main() -> anyhow::Result<()> {
             allow_hidden: cli.allow_hidden,
             allowed_hosts: cli.allow_hosts.clone(),
             remote_edits: merged.remote_edits,
+            editor_vim: merged.editor_vim,
             annotations: None,
         };
         let Some(spec) = diff_spec else {
@@ -504,6 +505,7 @@ async fn main() -> anyhow::Result<()> {
             allow_hidden: cli.allow_hidden,
             allowed_hosts: cli.allow_hosts.clone(),
             remote_edits: merged.remote_edits,
+            editor_vim: merged.editor_vim,
             annotations: None,
         };
         return birta::server::run_stdin(&markdown, opts).await;
@@ -567,6 +569,7 @@ async fn main() -> anyhow::Result<()> {
         allow_hidden: cli.allow_hidden,
         allowed_hosts: cli.allow_hosts.clone(),
         remote_edits: merged.remote_edits,
+        editor_vim: merged.editor_vim,
         annotations: merged
             .annotate
             .then(birta::annotations::Store::open_default)

@@ -44,6 +44,7 @@ fn fixture(read_only: bool, remote_edits: bool) -> Fixture {
     let state = state_for(base.clone(), Some(file), read_only);
     let state = Arc::new(AppState {
         remote_edits,
+        editor_vim: false,
         ..Arc::into_inner(state).unwrap()
     });
     Fixture {
@@ -218,6 +219,7 @@ async fn stdin_and_diff_servers_refuse_edits() {
         diff: Some(source),
         source_file: Some(f.note()),
         remote_edits: true,
+        editor_vim: false,
         ..Arc::into_inner(state_for(f.base.clone(), None, false)).unwrap()
     });
 
@@ -267,6 +269,42 @@ async fn pages_tell_whether_the_server_takes_edits() {
         page(read_only.state.clone(), "notes.md")
             .await
             .contains("var EDIT = false;")
+    );
+}
+
+#[tokio::test]
+async fn only_pages_that_take_edits_name_the_editor_script() {
+    let page = |state: Arc<AppState>, path: &'static str| async move {
+        let request = axum::http::Request::builder()
+            .uri(format!("/view/{path}"))
+            .body(Body::empty())
+            .unwrap();
+        body_text(send(&state, request).await).await
+    };
+    let f = fixture(false, false);
+    std::fs::write(f.base.join("plain.txt"), "text\n").unwrap();
+    let editable = page(f.state.clone(), "notes.md").await;
+    assert!(editable.contains(crate::edit::editor_path()));
+    assert!(editable.contains("var EDITOR_VIM = false;"));
+    assert!(
+        !page(f.state.clone(), "plain.txt")
+            .await
+            .contains("/assets/editor-")
+    );
+    assert!(
+        !page(fixture(true, false).state.clone(), "notes.md")
+            .await
+            .contains("/assets/editor-")
+    );
+    let vim = fixture(false, false);
+    let vim = Arc::new(AppState {
+        editor_vim: true,
+        ..Arc::into_inner(vim.state).unwrap()
+    });
+    assert!(
+        page(vim, "notes.md")
+            .await
+            .contains("var EDITOR_VIM = true;")
     );
 }
 

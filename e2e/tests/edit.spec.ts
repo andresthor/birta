@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { birtaEnv } from "../birta-env";
+import { docOf, EDITOR, EDITOR_INPUT } from "../editor";
 
 const PORT = 3491;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -78,7 +79,7 @@ async function edit(page: Page, name = "notes.md") {
   await expect.poll(() => socket.greeted).toBe(true);
   await page.locator('#view-toggle [data-view="raw"]').click();
   await page.locator("#edit-btn").click();
-  const text = page.locator("main > #edit-view #edit-text");
+  const text = page.locator(EDITOR_INPUT);
   await expect(text).toBeVisible();
   await expect(text).toBeFocused();
   return { socket, text };
@@ -87,12 +88,12 @@ async function edit(page: Page, name = "notes.md") {
 const disk = () => fs.readFileSync(file, "utf8");
 
 async function toEnd(text: Locator) {
-  await text.evaluate((t: HTMLTextAreaElement) => t.setSelectionRange(t.value.length, t.value.length));
+  await text.press("ControlOrMeta+End");
 }
 
 test("an edit saves to disk, and Save closes the editor on the new text", async ({ page }) => {
   const { text } = await edit(page);
-  await expect(text).toHaveValue(NOTE);
+  await expect.poll(() => docOf(page)).toBe(NOTE);
   await expect(page.locator("#edit-save")).toBeDisabled();
 
   await toEnd(text);
@@ -116,14 +117,14 @@ test("the e key opens the editor from the rendered view", async ({ page }) => {
   await page.goto(`${BASE}/view/notes.md`);
   await expect(page.locator("#edit-btn")).toBeHidden();
   await page.keyboard.press("e");
-  await expect(page.locator("main > #edit-view #edit-text")).toHaveValue(NOTE);
+  await expect.poll(() => docOf(page)).toBe(NOTE);
 });
 
 test("a CRLF file with a byte order mark keeps both through a save", async ({ page }) => {
   const crlf = path.join(dir, "crlf.md");
   fs.writeFileSync(crlf, "\uFEFF# CRLF\r\n\r\nOne.\r\n");
   const { text } = await edit(page, "crlf.md");
-  await expect(text).toHaveValue("# CRLF\n\nOne.\n");
+  await expect.poll(() => docOf(page)).toBe("# CRLF\n\nOne.\n");
 
   await toEnd(text);
   await text.pressSequentially("Two.\n");
@@ -158,7 +159,7 @@ test("Esc asks before discarding changes, and closes at once when there are none
   await expect(page.locator("#edit-dialog-cancel")).toBeFocused();
   await page.locator("#edit-dialog-cancel").click();
   await expect(dialog).toBeHidden();
-  await expect(text).toHaveValue("# Notes Unsaved\n\nFirst line.\n");
+  await expect.poll(() => docOf(page)).toBe("# Notes Unsaved\n\nFirst line.\n");
 
   // Esc in the dialog keeps editing too
   await text.press("Escape");
@@ -173,7 +174,7 @@ test("Esc asks before discarding changes, and closes at once when there are none
   expect(disk()).toBe(NOTE);
 
   await page.locator("#edit-btn").click();
-  await expect(text).toHaveValue(NOTE);
+  await expect.poll(() => docOf(page)).toBe(NOTE);
   await text.press("Escape");
   await expect(dialog).toBeHidden();
   await expect(text).toBeHidden();
@@ -181,7 +182,8 @@ test("Esc asks before discarding changes, and closes at once when there are none
 
 test("saving an empty file asks first", async ({ page }) => {
   const { text } = await edit(page);
-  await text.fill("");
+  await text.press("ControlOrMeta+a");
+  await text.press("Delete");
   await text.press("ControlOrMeta+s");
   await expect(page.locator("#edit-dialog")).toContainText("Save an empty file?");
   await page.locator("#edit-dialog-cancel").click();
@@ -201,14 +203,14 @@ async function conflicted(page: Page) {
   await expect(page.locator("#edit-conflict-actions")).toBeVisible();
   await expect(page.locator("#edit-flash")).toContainText("changed on disk");
   // The page held the new copy back, and the reader's text is untouched
-  await expect(opened.text).toHaveValue("# Notes Mine\n\nFirst line.\n");
+  await expect.poll(() => docOf(page)).toBe("# Notes Mine\n\nFirst line.\n");
   return opened;
 }
 
 test("conflict: Reload takes the text on disk", async ({ page }) => {
   const { text } = await conflicted(page);
   await page.locator("#edit-reload").click();
-  await expect(text).toHaveValue("# Theirs\n");
+  await expect.poll(() => docOf(page)).toBe("# Theirs\n");
   await expect(page.locator("#edit-flash")).toBeHidden();
   expect(disk()).toBe("# Theirs\n");
 });
@@ -252,7 +254,7 @@ test("conflict: a save the page didn't hear was overtaken shows the bar", async 
 test("a clean editor follows the file on disk", async ({ page }) => {
   const { text } = await edit(page);
   fs.writeFileSync(file, "# Moved on\n");
-  await expect(text).toHaveValue("# Moved on\n");
+  await expect.poll(() => docOf(page)).toBe("# Moved on\n");
   await expect(page.locator("#edit-flash")).toBeHidden();
 });
 
@@ -270,7 +272,7 @@ test("the echo of the reader's own save is no conflict, after the reply", async 
   socket.release();
   await page.waitForTimeout(500);
   await expect(page.locator("#edit-flash")).toBeHidden();
-  await expect(text).toHaveValue("# Notes One Two\n\nFirst line.\n");
+  await expect.poll(() => docOf(page)).toBe("# Notes One Two\n\nFirst line.\n");
   await expect(text).toBeFocused();
 });
 
@@ -297,7 +299,7 @@ test("the echo of the reader's own save is no conflict, before the reply", async
   await expect.poll(disk).toBe("# Notes One\n\nFirst line.\n");
   await page.waitForTimeout(500);
   await expect(page.locator("#edit-flash")).toBeHidden();
-  await expect(text).toHaveValue("# Notes One Two\n\nFirst line.\n");
+  await expect.poll(() => docOf(page)).toBe("# Notes One Two\n\nFirst line.\n");
 });
 
 test("a late copy of an earlier save is no conflict after a later one", async ({ page }) => {
@@ -318,7 +320,7 @@ test("a late copy of an earlier save is no conflict after a later one", async ({
   socket.release();
   await page.waitForTimeout(500);
   await expect(page.locator("#edit-flash")).toBeHidden();
-  await expect(text).toHaveValue("# Notes One Two Three\n\nFirst line.\n");
+  await expect.poll(() => docOf(page)).toBe("# Notes One Two Three\n\nFirst line.\n");
 });
 
 test("served content can't take over or restyle the editor", async ({ page }) => {
@@ -334,7 +336,7 @@ test("served content can't take over or restyle the editor", async ({ page }) =>
     '<div style="display:none">\n';
   fs.writeFileSync(hostile, text0);
   const { text } = await edit(page, "hostile.md");
-  await expect(text).toHaveValue(text0);
+  await expect.poll(() => docOf(page)).toBe(text0);
   const outside = await page.evaluate(() => ({
     main: Array.from(document.querySelectorAll("main > *")).map((el) => el.id || el.className || el.tagName),
     escaped: document.querySelectorAll("body > div[style], body > dialog[open], body > style").length,
@@ -350,7 +352,7 @@ test("served content can't take over or restyle the editor", async ({ page }) =>
   await expect(cancel).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(text).toBeVisible();
-  await expect(text).toHaveValue(text0.replace("# Edit text", "# Edit text mine"));
+  await expect.poll(() => docOf(page)).toBe(text0.replace("# Edit text", "# Edit text mine"));
 
   fs.writeFileSync(hostile, "# Theirs\n");
   await expect(page.locator("main > #edit-view #edit-reload")).toBeVisible();
@@ -382,7 +384,7 @@ test("a page reached through a proxy offers no Edit button", async ({ page }) =>
   await expect(page.locator("#source-view")).toBeVisible();
   await expect(page.locator("#edit-btn")).toBeHidden();
   await page.keyboard.press("e");
-  await expect(page.locator("main > #edit-view #edit-text")).toBeHidden();
+  await expect(page.locator(EDITOR)).toBeHidden();
 });
 
 test("a file a save would refuse says why instead of opening", async ({ page }) => {
@@ -393,14 +395,14 @@ test("a file a save would refuse says why instead of opening", async ({ page }) 
   await expect(button).toHaveAttribute("aria-disabled", "true");
   await expect(button).toHaveAttribute("title", /mixes CRLF and LF/);
   await button.dispatchEvent("click");
-  await expect(page.locator("main > #edit-view #edit-text")).toBeHidden();
+  await expect(page.locator(EDITOR)).toBeHidden();
   await expect(page.locator("#status")).toContainText("mixes CRLF and LF");
 
   // Fixed on disk, the file can be edited without a reload
   fs.writeFileSync(path.join(dir, "mixed.md"), "# Mixed\n\nline\n");
   await expect(button).toHaveAttribute("aria-disabled", "false");
   await button.click();
-  await expect(page.locator("main > #edit-view #edit-text")).toHaveValue("# Mixed\n\nline\n");
+  await expect.poll(() => docOf(page)).toBe("# Mixed\n\nline\n");
 });
 
 test("read-only and diff pages carry no editor", async ({ page }) => {
@@ -409,7 +411,7 @@ test("read-only and diff pages carry no editor", async ({ page }) => {
   await page.locator('#view-toggle [data-view="raw"]').click();
   await expect(page.locator("#source-view")).toBeVisible();
   await expect(page.locator("#edit-btn")).toHaveCount(0);
-  await expect(page.locator("main > #edit-view #edit-text")).toHaveCount(0);
+  await expect(page.locator(EDITOR)).toHaveCount(0);
 
   const other = path.join(dir, "other.md");
   fs.writeFileSync(other, "# Other\n");
@@ -417,7 +419,7 @@ test("read-only and diff pages carry no editor", async ({ page }) => {
   await page.goto("http://127.0.0.1:3493/");
   await expect(page.locator(".markdown-body")).toBeVisible();
   await expect(page.locator("#edit-btn")).toHaveCount(0);
-  await expect(page.locator("main > #edit-view #edit-text")).toHaveCount(0);
+  await expect(page.locator(EDITOR)).toHaveCount(0);
 });
 
 test("annotation controls hide while the editor is open", async ({ page }) => {
@@ -426,9 +428,9 @@ test("annotation controls hide while the editor is open", async ({ page }) => {
   await page.locator('#view-toggle [data-view="raw"]').click();
   await expect(page.locator("#annotations-btn")).toBeVisible();
   await page.locator("#edit-btn").click();
-  await expect(page.locator("main > #edit-view #edit-text")).toBeVisible();
+  await expect(page.locator(EDITOR)).toBeVisible();
   await expect(page.locator("#annotations-btn")).toBeHidden();
-  await page.locator("main > #edit-view #edit-text").selectText();
+  await page.locator(EDITOR_INPUT).selectText();
   await page.waitForTimeout(400);
   await expect(page.locator("#annotate-toolbar")).toBeHidden();
   await page.locator("#edit-cancel").click();
@@ -450,7 +452,7 @@ test("annotation controls hide while the editor is open", async ({ page }) => {
   await expect(page.locator(".annotation-item.active")).toHaveCount(1);
   // The side list covers the button at this width
   await page.keyboard.press("e");
-  const editText = page.locator("main > #edit-view #edit-text");
+  const editText = page.locator(EDITOR_INPUT);
   await expect(editText).toBeVisible();
   await editText.press("Escape");
   await expect(editText).toBeHidden();

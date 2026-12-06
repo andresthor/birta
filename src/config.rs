@@ -12,6 +12,7 @@ pub struct Config {
     pub read_only: Option<bool>,
     pub annotate: Option<bool>,
     pub remote_edits: Option<bool>,
+    pub editor_vim: Option<bool>,
     pub front_matter: Option<bool>,
     pub embeds: Option<bool>,
     pub tags: Option<bool>,
@@ -305,6 +306,13 @@ name = "github"
     fn parse_annotate() {
         let config: Config = toml::from_str("annotate = true").unwrap();
         assert_eq!(config.annotate, Some(true));
+    }
+
+    #[test]
+    fn parse_editor_vim() {
+        let config: Config = toml::from_str("editor_vim = true").unwrap();
+        assert_eq!(config.editor_vim, Some(true));
+        assert_eq!(Config::default().editor_vim, None);
     }
 
     #[test]

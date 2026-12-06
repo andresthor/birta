@@ -40,6 +40,7 @@ fn options() -> birta::server::ServerOptions {
         allow_hidden: false,
         allowed_hosts: Vec::new(),
         remote_edits: false,
+        editor_vim: false,
         annotations: None,
     }
 }
