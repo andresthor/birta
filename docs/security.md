@@ -16,6 +16,8 @@ Secret-shaped paths are refused even then, and birta won't start on one: `.env*`
 
 No file shown through birta can run code. Script in a markdown file (`<script>`, `onerror=`, `javascript:` links) is blocked by a Content Security Policy that lets only birta's own scripts run. Files opened directly (an SVG under `/local/`) are sandboxed. Pages frame only `https:` content.
 
+The editor is one of birta's own scripts: CodeMirror, built from pinned packages into the binary and served from birta under the page's nonce, never from a CDN. A page loads it only when you open the editor, and a page that takes no edits doesn't name it. It fetches nothing, evaluates no strings as code, and reaches the clipboard only on vim's `"+` register, when you use it.
+
 ## Raw HTML in a note
 
 Raw HTML renders much as it does on GitHub:

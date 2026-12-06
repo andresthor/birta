@@ -185,6 +185,7 @@ tags = true                # render #tags as tags (--tags)
 read_only = true           # never write to served files (--read-only)
 annotate = true            # let readers leave annotations (--annotate)
 remote_edits = true        # config only: take edits from any client (docs/security.md#edits)
+editor_vim = true          # config only: vim keys in the editor (docs/usage.md#vim-keys)
 
 [theme]
 name = "catppuccin"
@@ -201,7 +202,7 @@ edit = "e"                 # edit the file
 focus_theme = "t"          # open theme picker
 ```
 
-All settings but `remote_edits` can be overridden with CLI flags. Keybindings support modifiers: `--bind toggle_raw=Alt+u`. Run `birta --help` for the complete list.
+All settings but `remote_edits` and `editor_vim` can be overridden with CLI flags. Keybindings support modifiers: `--bind toggle_raw=Alt+u`. Run `birta --help` for the complete list.
 
 &nbsp;
 

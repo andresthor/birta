@@ -257,6 +257,8 @@
       --birta-edit-danger-bg: #ffebe9;
       --birta-edit-danger-border: #ff818266;
       --birta-edit-backdrop: #c8d1da66;
+      --birta-edit-selection: #0969da33;
+      --birta-edit-vim-cursor: #0969da;
     }
     [data-theme="dark"] {
       --birta-edit-warn-bg: #bb800926;
@@ -264,6 +266,8 @@
       --birta-edit-danger-bg: #f8514926;
       --birta-edit-danger-border: #f8514966;
       --birta-edit-backdrop: #01040999;
+      --birta-edit-selection: #388bfd66;
+      --birta-edit-vim-cursor: #4493f8;
     }
     .edit-btn[aria-disabled="true"] { opacity: 0.3; cursor: not-allowed; }
     .edit-actions { display: flex; gap: 8px; }
@@ -285,24 +289,46 @@
     .edit-flash.danger { background: var(--birta-edit-danger-bg); border-color: var(--birta-edit-danger-border); }
     .edit-flash-text { flex: 1 1 240px; margin: 0; }
     .edit-flash-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    /* The CodeMirror editor, laid out as the raw view: GitHub's line-number gutter and 12px/20px mono */
     .edit-text {
       display: block;
-      width: 100%;
       height: calc(100vh - 160px);
       min-height: 320px;
-      margin: 0;
-      padding: 16px;
-      resize: vertical;
       color: var(--birta-fg);
       background: var(--birta-bg);
-      border: 0;
       border-radius: 0 0 6px 6px;
-      outline: none;
+    }
+    .edit-text .cm-editor { height: 100%; color: inherit; background: inherit; border-radius: inherit; }
+    .edit-text .cm-editor.cm-focused { outline: none; }
+    .edit-text .cm-scroller {
       font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
       font-size: 12px;
       line-height: 20px;
       tab-size: 4;
     }
+    .edit-text .cm-content { padding: 16px 0; caret-color: var(--birta-fg); }
+    .edit-text .cm-line { padding: 0 16px 0 12px; }
+    .edit-text .cm-gutters { color: var(--birta-fg-muted); background: var(--birta-bg); border: 0; }
+    .edit-text .cm-gutters .cm-gutterElement { padding: 0 12px 0 16px; }
+    .edit-text .cm-cursor, .edit-text .cm-dropCursor { border-left-color: var(--birta-fg); }
+    .edit-text .cm-selectionBackground, .edit-text .cm-content ::selection { background: var(--birta-edit-selection) !important; }
+    .edit-text .cm-specialChar { color: var(--birta-annotate-danger); }
+    /* vim: its block cursor, and the status line where : and / are typed */
+    .edit-text .cm-fat-cursor { background: var(--birta-edit-vim-cursor) !important; color: var(--birta-bg) !important; }
+    .edit-text .cm-editor:not(.cm-focused) .cm-fat-cursor { background: none !important; outline: 1px solid var(--birta-edit-vim-cursor); }
+    .edit-text .cm-panels { color: var(--birta-fg); background: var(--birta-bg-secondary); border-radius: 0 0 6px 6px; }
+    .edit-text .cm-panels-bottom { border-top: 1px solid var(--birta-border); }
+    .edit-text .cm-vim-panel { padding: 2px 16px; min-height: 20px; font: 12px/20px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+    .edit-text .cm-vim-panel input { color: var(--birta-fg); font: inherit; }
+    .edit-text .cm-md-heading { color: var(--birta-syn-md-heading); font-weight: 600; }
+    .edit-text .cm-md-emphasis { font-style: italic; }
+    .edit-text .cm-md-strong { font-weight: 600; }
+    .edit-text .cm-md-strike { text-decoration: line-through; }
+    .edit-text .cm-md-link { color: var(--birta-syn-md-string); text-decoration: underline; }
+    .edit-text .cm-md-code { color: var(--birta-syn-md-code); }
+    .edit-text .cm-md-quote { color: var(--birta-syn-comment); }
+    .edit-text .cm-md-list { color: var(--birta-syn-md-bullet); }
+    .edit-text .cm-md-meta { color: var(--birta-fg-muted); }
     .edit-dialog {
       width: min(440px, calc(100vw - 32px));
       padding: 0;
@@ -329,8 +355,10 @@
       body.editing.annotations-open main.container { margin-right: auto; }
     }
     @media (max-width: 767px) {
-      /* Under 16px, iOS zooms the page when the textarea takes focus */
-      .edit-text { font-size: 16px; line-height: 24px; }
+      /* Under 16px, iOS zooms the page when the editor takes focus */
+      .edit-text .cm-scroller { font-size: 16px; line-height: 24px; }
+      .edit-text .cm-gutters { display: none; }
+      .edit-text .cm-line { padding: 0 12px; }
       .edit-flash { margin: 8px 8px 0; }
     }
     @media print {
@@ -436,7 +464,7 @@
           <button class="birta-btn" id="edit-copy" type="button" title="Copy your text to the clipboard">Copy mine</button>
         </div>
       </div>
-      <textarea class="edit-text" id="edit-text" aria-label="File text" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="soft"></textarea>
+      <div class="edit-text" id="edit-text"></div>
     </div>
   </main>
   <dialog class="edit-dialog" id="edit-dialog" aria-labelledby="edit-dialog-title">
@@ -498,6 +526,9 @@
     var READ_ONLY = {{READ_ONLY}};
     var ANNOTATE = {{ANNOTATE}};
     var EDIT = {{EDIT}};
+    // Asked for, and taken where the page has a fine pointer: a touch keyboard has no Esc
+    var EDITOR_VIM = {{EDITOR_VIM}};
+    var EDITOR_SRC = {{EDITOR_SRC_JSON}};
     var THEME_MODE = '{{THEME_MODE}}';
     var activeVariant = '{{ACTIVE_VARIANT}}';
     var variants = {{VARIANTS_JSON}};
@@ -751,7 +782,7 @@
     }
 
     document.addEventListener('keydown', function(e) {
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
       if (matchesBinding(e, KEYBINDINGS.toggle_reading)) {
         e.preventDefault();
         toggleReadingMode();
@@ -779,6 +810,7 @@
       html.setAttribute('data-theme', variant);
       mdBody.setAttribute('data-theme', variant);
       updateToggleIcon();
+      if (editor) editor.variantChanged();
       try { sessionStorage.setItem('birta-variant', variant); } catch(e) {}
     }
 
@@ -1707,7 +1739,7 @@
     }
 
     // --- Edit mode ---
-    // The textarea is the only source of text a save sends; the server's answers only ever go in as text
+    // The editor is the only source of text a save sends; the server's answers only ever go in as text
     if (EDIT && !STATIC_MODE && !DIFF_MODE && !TEXT_MODE && CURRENT_PATH) editor = (function() {
       var API = '/api/source/' + CURRENT_PATH.split('/').map(encodeURIComponent).join('/');
       var MESSAGES = {
@@ -1737,19 +1769,24 @@
       var flashBox = view.querySelector('#edit-flash');
       var flashText = view.querySelector('#edit-flash-text');
       var conflictActions = view.querySelector('#edit-conflict-actions');
-      var textarea = view.querySelector('#edit-text');
+      var host = view.querySelector('#edit-text');
       var dialog = document.querySelector('body > dialog#edit-dialog');
       var dialogTitle = dialog.querySelector('#edit-dialog-title');
       var dialogText = dialog.querySelector('#edit-dialog-text');
       var dialogCancel = dialog.querySelector('#edit-dialog-cancel');
       var dialogConfirm = dialog.querySelector('#edit-dialog-confirm');
       var status = document.querySelector('body > #status');
+      // Read now, while this script runs: the editor's script must carry the same nonce
+      var nonce = document.currentScript.nonce;
 
       var isOpen = false;
+      // The open CodeMirror editor, and whether it takes vim keys
+      var cm = null;
+      var vimOn = false;
       var opening = false;
       // Set when no edit can work, with why when the button stays to say so
       var refused = null;
-      // The text as the server last had it, as the textarea shows it, and that text's revision
+      // The text as the server last had it, as the editor shows it (LF line breaks), and its revision
       var baseline = '';
       var baseRev = null;
       var saving = false;
@@ -1766,7 +1803,29 @@
       var statusTimer = null;
       var api = {};
 
-      function dirty() { return isOpen && textarea.value !== baseline; }
+      function dirty() { return isOpen && cm !== null && cm.text() !== baseline; }
+
+      // The editor's script, loaded on the first open and kept; a failed load is tried again next time
+      var loading = null;
+      function loadEditor() {
+        if (!loading) {
+          loading = new Promise(function(resolve, reject) {
+            var script = document.createElement('script');
+            script.nonce = nonce;
+            script.src = EDITOR_SRC;
+            // The script hands its API to its own element, which nothing on the page can stand in for
+            script.onload = function() {
+              var mod = script.birtaEditor;
+              if (mod && typeof mod.create === 'function') resolve(mod);
+              else reject(new Error('no editor'));
+            };
+            script.onerror = function() { script.remove(); reject(new Error('no editor')); };
+            document.head.appendChild(script);
+          });
+          loading.catch(function() { loading = null; });
+        }
+        return loading;
+      }
 
       function message(data) {
         return MESSAGES[data && data.code] || 'birta refused the save.';
@@ -1829,11 +1888,18 @@
         cancelBtn.textContent = isDirty ? 'Cancel changes' : 'Close';
       }
 
-      // The server's text in the textarea, which folds CRLF to LF; a save puts the CRLF and BOM back.
-      // The server re-adds a BOM only to text without one, so a second BOM stays in the text
+      // The editor folds CRLF to LF; a save puts the CRLF and BOM back. The server re-adds a BOM
+      // only to text without one, so a second BOM stays in the text
+      function stripBom(text) { return String(text).replace(/^\uFEFF(?!\uFEFF)/, ''); }
+
       function setText(text, rev) {
-        textarea.value = String(text).replace(/^\uFEFF(?!\uFEFF)/, '');
-        baseline = textarea.value;
+        cm.setText(stripBom(text));
+        took(rev);
+      }
+
+      // The editor now holds the text of revision `rev`
+      function took(rev) {
+        baseline = cm.text();
         baseRev = rev;
         ownRevs = [rev];
         clearFlash();
@@ -1854,17 +1920,15 @@
         reload(true);
       }
 
-      // `quiet`: the reader has no changes, so the disk's text simply replaces the textarea's
+      // `quiet`: the reader has no changes, so the disk's text simply replaces the editor's
       function reload(quiet) {
-        var sent = textarea.value;
+        var sent = cm.text();
         request('GET').then(function(r) {
           if (!isOpen) return;
           if (!r.ok) { flash(message(r.data), 'danger'); return; }
-          // Typing during the fetch makes the textarea the reader's again
-          if (textarea.value !== sent) { conflict(r.data.rev); return; }
-          var at = textarea.selectionStart;
+          // Typing during the fetch makes the text the reader's again
+          if (cm.text() !== sent) { conflict(r.data.rev); return; }
           setText(r.data.text, r.data.rev);
-          textarea.setSelectionRange(Math.min(at, textarea.value.length), Math.min(at, textarea.value.length));
         }, function() { if (isOpen) flash('Couldn’t reach birta. Your text is still here.', 'danger'); });
       }
 
@@ -1885,7 +1949,7 @@
         var resolve = answer;
         answer = null;
         if (dialog.open) dialog.close();
-        if (isOpen) textarea.focus();
+        if (isOpen) cm.focus();
         if (resolve) resolve(yes);
       }
       dialogCancel.addEventListener('click', function() { reply(false); });
@@ -1896,7 +1960,7 @@
       // `base`: the revision the text replaces; only Overwrite names one other than the editor's
       function save(close, base, allowEmpty) {
         if (saving || !isOpen) return;
-        var text = textarea.value;
+        var text = cm.text();
         var body = { text: text, base_rev: base || baseRev };
         if (allowEmpty) body.allow_empty = true;
         saving = true;
@@ -1956,10 +2020,13 @@
         setViewMode('raw');
         var line = lineInView();
         opening = true;
-        request('GET').then(function(r) {
+        Promise.all([request('GET'), loadEditor().then(null, function() { return null; })]).then(function(got) {
           opening = false;
+          var r = got[0];
+          var Editor = got[1];
           if (!r.ok) { refuse(r.data); note(message(r.data)); return; }
           refused = null;
+          if (!Editor) { note('Couldn’t load the editor. Reload the page and try again.'); return; }
           // A key pressed while the file loaded may have left raw view
           if (isReadingMode) toggleReadingMode(false);
           setViewMode('raw');
@@ -1972,16 +2039,21 @@
           view.hidden = false;
           actions.hidden = false;
           showButton();
-          setText(r.data.text, r.data.rev);
-          var offset = 0;
-          for (var n = 1; n < line && offset !== -1; n++) {
-            offset = textarea.value.indexOf('\n', offset);
-            if (offset !== -1) offset++;
-          }
-          if (offset === -1) offset = 0;
-          textarea.focus({ preventScroll: true });
-          textarea.setSelectionRange(offset, offset);
-          textarea.scrollTop = (line - 1) * parseFloat(getComputedStyle(textarea).lineHeight);
+          vimOn = EDITOR_VIM && !(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+          cancelBtn.title = vimOn ? 'Close the editor (:q)' : 'Close the editor (Esc)';
+          cm = Editor.create({
+            parent: host,
+            text: stripBom(r.data.text),
+            vim: vimOn,
+            dark: activeVariant === 'dark',
+            label: 'File text',
+            onChange: updateState,
+            save: saveKey,
+            close: close
+          });
+          took(r.data.rev);
+          cm.goToLine(line);
+          cm.focus();
           window.scrollTo(0, 0);
         }, function() {
           opening = false;
@@ -1995,7 +2067,9 @@
         view.hidden = true;
         actions.hidden = true;
         clearFlash();
-        textarea.value = '';
+        cm.destroy();
+        cm = null;
+        host.replaceChildren();
         baseline = '';
         sourceView.style.display = '';
         showButton();
@@ -2014,22 +2088,30 @@
       }
 
       function close() {
+        if (!isOpen || dialog.open) return;
         if (saving) { note('Saving…'); return; }
         if (!dirty()) { shut(); return; }
         ask('Discard changes?', 'Your changes to this file haven’t been saved.', 'Discard changes')
-          .then(function(yes) { if (yes) shut(); });
+          .then(function(yes) { if (yes && isOpen) shut(); });
+      }
+
+      // Mod-s and vim's :w; with `andClose`, vim's :wq and :x
+      function saveKey(andClose) {
+        if (!isOpen || dialog.open) return;
+        if (dirty()) save(andClose);
+        else if (andClose) close();
+        else note('No changes to save');
       }
 
       button.addEventListener('click', open);
       cancelBtn.addEventListener('click', close);
       saveBtn.addEventListener('click', function() { save(true); });
-      textarea.addEventListener('input', updateState);
       view.querySelector('#edit-reload').addEventListener('click', function() { reload(false); });
       view.querySelector('#edit-overwrite').addEventListener('click', function() {
         if (conflictRev !== null) save(false, conflictRev);
       });
       view.querySelector('#edit-copy').addEventListener('click', function() {
-        copyText(textarea.value).then(
+        copyText(cm.text()).then(
           function() { note('Your text is on the clipboard'); },
           function() { note('Copy failed: select the text and copy it yourself'); }
         );
@@ -2039,9 +2121,11 @@
         if (!isOpen || dialog.open || e.isComposing) return;
         if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === 's' || e.code === 'KeyS')) {
           e.preventDefault();
-          if (dirty()) save(false);
-          else note('No changes to save');
+          e.stopPropagation();
+          saveKey(false);
         } else if (e.key === 'Escape' && (view.contains(e.target) || actions.contains(e.target))) {
+          // In vim, Esc is vim's own: it leaves insert mode, and :q closes
+          if (vimOn && cm && cm.contains(e.target)) return;
           e.preventDefault();
           e.stopPropagation();
           close();
@@ -2064,6 +2148,7 @@
       probe();
 
       api.isOpen = function() { return isOpen; };
+      api.variantChanged = function() { if (cm) cm.setDark(activeVariant === 'dark'); };
       api.open = open;
       api.viewChanged = showButton;
       api.onRelease = function() {};

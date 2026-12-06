@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { birtaEnv } from "../birta-env";
+import { docOf, EDITOR, EDITOR_INPUT } from "../editor";
 
 // A note can carry any id, through a heading or raw HTML, and any raw HTML GFM allows. Its ids
 // take the "user-content-" prefix, as on GitHub. None of it may stand in for the page's own
@@ -182,8 +183,8 @@ test("a live note reusing the page's ids leaves its controls working", async ({ 
   await page.locator('main > .file-header #view-toggle [data-view="raw"]').click();
   await expect(page.locator("main > #source-view")).toBeVisible();
   await page.keyboard.press("e");
-  const text = page.locator("main > #edit-view #edit-text");
-  await expect(text).toHaveValue(clashNote(chromeIds));
+  const text = page.locator(EDITOR_INPUT);
+  await expect.poll(() => docOf(page)).toBe(clashNote(chromeIds));
   await text.press("End");
   await text.pressSequentially(" Typed.");
   await text.press("ControlOrMeta+s");
@@ -303,7 +304,7 @@ test("a fixed note element stays inside the article", async ({ page }) => {
   await expect(page.locator("main > .file-header #edit-btn")).toBeVisible();
   expect(await coveredControls(page, ["main > .file-header #edit-btn", ...header])).toEqual([]);
   await page.locator("main > .file-header #edit-btn").click();
-  await expect(page.locator("main > #edit-view #edit-text")).toBeVisible();
+  await expect(page.locator(EDITOR)).toBeVisible();
   expect(await coveredControls(page, ["main > .file-header #edit-save", "main > .file-header #edit-cancel"])).toEqual([]);
   expect(errors).toEqual([]);
 });

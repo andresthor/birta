@@ -348,6 +348,7 @@ pub fn export_bundle(
             read_only: false,
             annotate: false,
             edit: false,
+            editor_vim: false,
             keybindings_json: opts.keybindings_json,
             current_path: None,
             rev: "",
