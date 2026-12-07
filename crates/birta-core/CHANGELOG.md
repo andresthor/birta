@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2](https://github.com/andresthor/birta/compare/birta-core-v0.5.1...birta-core-v0.5.2) - 2026-12-07
+
+### Other
+
+- point repo, tap and links at andresthor
+
 ## [0.5.1](https://github.com/hugvit/birta/compare/birta-core-v0.5.0...birta-core-v0.5.1) - 2026-12-06
 
 ### Added
