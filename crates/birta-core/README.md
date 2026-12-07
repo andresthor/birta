@@ -1,6 +1,6 @@
 # birta-core
 
-The rendering core of [birta](https://github.com/hugvit/birta): GitHub-flavoured markdown to HTML, syntax highlighting, themes, and the stylesheets that go with them. It has no server, no routes and no file watching; the host application supplies those.
+The rendering core of [birta](https://github.com/andresthor/birta): GitHub-flavoured markdown to HTML, syntax highlighting, themes, and the stylesheets that go with them. It has no server, no routes and no file watching; the host application supplies those.
 
 The API follows birta's needs and may change between `0.x` releases. Pin a version or a git revision.
 

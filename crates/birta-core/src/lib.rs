@@ -1,4 +1,4 @@
-//! The rendering core of [birta](https://github.com/hugvit/birta): markdown to
+//! The rendering core of [birta](https://github.com/andresthor/birta): markdown to
 //! HTML, syntax highlighting, themes, and the stylesheets that go with them.
 //!
 //! It knows nothing about servers, routes or files being watched. A host
